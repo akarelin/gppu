@@ -504,8 +504,13 @@ class LogView(RichLog):
     ]
 
     def plain_text(self) -> str:
-        """All rendered lines joined as plain text without trailing cell padding."""
-        return '\n'.join(line.text.rstrip() for line in self.lines)
+        """All log lines as plain text without trailing cell padding, including lines waiting for first layout."""
+        parts = [line.text.rstrip() for line in self.lines]
+        for pending in self._deferred_renders:
+            content = pending.content
+            text = content.plain if isinstance(content, Text) else str(content)
+            parts.extend(text.splitlines() or [''])
+        return '\n'.join(parts)
 
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
         if not self.lines:
@@ -556,7 +561,7 @@ class LogView(RichLog):
             self.app.notify('Log is empty.')
             return
         self.app.copy_to_clipboard(text)
-        label = 'selection' if selected else f'{len(self.lines)} lines'
+        label = 'selection' if selected else f'{len(text.splitlines())} lines'
         self.app.notify(f'Copied {label} to clipboard.')
 
 
