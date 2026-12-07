@@ -144,7 +144,7 @@ def _pick_editor() -> str:
 
 # .. ── TUI App ─────────────────────────────────────────────────────────────────
 
-from .launcher import TUIApp, StatusHeader, _tui_available
+from .launcher import LogView, TUIApp, StatusHeader, _tui_available
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -200,7 +200,7 @@ class ConfigEditorApp(TUIApp):
             yield Tree('Files', id='file-tree')
             with Vertical(id='right-panel'):
                 yield Static('Preview', id='right-label', classes='panel-label')
-                yield RichLog(id='preview-log', highlight=True, markup=True, wrap=False)
+                yield LogView(id='preview-log', highlight=True, markup=True, wrap=False)
                 yield TextArea(id='editor-area', language='yaml', show_line_numbers=True, tab_behavior='indent')
         yield Static('', id='status-bar')
         yield Footer()

@@ -14,6 +14,7 @@ widgets no program uses, each in its module.
 
 from .launcher import (
     _tui_available,
+    LogView,
     TUIApp,
     TUILauncher,
     StatusHeader,
@@ -42,6 +43,7 @@ from .task_matrix import TaskMatrix
 # .. what programs import from gppu.tui, and nothing else: a name no program uses stays in its module, unexported
 __all__ = [
     # .. Base TUI classes and the launcher
+    'LogView',
     'TUIApp',
     'TUILauncher',
     'StatusHeader',

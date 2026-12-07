@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import importlib
 import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 from typing import ClassVar
 
@@ -48,6 +51,8 @@ from textual.dom import NoScreen
 from textual.events import Mount
 from textual import work
 from textual.screen import Screen
+from textual.selection import Selection
+from textual.strip import Strip
 from textual.widgets import (
     Footer, Header, Input, ListItem, ListView, OptionList, RichLog, Static,
 )
@@ -426,10 +431,141 @@ class SpinnerIndicator(Static):
 
 
 
+def _write_os_clipboard(text: str) -> None:
+    """Write text to the local OS clipboard (Windows Win32 Unicode, macOS pbcopy, Linux Wayland/X11)."""
+    if sys.platform == 'win32':
+        from ctypes import wintypes
+        cf_unicodetext, gmem_moveable = 13, 0x0002
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        encoded = text.encode('utf-16-le') + b'\x00\x00'
+        handle = kernel32.GlobalAlloc(gmem_moveable, len(encoded))
+        if not handle:
+            raise OSError('GlobalAlloc failed')
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            kernel32.GlobalFree(handle)
+            raise OSError('GlobalLock failed')
+        try:
+            ctypes.memmove(ptr, encoded, len(encoded))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        opened = False
+        for _ in range(10):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.01)
+        if not opened:
+            kernel32.GlobalFree(handle)
+            raise OSError('Could not open Windows clipboard')
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(cf_unicodetext, handle):
+                kernel32.GlobalFree(handle)
+                raise OSError('SetClipboardData failed')
+        finally:
+            user32.CloseClipboard()
+        return
+
+    if sys.platform == 'darwin' and shutil.which('pbcopy'):
+        subprocess.run(['pbcopy'], input=text.encode('utf-8'), check=True)
+    elif os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy'):
+        subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True)
+    elif os.environ.get('DISPLAY') and shutil.which('xclip'):
+        subprocess.run(['xclip', '-selection', 'clipboard'], input=text.encode('utf-8'), check=True)
+    elif os.environ.get('DISPLAY') and shutil.which('xsel'):
+        subprocess.run(['xsel', '--clipboard', '--input'], input=text.encode('utf-8'), check=True)
+
+
+class LogView(RichLog):
+    """RichLog with working mouse text selection, highlight rendering, and one-key clipboard copy."""
+
+    BINDINGS = [
+        Binding('c', 'copy', 'Copy'),
+    ]
+
+    def plain_text(self) -> str:
+        """All rendered lines joined as plain text without trailing cell padding."""
+        return '\n'.join(line.text.rstrip() for line in self.lines)
+
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        if not self.lines:
+            return None
+        return selection.extract(self.plain_text()), '\n'
+
+    def selection_updated(self, selection: Selection | None) -> None:
+        self._line_cache.clear()
+        self.refresh()
+
+    def _render_line(self, y: int, scroll_x: int, width: int) -> Strip:
+        if y >= len(self.lines):
+            return Strip.blank(width, self.rich_style)
+
+        selection = self.text_selection
+        if selection is None:
+            key = (y + self._start_line, scroll_x, width, self._widest_line_width)
+            if key in self._line_cache:
+                return self._line_cache[key]
+
+        raw = self.lines[y]
+        line = raw
+        if selection is not None and (span := selection.get_span(y)) is not None:
+            start, end = span
+            raw_text = raw.text
+            if end == -1:
+                end = len(raw_text)
+            c_start = raw.index_to_cell_position(min(start, len(raw_text)))
+            c_end = raw.index_to_cell_position(min(end, len(raw_text)))
+            if c_end > c_start:
+                before, selected, after = raw.divide([c_start, c_end, raw.cell_length])
+                selection_style = self.screen.get_component_rich_style('screen--selection')
+                line = Strip.join([before, selected.apply_style(selection_style), after])
+
+        x_offset = len(raw.crop(0, scroll_x).text) if scroll_x else 0
+        line = line.crop_extend(scroll_x, scroll_x + width, self.rich_style)
+        line = line.apply_offsets(x_offset, y)
+
+        if selection is None:
+            self._line_cache[key] = line
+        return line
+
+    def action_copy(self) -> None:
+        """Copy selected text, or the entire log when nothing is selected."""
+        selected = self.screen.get_selected_text()
+        text = selected if selected else self.plain_text()
+        if not text:
+            self.app.notify('Log is empty.')
+            return
+        self.app.copy_to_clipboard(text)
+        label = 'selection' if selected else f'{len(self.lines)} lines'
+        self.app.notify(f'Copied {label} to clipboard.')
+
+
 class InfoScreen(Screen):
     """Modal screen showing Env config as sections."""
 
     BINDINGS = [
+        Binding('c', 'copy_info', 'Copy'),
+        Binding('ctrl+c', 'copy_info', 'Copy', show=False),
         Binding('escape', 'dismiss', 'Back', show=False),
         Binding('i', 'dismiss', 'Close', show=False),
         Binding('q', 'dismiss', 'Close', show=False),
@@ -450,16 +586,21 @@ class InfoScreen(Screen):
         self._sections = sections
 
     def compose(self) -> ComposeResult:
-        yield RichLog(id='info-panel', markup=True)
+        yield LogView(id='info-panel', markup=True)
 
     def on_mount(self) -> None:
-        panel = self.query_one('#info-panel', RichLog)
+        panel = self.query_one('#info-panel', LogView)
         for i, (heading, body) in enumerate(self._sections):
             if i > 0:
                 panel.write('')
             panel.write(f'[bold underline]{heading}[/bold underline]')
             for line in body.splitlines():
                 panel.write(f'  {line}')
+        panel.focus()
+
+    def action_copy_info(self) -> None:
+        panel = self.query_one('#info-panel', LogView)
+        panel.action_copy()
 
     def action_dismiss(self) -> None:
         self.app.pop_screen()
@@ -531,6 +672,8 @@ class _DebugScreen(Screen):
   """Modal screen showing the captured debug log. Toggled via Ctrl-O."""
 
   BINDINGS = [
+    Binding('c', 'copy_log', 'Copy'),
+    Binding('ctrl+c', 'copy_log', 'Copy', show=False),
     Binding('escape', 'app.pop_screen', 'Close'),
     Binding('ctrl+o', 'app.pop_screen', 'Close'),
     Binding('q', 'app.pop_screen', 'Close'),
@@ -546,24 +689,35 @@ class _DebugScreen(Screen):
     self._lines = lines
 
   def compose(self) -> ComposeResult:
-    yield Static('Debug Output  (Esc / Ctrl-O / q to close)', id='debug-title')
-    yield RichLog(id='debug-output', highlight=True, markup=False)
+    yield Static('Debug Output  (c Copy  |  Esc / Ctrl-O / q Close)', id='debug-title')
+    yield LogView(id='debug-output', highlight=True, markup=False)
     yield Footer()
 
   def on_mount(self) -> None:
-    log = self.query_one('#debug-output', RichLog)
+    log = self.query_one('#debug-output', LogView)
     if not self._lines:
       log.write('(no debug messages)')
     self._shown = 0
     self._refresh_log()
     self.set_interval(0.25, self._refresh_log)
     log.scroll_end(animate=False)
+    log.focus()
 
   def _refresh_log(self) -> None:
-    log = self.query_one('#debug-output', RichLog)
+    log = self.query_one('#debug-output', LogView)
     for line in self._lines[self._shown:]:
       log.write(line)
     self._shown = len(self._lines)
+
+  def action_copy_log(self) -> None:
+    selected = self.get_selected_text()
+    text = selected if selected else '\n'.join(self._lines)
+    if not text:
+      self.notify('Debug log is empty.')
+      return
+    self.app.copy_to_clipboard(text)
+    label = 'selection' if selected else f'{len(self._lines)} lines'
+    self.notify(f'Copied {label} to clipboard.')
 
 
 class _TUIAppMeta(type(TextualApp), type(App)):
@@ -649,6 +803,12 @@ class TUIApp(App, TextualApp, metaclass=_TUIAppMeta):
   def debug(self, msg: str) -> None:
     """Append a line to the debug buffer (visible via Ctrl-O)."""
     self._debug_lines.append(_LogColorizer.ANSI.sub('', str(msg)))
+
+  def copy_to_clipboard(self, text: str) -> None:
+    """Copy text via Textual OSC 52 and, when not headless, the local OS clipboard."""
+    super().copy_to_clipboard(text)
+    if not self.is_headless:
+      _write_os_clipboard(text)
 
   def action_tuiapp_done(self) -> None:
     self.done(result=None)
@@ -899,7 +1059,7 @@ class TUILauncher(TUIApp):
     def compose(self) -> ComposeResult:
         yield StatusHeader()
         yield Vertical(id='process-bar')
-        yield RichLog(id='output-panel', markup=True)
+        yield LogView(id='output-panel', markup=True)
         with Vertical(id='menu'):
             yield Static(self.MENU_TITLE, id='menu-title')
             yield ListView(*self._items(), id='app-list')
