@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from gppu import Env
+from gppu import App, Env
 pytest.importorskip('textual')   # .. the tui extra, which gppu.tui.launcher is built on
 from gppu.tui.launcher import read_manifest
 
@@ -54,3 +54,12 @@ def test_launcher_item_keeps_the_script_it_names(tmp_path):
     (tmp_path / 'other.py').write_text('', encoding='utf-8')
     python_script(tmp_path, '\n  manifest:\n    name: example\n    script: other.py\n')
     assert Path(read_manifest(tmp_path, 'example.py')['script']) == (tmp_path / 'other.py').resolve()
+
+
+def test_app_with_config_none_reads_manifest():
+    class InlineApp(App):
+        pass
+
+    app = InlineApp(config=None)
+    assert app.my('keep_hours') == 24
+    assert app.my('manifest/name') == 'example'

@@ -1365,8 +1365,7 @@ class App(YAsync, DataObject):
 
   def __init(self) -> None:
     script = vars(sys.modules[type(self).__module__])   # .. a script assigns its own configuration to its MANIFEST global
-    if 'config' in self.data:
-      cfg = self.data['config']
+    if (cfg := self.data.get('config')) is not None:
       override = cfg if isinstance(cfg, Mapping) else dict_from_yml(cfg)
     elif 'MANIFEST' in script: override = yaml.load(script['MANIFEST'], Loader=YmlLoader) or {}
     else: override = {}
