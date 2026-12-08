@@ -1533,7 +1533,10 @@ def launcher_main(
     args = parser.parse_args()
 
     if args.list:
+        from rich.console import Console
+
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        console = Console(highlight=False)
         for key, app_def in apps.items():
             icon = app_def.get('icon', '')
             name = app_def.get('name', key)
@@ -1541,7 +1544,10 @@ def launcher_main(
             suffix = ''
             if not _platform_ok(app_def):
                 suffix = f'  [{_platform_label(app_def)} only]'
-            print(f'  {icon}  {key:12s}  {name} — {desc}{suffix}')
+            line = Text('  ')
+            line.append_text(Text.from_markup(icon))
+            line.append(f'  {key:12s}  {name} — {desc}{suffix}')
+            console.print(line)
         return
 
     if args.serve:
@@ -1587,6 +1593,9 @@ def launcher_main(
 
 def _launcher_cli(apps: dict[str, dict], app_dir: Path) -> None:
     """Simple CLI fallback for launcher when TUI is unavailable."""
+    from rich.console import Console
+
+    console = Console(highlight=False)
     app_keys = list(apps.keys())
     while True:
         print('')
@@ -1594,7 +1603,10 @@ def _launcher_cli(apps: dict[str, dict], app_dir: Path) -> None:
             icon = app_def.get('icon', '')
             name = app_def.get('name', key)
             desc = app_def.get('description', '')
-            print(f'  {i}. {icon}  {name} — {desc}')
+            line = Text(f'  {i}. ')
+            line.append_text(Text.from_markup(icon))
+            line.append(f'  {name} — {desc}')
+            console.print(line)
         print(f'  q. Quit')
         print('')
         choice = input('Select: ').strip()
