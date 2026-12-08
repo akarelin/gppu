@@ -8,9 +8,11 @@ import zipfile
 from pathlib import Path
 
 from gppu.session_archives import (
+    backfill_archive_to_d26,
     classify_archive_member,
     inspect_session_archive,
     is_probable_llm_archive_uri,
+    parse_hermes_session_json,
     staged_archive_members,
 )
 
@@ -106,3 +108,122 @@ def test_inspect_and_selective_stage_zip_and_tar_gz(tmp_path: Path) -> None:
     with staged_archive_members(tpath, [trep.session_members[0].member_path], stage_root=tmp_path / "stage") as staged:
         assert list(staged.keys()) == ["export/conversations.json"]
         assert json.loads(staged["export/conversations.json"].read_text(encoding="utf-8"))[0]["id"] == "c1"
+
+
+def test_parse_hermes_session_json_and_rollback_isolated_d26_backfill(tmp_path: Path) -> None:
+    import uuid
+    import psycopg2
+    from gppu import glob
+
+    cc_uid = str(uuid.uuid4())
+    cx_uid = str(uuid.uuid4())
+    web_uid = str(uuid.uuid4())
+    hermes_uid = f"session_20261206_120000_{uuid.uuid4().hex[:8]}"
+
+    cc_jsonl = "\n".join([
+        json.dumps({"type": "user", "sessionId": cc_uid, "uuid": "u1", "timestamp": "2026-12-06T10:00:00Z", "cwd": "D:/Dev/RAN", "message": {"role": "user", "content": "Archive CC prompt"}}),
+        json.dumps({"type": "assistant", "sessionId": cc_uid, "uuid": "u2", "timestamp": "2026-12-06T10:01:00Z", "message": {"role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "Archive CC reply"}]}}),
+    ]) + "\n"
+    cx_jsonl = "\n".join([
+        json.dumps({"type": "session_meta", "timestamp": "2026-12-06T11:00:00Z", "payload": {"id": cx_uid, "cwd": "D:/Dev/CRAP"}}),
+        json.dumps({"type": "response_item", "timestamp": "2026-12-06T11:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Archive Codex prompt"}]}}),
+    ]) + "\n"
+    claude_web = json.dumps([
+        {
+            "uuid": web_uid,
+            "name": "Archive Web Claude Chat",
+            "created_at": "2026-12-06T12:00:00Z",
+            "updated_at": "2026-12-06T12:05:00Z",
+            "chat_messages": [
+                {"sender": "human", "text": "Hello from export zip", "created_at": "2026-12-06T12:00:01Z"},
+                {"sender": "assistant", "text": "Hi Alex from export", "created_at": "2026-12-06T12:01:00Z"},
+            ],
+        }
+    ])
+    hermes_obj = {
+        "session_id": hermes_uid,
+        "model": "claude-opus-4-6",
+        "session_start": "2026-12-06T13:00:00Z",
+        "last_updated": "2026-12-06T13:02:00Z",
+        "messages": [
+            {"role": "user", "content": "Hermes archive question", "timestamp": "2026-12-06T13:00:05Z"},
+            {"role": "assistant", "content": "Hermes archive answer", "timestamp": "2026-12-06T13:01:00Z"},
+        ],
+    }
+    hermes_file = tmp_path / f"{hermes_uid}.json"
+    hermes_file.write_text(json.dumps(hermes_obj), encoding="utf-8")
+    parsed_h = parse_hermes_session_json(hermes_file)
+    assert parsed_h is not None
+    assert parsed_h["harness"] == "hermes"
+    assert parsed_h["uid"] == hermes_uid
+    assert len(parsed_h["messages"]) == 2
+
+    zpath = tmp_path / "prsvtr_20261206_unit_test.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr(f"alex-pc/.claude/projects/D--Dev-RAN/{cc_uid}.jsonl", cc_jsonl)
+        zf.writestr(f"alex-pc/.codex/sessions/2026/12/06/rollout-2026-12-06-{cx_uid}.jsonl", cx_jsonl)
+        zf.writestr("exports/claude/conversations.json", claude_web)
+        zf.writestr(f"alex-mac/.hermes/sessions/{hermes_uid}.json", json.dumps(hermes_obj))
+
+    d26_url = str(glob("connections/postgres/pg/databases/d26/uri"))
+    con = psycopg2.connect(d26_url)
+    try:
+        # 1. Dry-run writes nothing
+        dry = backfill_archive_to_d26(
+            zpath,
+            d26_url,
+            dry_run=True,
+            locations={},
+            stage_root=tmp_path / "stage",
+            pg_conn=con,
+        )
+        assert dry["dry_run"] is True
+        assert dry["members_selected"] == 4
+        assert dry["sessions_inserted"] == 0
+
+        # 2. Live execution inside rollback-isolated transaction
+        res1 = backfill_archive_to_d26(
+            zpath,
+            d26_url,
+            dry_run=False,
+            locations={},
+            stage_root=tmp_path / "stage",
+            pg_conn=con,
+        )
+        assert res1["errors"] == []
+        assert res1["members_extracted"] == 4
+        assert res1["sessions_inserted"] == 4
+        assert res1["messages_inserted"] >= 7
+        assert set(res1["by_harness"].keys()) == {"cc", "cx", "claude_ai", "hermes"}
+
+        with con.cursor() as cur:
+            cur.execute(
+                """
+                SELECT meta->>'harness', meta->>'uid', (data->>'stored_messages')::int, meta->'files'
+                FROM ONLY sessions.sessions
+                WHERE meta->>'uid' = ANY(%s)
+                """,
+                ([cc_uid, cx_uid, web_uid, hermes_uid],),
+            )
+            rows = cur.fetchall()
+            assert len(rows) == 4
+            for h, u, stored_cnt, files_meta in rows:
+                assert stored_cnt >= 1
+                assert any("!" in k and v.get("source") == "archive_backfill" for k, v in files_meta.items())
+
+        # 3. Second run in same transaction is 100% idempotent no-op
+        res2 = backfill_archive_to_d26(
+            zpath,
+            d26_url,
+            dry_run=False,
+            locations={},
+            stage_root=tmp_path / "stage",
+            pg_conn=con,
+        )
+        assert res2["members_selected"] == 0
+        assert res2["members_skipped_existing"] == 4
+        assert res2["sessions_inserted"] == 0
+        assert res2["messages_inserted"] == 0
+    finally:
+        con.rollback()
+        con.close()
