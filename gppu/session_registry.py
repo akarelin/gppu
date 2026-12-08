@@ -37,6 +37,9 @@ HARNESS_ALIASES: dict[str, str] = {
     "claude-code": "cc",
     "claude_code": "cc",
     "claude-code-subagent": "cc",
+    "claude_ai": "claude_ai",
+    "claude.ai": "claude_ai",
+    "claude-ai": "claude_ai",
     "cx": "cx",
     "codex": "cx",
     "agy": "agy",
@@ -54,9 +57,17 @@ HARNESS_ALIASES: dict[str, str] = {
 
 STORE_TRUST_ORDER: tuple[str, ...] = (
     "sd_agents",
+    "lake_timeseries",
+    "fileindexer",
+    "lake_exports",
     "hook",
     "api",
+    "five_ld",
+    "prior_ld",
+    "chatgpt",
+    "claude_ai",
     "files",
+    "fs",
     "index",
     "agent/session-manager",
     "timeline",
@@ -851,6 +862,10 @@ def parse_session_file(
         models = tuple(sorted(str(m) for m in (parsed.get("models") or ()) if m))
         raw_times = parsed.get("times") or ()
     else:
+        from uuid import uuid5
+        from .fs.handlers import NAMESPACE, Record
+        from .gppu import TimeSpan
+
         raw_uid = getattr(SessionHandler, SessionHandler.UID[resolved_harness])(line_tuple, fp) or uid
         raw_parent = handler_parent
         title = None
@@ -859,6 +874,19 @@ def parse_session_file(
         cwd = cwd_from_path(str(fp))
         models = tuple(SessionHandler._models(line_tuple))
         raw_times = tuple(SessionHandler._timestamps(line_tuple))
+        if keep_messages:
+            msg_uid_base = str(raw_uid or fp.stem)
+            for idx, turn in enumerate(turns_seq, offset_lines + 1):
+                muid = str(uuid5(NAMESPACE, f"{resolved_harness}/{msg_uid_base}/{idx}"))
+                all_msgs.append(
+                    Record(
+                        type=turn.role,
+                        span=TimeSpan(ts=turn.timestamp) if turn.timestamp else None,
+                        name=first_line(turn.text) or turn.role,
+                        data=strip_nul({"role": turn.role, "content": turn.text}),
+                        meta={"uid": muid, "line": idx},
+                    )
+                )
 
     norm_uid, comp_parent, comp_sub, uid_alias = normalize_session_uid(raw_uid)
     norm_parent, _, parent_sub, _ = normalize_session_uid(raw_parent or comp_parent)
