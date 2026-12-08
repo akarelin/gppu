@@ -682,6 +682,16 @@ def test_human_messages_leave_out_generated_text_and_envelopes(tmp_path: Path) -
   assert SessionHandler.human_messages(turns) == ('Summarize the page',)
   assert SessionHandler.typed('/clear') == ''
   assert SessionHandler.typed('<realtime_delegation><input>Fix the light</input></realtime_delegation>') == 'Fix the light'
+  assert SessionHandler.typed('<ide_opened_file>Opened AGENTS.md</ide_opened_file>\n\nHarmonize preamble') == 'Harmonize preamble'
+  assert SessionHandler.typed('<ide_selection>line 1\nline 2</ide_selection>\n\nFix regex') == 'Fix regex'
+  assert SessionHandler.typed('<ide_opened_file>Opened AGENTS.md</ide_opened_file>') == ''
+  assert SessionHandler.typed('reply ok') == ''
+  assert SessionHandler.typed('Reply with the word ok.') == ''
+  assert SessionHandler.typed('reply with exactly: PONG') == ''
+  assert SessionHandler.typed('Reply with exactly CODEX_OK. Do not use tools.') == ''
+  assert SessionHandler.typed('Hook diagnostic only. Reply OK without using tools.') == ''
+  assert SessionHandler.typed('Your last reply to Alex is quoted below. He will hear it read aloud.') == ''
+  assert SessionHandler._topic((SessionTurn('user', '\\', None), SessionTurn('user', 'Real second prompt', None))) == 'Real second prompt'
 
 
 def test_a_claude_code_topic_keeps_generated_text(tmp_path: Path) -> None:

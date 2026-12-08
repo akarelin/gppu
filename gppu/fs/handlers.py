@@ -109,10 +109,15 @@ NON_HUMAN = (
     re.compile(r"^\s*#\s*AGENTS\.md instructions\b", re.I),
     # .. A probe that verifies a session's setup by demanding a fixed token back.
     re.compile(
-        r"\b(?:reply|respond|output|answer)(?:\s+with)?(?:\s+the)?(?:\s+single)?"
-        r"(?:\s+word)?\s+(?:exactly\s+)?[A-Z][A-Z0-9_]{2,}[.!]?\s*$",
-        re.I | re.M,
+        r"^\s*(?:hook diagnostic only\.?\s*)?(?:reply|respond|output|answer)"
+        r"(?:\s+with)?(?:\s+the)?(?:\s+single)?(?:\s+word)?(?:\s+exactly)?\s*:?\s*"
+        r"(?:ok|[A-Z][A-Z0-9_]{1,})(?:\s+only)?[.!;,]*"
+        r"(?:\s*(?:do not (?:use|call) tools|without using tools)[.!]?)?\s*$",
+        re.I,
     ),
+    # .. Automated read-aloud summarizer and read-only connectivity probe sessions.
+    re.compile(r"^\s*Your last reply to Alex is quoted below\.", re.I),
+    re.compile(r"^\s*This is a read-only connectivity check\.", re.I),
     # .. The summary the harness writes in place of a turn when context runs out.
     re.compile(
         r"^\s*This session is being continued from a previous conversation\b", re.I
@@ -129,6 +134,10 @@ NON_HUMAN = (
     re.compile(r"^\s*Continuing from \[[^\]]*\]\(chatgpt-conversation://", re.I),
 )
 ENVELOPE = re.compile(r"\A.*?^##\s*My request for Codex:[^\S\n]*$", re.S | re.M)
+IDE_CONTEXT = re.compile(
+    r"^(?:\s*<(ide_opened_file|ide_selection)\b[^>]*>.*?</\1>\s*)+",
+    re.I | re.S,
+)
 REALTIME_INPUT = re.compile(
     r"<realtime_delegation>\s*<input>(.*?)</input>", re.I | re.S
 )
@@ -1563,11 +1572,12 @@ class SessionHandler(FileHandler):
             if turn.role != "user" or turn.meta or turn.sidechain:
                 continue
             if text := SessionHandler.typed(turn.text):
-                return " ".join(
-                    "".join(
-                        " " if char in UNSAFE else char for char in text.splitlines()[0]
-                    ).split()
-                )
+                for raw_line in text.splitlines():
+                    clean = " ".join(
+                        "".join(" " if char in UNSAFE else char for char in raw_line).split()
+                    )
+                    if clean:
+                        return clean
         return ""
 
     @staticmethod
@@ -1606,6 +1616,7 @@ class SessionHandler(FileHandler):
         elif match := USER_REQUEST.search(text):
             text = match.group(1)
         text = ENVELOPE.sub("", text, count=1).strip()
+        text = IDE_CONTEXT.sub("", text).strip()
         if not text or any(pattern.search(text) for pattern in NON_HUMAN):
             return ""
         first = text.splitlines()[0].strip()
