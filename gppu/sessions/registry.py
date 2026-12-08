@@ -19,6 +19,7 @@ from typing import Any
 SESSION_TIME_FLOOR = datetime(2023, 1, 1, tzinfo=UTC)
 SESSION_TIME_FUTURE_TOLERANCE = timedelta(days=1)
 NAME_LIMIT = 200
+REPRO_RECORD_TYPE = "session-repro"
 
 _AGENT_COMPOSITE_RE = re.compile(
     r"^(?P<parent>[0-9a-fA-F-]{36})(?:#agent-|__subagent-)(?P<agent>.+)$"
@@ -278,6 +279,8 @@ def _is_codex_conversion(
     older: Sequence[Mapping[str, Any]],
     newer: Sequence[Mapping[str, Any]],
     harness: str | None,
+    *,
+    require_covered: bool = False,
 ) -> bool:
     if harness != "cx":
         return False
@@ -289,6 +292,8 @@ def _is_codex_conversion(
     )
     if omitted_ctx:
         left = [r for r in left if r.get("type") != "turn_context"]
+    if require_covered and len(left) > len(newer):
+        return False
     limit = min(len(left), len(newer))
     if limit == 0:
         return False
@@ -307,6 +312,97 @@ def _is_codex_conversion(
     return True
 
 
+def _repro_source_hashes(records: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """Collect pre-repro content hash provenance declared on `session-repro` record(s) in `records`."""
+    hashes: set[str] = set()
+    for rec in records:
+        if rec.get("type") != REPRO_RECORD_TYPE:
+            continue
+        repro = rec.get("repro")
+        if not isinstance(repro, Mapping):
+            continue
+        sh = repro.get("source_hash")
+        if isinstance(sh, str) and sh.strip():
+            hashes.add(sh.strip())
+        raw_list = repro.get("source_hashes")
+        if isinstance(raw_list, (list, tuple, set, frozenset)):
+            for h in raw_list:
+                if isinstance(h, str) and h.strip():
+                    hashes.add(h.strip())
+    return frozenset(hashes)
+
+
+def _analyze_transcript_copies(
+    copies: Sequence[Mapping[str, Any]],
+) -> tuple[int, list[list[Mapping[str, Any]]], list[set[int]]]:
+    """Select the canonical copy index and compute repro-provenance supersession relations."""
+    n = len(copies)
+    recs: list[list[Mapping[str, Any]]] = [list(item["records"]) for item in copies]
+    ids = [
+        (
+            item.get("uid"),
+            item.get("harness"),
+            item.get("parent_uid"),
+            bool(item.get("subagent")),
+        )
+        for item in copies
+    ]
+    prov = [_repro_source_hashes(r) for r in recs]
+    supersedes: list[set[int]] = [set() for _ in range(n)]
+
+    if any(prov):
+        rec_hashes = [evidence_hash(r) for r in recs]
+        for a in range(n):
+            if not prov[a]:
+                continue
+            for b in range(n):
+                if a == b or ids[a] != ids[b]:
+                    continue
+                if rec_hashes[b] != rec_hashes[a] and rec_hashes[b] in prov[a] and rec_hashes[a] not in prov[b]:
+                    supersedes[a].add(b)
+
+        # Propagate through chains (`a` supersedes `b`, `b` supersedes `c`) and copies strictly covered
+        # by a superseded raw copy (identical, strict prefix, or narrower legacy Codex conversion).
+        changed = True
+        while changed:
+            changed = False
+            for a in range(n):
+                if not supersedes[a]:
+                    continue
+                additions: set[int] = set()
+                for b in supersedes[a]:
+                    for c in supersedes[b]:
+                        if c != a and c not in supersedes[a] and a not in supersedes[c]:
+                            additions.add(c)
+                    for c in range(n):
+                        if c == a or c == b or c in supersedes[a] or ids[c] != ids[b]:
+                            continue
+                        if a in supersedes[c] or rec_hashes[c] == rec_hashes[a]:
+                            continue
+                        rc, rb = recs[c], recs[b]
+                        if (
+                            rc == rb
+                            or (len(rc) < len(rb) and rc == rb[: len(rc)])
+                            or _is_codex_conversion(rc, rb, copies[b].get("harness"), require_covered=True)
+                        ):
+                            additions.add(c)
+                if additions:
+                    supersedes[a].update(additions)
+                    changed = True
+
+    superseded_idx = {b for targets in supersedes for b in targets}
+    cand_idx = max(
+        range(n),
+        key=lambda i: (
+            0 if i in superseded_idx else 1,
+            len(recs[i]),
+            1 if _is_paginated_codex(recs[i], copies[i].get("harness")) else 0,
+            str(copies[i]["source"]),
+        ),
+    )
+    return cand_idx, recs, supersedes
+
+
 def compare_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Compare multiple transcript copies of the same session without discarding conflicts.
 
@@ -320,15 +416,9 @@ def compare_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, 
     if not copies:
         return {"status": "unavailable", "canonical_source": "", "copies": []}
 
-    candidate = max(
-        copies,
-        key=lambda item: (
-            len(item["records"]),
-            1 if _is_paginated_codex(item["records"], item.get("harness")) else 0,
-            str(item["source"]),
-        ),
-    )
-    cand_records = list(candidate["records"])
+    cand_idx, recs, supersedes = _analyze_transcript_copies(copies)
+    candidate = copies[cand_idx]
+    cand_records = recs[cand_idx]
     cand_id = (
         candidate.get("uid"),
         candidate.get("harness"),
@@ -339,8 +429,8 @@ def compare_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, 
 
     results: list[dict[str, Any]] = []
     conflict = False
-    for item in copies:
-        other = list(item["records"])
+    for i, item in enumerate(copies):
+        other = recs[i]
         item_id = (
             item.get("uid"),
             item.get("harness"),
@@ -351,12 +441,14 @@ def compare_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, 
         if not same_id:
             relation = "conflict"
             conflict = True
-        elif item["source"] == candidate["source"]:
+        elif i == cand_idx:
             relation = "canonical"
         elif cand_hash and item.get("content_hash") == cand_hash:
             relation = "identical"
         elif other == cand_records:
             relation = "same_records"
+        elif i in supersedes[cand_idx]:
+            relation = "superseded"
         elif len(other) <= len(cand_records) and other == cand_records[: len(other)]:
             relation = "prefix"
         elif _is_codex_conversion(other, cand_records, candidate.get("harness")) or _is_codex_conversion(
@@ -564,7 +656,7 @@ def reconstruct_session(
         elif rel == "canonical" and addr:
             canonical_source = str(addr)
             has_transcript = True
-        elif rel in ("identical", "same_records", "prefix", "native_format_conversion"):
+        elif rel in ("identical", "same_records", "prefix", "native_format_conversion", "superseded"):
             has_transcript = True
 
     span_start = min(starts) if starts else None
@@ -715,7 +807,7 @@ def parse_session_file(
     - When `strict=True`, raises `ValueError` on empty files or unrecognized harnesses.
     - When `strict=False`, returns an empty/unrecognized `ParsedSessionFile` cleanly for incremental pipelines.
     """
-    from .fs.handlers import SNIFF, SessionHandler
+    from ..fs.handlers import SNIFF, SessionHandler
 
     fp = Path(path).absolute()
     file_size = fp.stat().st_size
@@ -864,8 +956,8 @@ def parse_session_file(
         raw_times = parsed.get("times") or ()
     else:
         from uuid import uuid5
-        from .fs.handlers import NAMESPACE, Record
-        from .gppu import TimeSpan
+        from ..fs.handlers import NAMESPACE, Record
+        from ..gppu import TimeSpan
 
         raw_uid = getattr(SessionHandler, SessionHandler.UID[resolved_harness])(line_tuple, fp) or uid
         raw_parent = handler_parent
@@ -965,15 +1057,9 @@ def diff_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any
     if compared["status"] != "conflict" or len(copies) < 2:
         return compared
 
-    candidate = max(
-        copies,
-        key=lambda item: (
-            len(item["records"]),
-            1 if _is_paginated_codex(item["records"], item.get("harness")) else 0,
-            str(item["source"]),
-        ),
-    )
-    cand_records = list(candidate["records"])
+    cand_idx, recs, _ = _analyze_transcript_copies(copies)
+    candidate = copies[cand_idx]
+    cand_records = recs[cand_idx]
     by_source = {str(item["source"]): item for item in copies}
 
     for entry in compared["copies"]:
@@ -1045,9 +1131,18 @@ def merge_transcript_records(
             return target
         if len(target) <= len(source) and target == source[: len(target)]:
             return source
-        if _is_codex_conversion(source, target, norm_harness) and len(target) >= len(source):
+        target_prov = _repro_source_hashes(target)
+        source_prov = _repro_source_hashes(source)
+        if target_prov or source_prov:
+            target_hash = evidence_hash(target)
+            source_hash = evidence_hash(source)
+            if source_hash in target_prov and target_hash not in source_prov:
+                return target
+            if target_hash in source_prov and source_hash not in target_prov:
+                return source
+        if _is_codex_conversion(source, target, norm_harness, require_covered=True):
             return target
-        if _is_codex_conversion(target, source, norm_harness) and len(source) >= len(target):
+        if _is_codex_conversion(target, source, norm_harness, require_covered=True):
             return source
 
     paginated = _is_paginated_codex(target, norm_harness)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from gppu.session_registry import (
+from gppu.sessions.registry import (
     compare_transcript_copies,
     cwd_from_path,
     diff_transcript_copies,
@@ -317,3 +317,291 @@ def test_diff_and_merge_transcript_records():
     assert len(cx_combined) == 3
     assert [r["ordinal"] for r in cx_combined] == [0, 1, 2]
     assert sum(1 for r in cx_combined if r["type"] == "session_meta") == 1
+
+
+def test_compare_transcript_copies_repro_supersedes_raw_and_flags_diverged_raw(tmp_path: Path):
+    from gppu.sessions.repro import reprocess_jsonl_records, set_jsonl_folder_override
+
+    uid = "12121212-1212-4121-8121-121212121212"
+    raw_records = [
+        {"type": "user", "sessionId": uid, "uuid": "u0", "parentUuid": None, "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:00Z", "message": {"role": "user", "content": "/clear"}},
+        {"type": "user", "sessionId": uid, "uuid": "u1", "parentUuid": "u0", "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:05Z", "message": {"role": "user", "content": "Build repor tracking"}},
+        {"type": "assistant", "sessionId": uid, "uuid": "a1", "parentUuid": "u1", "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:10Z", "message": {"role": "assistant", "content": "Done"}},
+        {"type": "user", "sessionId": uid, "uuid": "u2", "parentUuid": "a1", "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:15Z", "message": {"role": "user", "content": "/exit"}},
+        {"type": "user", "sessionId": uid, "uuid": "u3", "parentUuid": "u2", "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:16Z", "message": {"role": "user", "content": "<command-name>/status</command-name>"}},
+    ]
+    raw_hash = evidence_hash(raw_records)
+
+    def fake_llm(ctx, numbered, folders, *, model="haiku"):
+        return {
+            "messages": [{"idx": numbered[0][0], "category": "spec", "clean_text": "Build repro tracking."}],
+            "folder": {"resolved_folder": "RAN", "status": "ok", "reason": "", "confidence": "high"},
+        }
+
+    repro_out = reprocess_jsonl_records(raw_records, known_folders=("RAN",), dev_root=None, llm_fn=fake_llm)
+    repro_records = repro_out["records"]
+    assert len(repro_records) < len(raw_records)  # junk removed -> reprocessed copy has fewer lines than raw!
+    assert repro_out["session_repro"]["source_hash"] == raw_hash
+    assert raw_hash in repro_out["session_repro"]["source_hashes"]
+
+    # 1. Clean supersede: reprocessed copy (shorter) vs untouched raw mirror (longer) -> ready, repro canonical, raw superseded
+    clean = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records, "content_hash": raw_hash},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records, "content_hash": evidence_hash(repro_records)},
+        ]
+    )
+    assert clean["status"] == "ready"
+    assert clean["canonical_source"] == "local/repro.jsonl"
+    assert {c["source"]: c["relation"] for c in clean["copies"]} == {
+        "local/repro.jsonl": "canonical",
+        "sd_agents/raw.jsonl": "superseded",
+    }
+
+    # Also works when content_hash is omitted from copy descriptors
+    clean_no_hash = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+        ]
+    )
+    assert clean_no_hash["status"] == "ready"
+    assert clean_no_hash["canonical_source"] == "local/repro.jsonl"
+    assert {c["source"]: c["relation"] for c in clean_no_hash["copies"]} == {
+        "local/repro.jsonl": "canonical",
+        "sd_agents/raw.jsonl": "superseded",
+    }
+
+    # 2. 3-copy transitive case: older raw prefix (even with more lines than repro!) + raw + repro -> all ready!
+    raw_prefix = raw_records[:4]
+    assert len(raw_prefix) > len(repro_records)
+    three_way = compare_transcript_copies(
+        [
+            {"source": "archive/prefix.jsonl", "uid": uid, "harness": "cc", "records": raw_prefix},
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+        ]
+    )
+    assert three_way["status"] == "ready"
+    assert three_way["canonical_source"] == "local/repro.jsonl"
+    assert {c["source"]: c["relation"] for c in three_way["copies"]} == {
+        "local/repro.jsonl": "canonical",
+        "sd_agents/raw.jsonl": "superseded",
+        "archive/prefix.jsonl": "superseded",
+    }
+
+    # 3. Resumed after repro + second repro: supersedes untouched raw, synced pre-resume repro, and pre-repro resumed copy
+    new_turn = {"type": "user", "sessionId": uid, "uuid": "u4", "parentUuid": "a1", "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:05:00Z", "message": {"role": "user", "content": "continue"}}
+    resumed_before_repro2 = [*repro_records, new_turn]
+    # Before second repro: resumed copy supersedes raw and has pre-resume repro as prefix
+    resumed_cmp = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "sd_agents/repro1.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+            {"source": "local/resumed.jsonl", "uid": uid, "harness": "cc", "records": resumed_before_repro2},
+        ]
+    )
+    assert resumed_cmp["status"] == "ready"
+    assert resumed_cmp["canonical_source"] == "local/resumed.jsonl"
+    assert {c["source"]: c["relation"] for c in resumed_cmp["copies"]} == {
+        "local/resumed.jsonl": "canonical",
+        "sd_agents/repro1.jsonl": "prefix",
+        "sd_agents/raw.jsonl": "superseded",
+    }
+
+    repro2_out = reprocess_jsonl_records(resumed_before_repro2, known_folders=("RAN",), dev_root=None, deterministic_only=True)
+    repro2_records = repro2_out["records"]
+    assert repro2_out["session_repro"]["source_hash"] == raw_hash
+    repro2_cmp = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "sd_agents/repro1.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+            {"source": "local/repro2.jsonl", "uid": uid, "harness": "cc", "records": repro2_records},
+        ]
+    )
+    assert repro2_cmp["status"] == "ready"
+    assert repro2_cmp["canonical_source"] == "local/repro2.jsonl"
+    assert {c["source"]: c["relation"] for c in repro2_cmp["copies"]} == {
+        "local/repro2.jsonl": "canonical",
+        "sd_agents/repro1.jsonl": "superseded",
+        "sd_agents/raw.jsonl": "superseded",
+    }
+
+    # 4. Manual folder override preserves provenance against both raw and pre-override reprocessed mirrors
+    ov_path = _write_jsonl(tmp_path / f"{uid}.jsonl", repro_records)
+    set_jsonl_folder_override(ov_path, "RAN/Hosts")
+    ov_parsed = parse_session_file(ov_path, keep_lines=True, compute_hash=True, strict=True)
+    ov_cmp = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "sd_agents/repro1.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+            ov_parsed.to_copy_descriptor(source="local/overridden.jsonl"),
+        ]
+    )
+    assert ov_cmp["status"] == "ready"
+    assert ov_cmp["canonical_source"] == "local/overridden.jsonl"
+
+    # 5. Diverged raw copy with newer turns NOT covered by source_hash MUST STILL flag conflict!
+    raw_with_newer_turn = [
+        *raw_records,
+        {"type": "user", "sessionId": uid, "uuid": "u_mac", "parentUuid": "u3", "cwd": "/Users/alex/RAN", "timestamp": "2026-12-08T10:10:00Z", "message": {"role": "user", "content": "New turn on alex-mac"}},
+    ]
+    diverged_newer = diff_transcript_copies(
+        [
+            {"source": "sd_agents/raw_newer.jsonl", "uid": uid, "harness": "cc", "records": raw_with_newer_turn},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+        ]
+    )
+    assert diverged_newer["status"] == "conflict"
+    assert diverged_newer["canonical_source"] == ""
+    assert any(c["relation"] == "conflict" and "divergence" in c for c in diverged_newer["copies"])
+
+    # 6. Diverged raw copy with edited content (same length or shorter) MUST STILL flag conflict!
+    raw_edited = [dict(r) for r in raw_records]
+    raw_edited[2] = {**raw_edited[2], "message": {"role": "assistant", "content": "Different reply"}}
+    diverged_edit = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw_edited.jsonl", "uid": uid, "harness": "cc", "records": raw_edited},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+        ]
+    )
+    assert diverged_edit["status"] == "conflict"
+    assert diverged_edit["canonical_source"] == ""
+
+    # 7. Two independently reprocessed copies from the same raw ancestor that differ MUST flag conflict!
+    repro_alt = reprocess_jsonl_records(
+        raw_records,
+        known_folders=("RAN",),
+        dev_root=None,
+        llm_fn=lambda ctx, num, f, **kw: {
+            "messages": [{"idx": num[0][0], "category": "decision", "clean_text": "Build repro tracking now."}],
+            "folder": {"resolved_folder": "RAN", "status": "ok", "reason": "", "confidence": "high"},
+        },
+    )["records"]
+    dual_repro_conflict = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": uid, "harness": "cc", "records": raw_records},
+            {"source": "pc/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+            {"source": "mac/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_alt},
+        ]
+    )
+    assert dual_repro_conflict["status"] == "conflict"
+    assert dual_repro_conflict["canonical_source"] == ""
+
+    # 8. Mismatched session identity MUST flag conflict even if provenance hash matches!
+    wrong_uid = compare_transcript_copies(
+        [
+            {"source": "sd_agents/raw.jsonl", "uid": "other-uid", "harness": "cc", "records": raw_records},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cc", "records": repro_records},
+        ]
+    )
+    assert wrong_uid["status"] == "conflict"
+
+    # 9. merge_transcript_records(..., same_session=True) keeps reprocessed copy without resurrecting junk,
+    #    while diverged raw copy still merges its unseen turn!
+    merged_clean = merge_transcript_records("cc", repro_records, raw_records, same_session=True)
+    assert merged_clean == repro_records
+    merged_rev = merge_transcript_records("cc", raw_records, repro_records, same_session=True)
+    assert merged_rev == repro_records
+    merged_diverged = merge_transcript_records("cc", repro_records, raw_with_newer_turn, same_session=True)
+    assert any(r.get("uuid") == "u_mac" for r in merged_diverged)
+
+    # 10. reconstruct_session recognizes "superseded" as a transcript copy (copy_status="ready")
+    rec = reconstruct_session(
+        uid,
+        None,
+        [{"source": "sd_agents", "source_id": "raw.jsonl", "harness": "cc", "relation": "superseded"}],
+        now=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+    )
+    assert rec["data"]["copy_status"] == "ready"
+
+
+def test_compare_transcript_copies_reprocessed_paginated_codex_vs_raw():
+    from gppu.sessions.repro import reprocess_jsonl_records
+
+    uid = "34343434-3434-4343-8343-343434343434"
+    cx_raw = [
+        {"ordinal": 0, "timestamp": "2026-12-08T11:00:00Z", "type": "session_meta", "payload": {"id": uid, "cwd": "/Users/alex/RAN", "history_mode": "paginated"}},
+        {"ordinal": 1, "timestamp": "2026-12-08T11:00:02Z", "type": "event_msg", "payload": {"type": "user_message", "message": "/clear"}},
+        {"ordinal": 2, "timestamp": "2026-12-08T11:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "/clear"}]}},
+        {"ordinal": 3, "timestamp": "2026-12-08T11:00:05Z", "type": "event_msg", "payload": {"type": "user_message", "message": "continue"}},
+        {"ordinal": 4, "timestamp": "2026-12-08T11:00:05Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}},
+        {"ordinal": 5, "timestamp": "2026-12-08T11:00:09Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}},
+    ]
+    cx_repro = reprocess_jsonl_records(cx_raw, dev_root=None, deterministic_only=True)["records"]
+    assert len(cx_repro) < len(cx_raw)
+
+    ready = compare_transcript_copies(
+        [
+            {"source": "sd/raw.jsonl", "uid": uid, "harness": "cx", "records": cx_raw},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cx", "records": cx_repro},
+        ]
+    )
+    assert ready["status"] == "ready"
+    assert ready["canonical_source"] == "local/repro.jsonl"
+    assert {c["source"]: c["relation"] for c in ready["copies"]} == {
+        "local/repro.jsonl": "canonical",
+        "sd/raw.jsonl": "superseded",
+    }
+
+    # Newer turn in raw Codex mirror still conflicts!
+    cx_raw_newer = [
+        *cx_raw,
+        {"ordinal": 6, "timestamp": "2026-12-08T11:10:00Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Extra turn"}]}},
+    ]
+    conflict = compare_transcript_copies(
+        [
+            {"source": "sd/raw_newer.jsonl", "uid": uid, "harness": "cx", "records": cx_raw_newer},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cx", "records": cx_repro},
+        ]
+    )
+    assert conflict["status"] == "conflict"
+    assert conflict["canonical_source"] == ""
+
+    # Legacy Codex with omitted turn_context lines (longer raw line count!) + paginated + reprocessed -> all ready!
+    cx_legacy_ctx = [
+        {"timestamp": "2026-12-08T11:00:00Z", "type": "session_meta", "payload": {"id": uid, "cwd": "/Users/alex/RAN"}},
+        {"timestamp": "2026-12-08T11:00:01Z", "type": "turn_context", "payload": {"cwd": "/Users/alex/RAN"}},
+        {"timestamp": "2026-12-08T11:00:02Z", "type": "event_msg", "payload": {"type": "user_message", "message": "/clear"}},
+        {"timestamp": "2026-12-08T11:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "/clear"}]}},
+        {"timestamp": "2026-12-08T11:00:04Z", "type": "turn_context", "payload": {"cwd": "/Users/alex/RAN"}},
+        {"timestamp": "2026-12-08T11:00:05Z", "type": "event_msg", "payload": {"type": "user_message", "message": "continue"}},
+        {"timestamp": "2026-12-08T11:00:05Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}},
+        {"timestamp": "2026-12-08T11:00:09Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}},
+    ]
+    assert len(cx_legacy_ctx) > len(cx_raw)
+    ctx_ready = compare_transcript_copies(
+        [
+            {"source": "archive/legacy.jsonl", "uid": uid, "harness": "cx", "records": cx_legacy_ctx},
+            {"source": "sd/raw.jsonl", "uid": uid, "harness": "cx", "records": cx_raw},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cx", "records": cx_repro},
+        ]
+    )
+    assert ctx_ready["status"] == "ready"
+    assert ctx_ready["canonical_source"] == "local/repro.jsonl"
+    assert {c["source"]: c["relation"] for c in ctx_ready["copies"]} == {
+        "local/repro.jsonl": "canonical",
+        "sd/raw.jsonl": "superseded",
+        "archive/legacy.jsonl": "superseded",
+    }
+    # Merging paginated Codex with legacy Codex that only differs by omitted turn_context keeps paginated verbatim
+    assert merge_transcript_records("cx", cx_raw, cx_legacy_ctx, same_session=True) == cx_raw
+
+    # Legacy Codex with an EXTRA uncovered turn beyond paginated MUST still flag conflict!
+    cx_legacy_extra = [
+        *cx_legacy_ctx,
+        {"timestamp": "2026-12-08T11:12:00Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Uncovered turn"}]}},
+    ]
+    ctx_conflict = compare_transcript_copies(
+        [
+            {"source": "archive/legacy_extra.jsonl", "uid": uid, "harness": "cx", "records": cx_legacy_extra},
+            {"source": "sd/raw.jsonl", "uid": uid, "harness": "cx", "records": cx_raw},
+            {"source": "local/repro.jsonl", "uid": uid, "harness": "cx", "records": cx_repro},
+        ]
+    )
+    assert ctx_conflict["status"] == "conflict"
+
+    # Malformed and cyclic provenance hashes must never crash or falsely supersede
+    bad_a = [{"type": "user", "sessionId": uid, "uuid": "m1", "message": {"role": "user", "content": "A"}}, {"type": "session-repro", "repro": {"source_hash": None, "source_hashes": "bad"}}]
+    bad_b = [{"type": "user", "sessionId": uid, "uuid": "m1", "message": {"role": "user", "content": "B"}}, {"type": "session-repro", "repro": "not-a-map"}]
+    assert compare_transcript_copies([{"source": "a", "uid": uid, "harness": "cc", "records": bad_a}, {"source": "b", "uid": uid, "harness": "cc", "records": bad_b}])["status"] == "conflict"

@@ -1,4 +1,4 @@
-"""Tests for `gppu.session_archives` (candidate classification, zero-extraction inspection, selective staging)."""
+"""Tests for `gppu.sessions.archives` (candidate classification, zero-extraction inspection, selective staging)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-from gppu.session_archives import (
+from gppu.sessions.archives import (
     backfill_archive_to_d26,
     classify_archive_member,
     inspect_session_archive,
@@ -113,7 +113,7 @@ def test_inspect_and_selective_stage_zip_and_tar_gz(tmp_path: Path) -> None:
 def test_parse_hermes_session_json_and_rollback_isolated_d26_backfill(tmp_path: Path) -> None:
     import uuid
     import psycopg2
-    from gppu import glob
+    from gppu import Env, glob
 
     cc_uid = str(uuid.uuid4())
     cx_uid = str(uuid.uuid4())
@@ -165,6 +165,7 @@ def test_parse_hermes_session_json_and_rollback_isolated_d26_backfill(tmp_path: 
         zf.writestr("exports/claude/conversations.json", claude_web)
         zf.writestr(f"alex-mac/.hermes/sessions/{hermes_uid}.json", json.dumps(hermes_obj))
 
+    Env.reset()
     d26_url = str(glob("connections/postgres/pg/databases/d26/uri"))
     con = psycopg2.connect(d26_url)
     try:

@@ -1,6 +1,6 @@
 """Shared LLM log archive candidate classifier, zero-extraction inspector, and selective extractor.
 
-Reuses `gppu.fs.archives` (`list_archive`, `detect_archive_format`) and `gppu.session_registry`
+Reuses `gppu.fs.archives` (`list_archive`, `detect_archive_format`) and `gppu.sessions.registry`
 so Dagster26 (`sessions`) and local CLI/TUI tools (`RAN/Hosts/tui/sessions-clean.py`) share the
 exact same archive candidate rules, zero-extraction inspection, and selective extraction logic.
 """
@@ -28,18 +28,17 @@ from urllib.parse import unquote, urlparse, urlunparse
 from uuid import uuid5
 from zoneinfo import ZoneInfo
 
-from .core import Flags, Shard, ShardUUID, Span, Status
-from .fs.archives import (
+from ..core import Flags, Shard, ShardUUID, Span, Status
+from ..fs.archives import (
     DEFAULT_MAX_MEMBERS,
-    DEFAULT_MAX_NESTED_DEPTH,
     DEFAULT_MAX_STREAM_BYTES,
     ArchiveListing,
     detect_archive_format,
     list_archive,
     read_gppufs_sidecar,
 )
-from .fs.handlers import ExportHandler, NAMESPACE
-from .session_registry import (
+from ..fs.handlers import ExportHandler, NAMESPACE
+from .registry import (
     first_line,
     normalize_harness,
     normalize_session_uid,
@@ -641,7 +640,7 @@ def _pg_url_for_host_db(connections_data: Mapping[str, Any], host: str, database
 
 def _build_archive_prefix_map(locations: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
     """Build `(uri_prefix_lower, local_mount_root)` translation rules from `RAN/_config/topology/locations.yaml`."""
-    from . import detect_os, glob as gppu_glob
+    from .. import detect_os, glob as gppu_glob
 
     if locations is None:
         locations = gppu_glob("locations") or {}
@@ -1229,7 +1228,7 @@ def backfill_archive_to_d26(
 ) -> dict[str, Any]:
     """Backfill an LLM log archive (`.zip`, `.rar`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) into `d26.sessions`.
 
-    Uses `gppu.session_archives` selective extraction into `C:\\.cache` / `~/.cache`, parses members with the
+    Uses `gppu.sessions.archives` selective extraction into `C:\\.cache` / `~/.cache`, parses members with the
     exact same `parse_session_file` and `ExportHandler` used by Dagster26 and `sessions-clean`, merges
     provenance via `reconstruct_session`, and is 100% idempotent across repeated runs.
     """

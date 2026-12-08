@@ -1082,7 +1082,7 @@ def identify_session_path(
 
     Works identically for M365 Graph drive items, SMB listings, and offline OneDrive placeholders.
     """
-    from ..session_registry import cwd_from_path, normalize_session_uid
+    from ..sessions.registry import cwd_from_path, normalize_session_uid
 
     norm_parts = _normalize_parts(parts)
     if name is not None:
@@ -1287,7 +1287,7 @@ def identify_local_session_file(
     allow_parse: bool = True,
 ) -> SessionFileIdentity | None:
     """Identify a local session transcript or conversation export without hydrating offline cloud placeholders."""
-    from ..session_registry import normalize_session_uid, parse_session_file, valid_session_time
+    from ..sessions.registry import normalize_session_uid, parse_session_file, valid_session_time
     from .handlers import ExportHandler, SessionHandler
 
     fp = Path(path)
