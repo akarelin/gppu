@@ -60,6 +60,7 @@ STORE_TRUST_ORDER: tuple[str, ...] = (
     "lake_timeseries",
     "fileindexer",
     "lake_exports",
+    "archive_backfill",
     "hook",
     "api",
     "five_ld",
