@@ -707,13 +707,54 @@ def parse_session_file(
 
     fp = Path(path).absolute()
     file_size = fp.stat().st_size
-    new_lines, end_bytes = SessionHandler.read_lines(fp, offset_bytes=offset_bytes)
-
-    resolved_harness = normalize_harness(harness)
-    if not resolved_harness and new_lines:
-        resolved_harness = normalize_harness(SessionHandler._harness(tuple(new_lines[:SNIFF])))
-    if not resolved_harness and offset_bytes > 0:
-        resolved_harness = normalize_harness(SessionHandler.sniff(fp))
+    slim = not keep_lines and not keep_messages and not compute_hash
+    if slim and offset_bytes == 0:
+        new_lines: list[dict[str, Any]] = []
+        at = 0
+        sniffed_harness: str | None = normalize_harness(harness)
+        keeper = (
+            getattr(SessionHandler, SessionHandler.KEPT[sniffed_harness])
+            if sniffed_harness in SessionHandler.KEPT
+            else None
+        )
+        with fp.open("rb") as stream:
+            for raw in stream:
+                has_nl = raw.endswith(b"\n")
+                stripped = raw.strip()
+                if not stripped:
+                    if has_nl:
+                        at += len(raw)
+                    continue
+                try:
+                    value = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    if has_nl:
+                        at += len(raw)
+                        continue
+                    break
+                at += len(raw)
+                if not isinstance(value, dict):
+                    continue
+                if keeper is None and sniffed_harness is None and len(new_lines) == SNIFF:
+                    sniffed_harness = normalize_harness(SessionHandler._harness(tuple(new_lines)))
+                    keeper = (
+                        getattr(SessionHandler, SessionHandler.KEPT[sniffed_harness])
+                        if sniffed_harness in SessionHandler.KEPT
+                        else (lambda m: m)
+                    )
+                    new_lines = [keeper(m) for m in new_lines]
+                new_lines.append(keeper(value) if keeper else value)
+        end_bytes = at
+        resolved_harness = sniffed_harness or (
+            normalize_harness(SessionHandler._harness(tuple(new_lines[:SNIFF]))) if new_lines else None
+        )
+    else:
+        new_lines, end_bytes = SessionHandler.read_lines(fp, offset_bytes=offset_bytes)
+        resolved_harness = normalize_harness(harness)
+        if not resolved_harness and new_lines:
+            resolved_harness = normalize_harness(SessionHandler._harness(tuple(new_lines[:SNIFF])))
+        if not resolved_harness and offset_bytes > 0:
+            resolved_harness = normalize_harness(SessionHandler.sniff(fp))
 
     if not new_lines:
         if strict:
