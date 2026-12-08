@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from gppu import SessionObservation, Shard, ShardUUID
 from gppu.session_registry import (
     compare_transcript_copies,
     cwd_from_path,
@@ -13,29 +12,6 @@ from gppu.session_registry import (
     reconstruct_session,
     valid_session_time,
 )
-
-
-def test_session_observation_core_class_and_shard():
-    oid = ShardUUID.create(Shard.SESSIONS_INSTANCES)
-    assert oid.shard == 0x200A
-    obs = SessionObservation(
-        id=oid,
-        type="observation",
-        kind="sd_agents",
-        data={"relation": "canonical", "bytes": 1200},
-        meta={
-            "source": "sd_agents",
-            "source_id": "dotClaude/projects/D--Dev/s1.jsonl",
-            "session_uid": "s1",
-            "evidence_hash": "sha256:abc",
-            "display_name": "s1.jsonl",
-        },
-    )
-    assert obs.source == "sd_agents"
-    assert obs.source_id == "dotClaude/projects/D--Dev/s1.jsonl"
-    assert obs.session_uid == "s1"
-    assert obs.evidence_hash == "sha256:abc"
-    assert obs.relation == "canonical"
 
 
 def test_normalize_session_uid_and_harness_aliases():

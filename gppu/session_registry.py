@@ -2,7 +2,7 @@
 
 Consolidates canonical session identity normalization, multi-store provenance merging,
 time validation, path-derived cwd/host extraction, and multi-copy transcript comparison
-for Linked Data 0.4.0 (`sessions.sessions` 0x2001 and `sessions.instances` 0x200A).
+for Linked Data 0.4.0 (`sessions.sessions` 0x2001).
 """
 
 from __future__ import annotations
