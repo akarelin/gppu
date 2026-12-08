@@ -120,6 +120,44 @@ _GIT_ANY_SECTION_RE = re.compile(r"^\s*\[.+\]\s*$")
 _GIT_URL_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$")
 _GIT_SCP_RE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^:/\s]+):(?P<path>.+)$")
 _COMPOSE_SUFFIXES: tuple[str, ...] = ("-compose.yml", "-compose.yaml", "-compose-five.yml")
+WINDOWS_OFFLINE_ATTRS: int = 0x445000  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+SESSION_IGNORED_FILENAMES: frozenset[str] = frozenset({"journal.jsonl", "history.jsonl"})
+SESSION_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        *(IGNORED_DIR_NAMES_FOLD - {"cache", ".cache"}),
+        "claude.not",
+        "chunks",
+        "backups",
+        "sessions-samples",
+    }
+)
+SESSION_CONTAINER_HINTS: dict[str, str | None] = {
+    ".claude": "cc",
+    "dotclaude": "cc",
+    ".codex": "cx",
+    "dotcodex": "cx",
+    ".hermes": "hermes",
+    "hermes": "hermes",
+    ".openclaw": "openclaw",
+    "openclaw": "openclaw",
+    "sessions": None,
+    "_session": None,
+    "native-transcripts": None,
+    "damaged-mirrors": None,
+    "subagents": "cc",
+}
+_ROLLOUT_RE = re.compile(
+    r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?P<uid>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$",
+    re.I,
+)
+_PREFIXED_SESSION_FILE_RE = re.compile(
+    r"^(?P<harness>cc|cx)-(?P<uid>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$",
+    re.I,
+)
+_AGENT_FILE_RE = re.compile(r"^agent-(?P<uid>[A-Za-z0-9_-]+)\.jsonl$", re.I)
+_GEMINI_CHAT_FILE_RE = re.compile(r"^session-\d{4}-\d{2}-\d{2}T.+\.jsonl$", re.I)
+_EXPORT_FILE_RE = re.compile(r"^conversations(?:-[A-Za-z0-9_-]+)?\.json$", re.I)
+_AGY_TRANSCRIPT_FILES: frozenset[str] = frozenset({"transcript.jsonl", "transcript_full.jsonl"})
 
 _PLACEHOLDER_DATES: frozenset[tuple[int, int, int]] = frozenset(
     {
@@ -377,7 +415,7 @@ def _is_session_folder_parts(parts: Sequence[str]) -> bool:
     if (
         len(lowered) >= 4
         and lowered[-4] == ".gemini"
-        and lowered[-3] == "antigravity-cli"
+        and lowered[-3] in ("antigravity", "antigravity-cli")
         and lowered[-2] == "brain"
         and _UUID_RE.fullmatch(parts[-1])
     ):
@@ -876,3 +914,612 @@ def m365_drive_uri(
     if clean_rel:
         parts.append(clean_rel)
     return "/".join(parts)
+
+
+@dataclass(frozen=True)
+class SessionObservation:
+    """One identified session extracted from a transcript file or conversation export."""
+
+    uid: str
+    harness: str | None = None
+    raw_uid: str | None = None
+    uid_alias: str | None = None
+    parent_uid: str | None = None
+    subagent: bool = False
+    sidechain_only: bool = False
+    title: str | None = None
+    topic: str | None = None
+    display_name: str | None = None
+    cwd: str | None = None
+    models: tuple[str, ...] = ()
+    turns: int | None = None
+    messages: int | None = None
+    human: int | None = None
+    span_start: datetime | None = None
+    span_end: datetime | None = None
+    normalized_name: str | None = None
+    content_hash: str | None = None
+    identification_mode: str = "parsed"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "uid": self.uid,
+            "subagent": self.subagent,
+            "sidechain_only": self.sidechain_only,
+            "identification_mode": self.identification_mode,
+        }
+        if self.harness:
+            payload["harness"] = self.harness
+        if self.raw_uid:
+            payload["raw_uid"] = self.raw_uid
+        if self.uid_alias:
+            payload["uid_alias"] = self.uid_alias
+        if self.parent_uid:
+            payload["parent_uid"] = self.parent_uid
+        if self.title:
+            payload["title"] = self.title
+        if self.topic:
+            payload["topic"] = self.topic
+        if self.display_name:
+            payload["display_name"] = self.display_name
+        if self.cwd:
+            payload["cwd"] = self.cwd
+        if self.models:
+            payload["models"] = list(self.models)
+        if self.turns is not None:
+            payload["turns"] = self.turns
+        if self.messages is not None:
+            payload["messages"] = self.messages
+        if self.human is not None:
+            payload["human"] = self.human
+        if self.span_start is not None:
+            payload["span_start"] = self.span_start.astimezone(UTC).isoformat()
+        if self.span_end is not None:
+            payload["span_end"] = self.span_end.astimezone(UTC).isoformat()
+        if self.normalized_name:
+            payload["normalized_name"] = self.normalized_name
+        if self.content_hash:
+            payload["content_hash"] = self.content_hash
+        return payload
+
+
+@dataclass(frozen=True)
+class SessionFileIdentity:
+    """Deterministic classification result for a session transcript or conversation export file."""
+
+    file_type: str  # 'session' | 'export'
+    harness: str | None = None
+    name: str = ""
+    identification_mode: str = "parsed"  # 'parsed' | 'path_only'
+    signals: tuple[str, ...] = ()
+    sessions: tuple[SessionObservation, ...] = ()
+    in_archive: bool = False
+    flags: Flags = Flags.NONE
+    line_count: int = 0
+    file_size: int | None = None
+
+    @property
+    def primary(self) -> SessionObservation | None:
+        return self.sessions[0] if self.sessions else None
+
+    def to_data(self) -> dict[str, Any]:
+        """Serialize operational session-file metadata for LD 0.4.0 `fs.files.data`."""
+        payload: dict[str, Any] = {
+            "is_folder": False,
+            "is_session_file": True,
+            "identification_mode": self.identification_mode,
+            "in_archive": self.in_archive,
+            "signals": list(self.signals),
+            "sessions_count": len(self.sessions),
+        }
+        if self.harness:
+            payload["harness"] = self.harness
+        if self.line_count:
+            payload["line_count"] = self.line_count
+        if self.file_size is not None:
+            payload["size"] = self.file_size
+        if len(self.sessions) == 1:
+            obs = self.sessions[0]
+            payload["session_uid"] = obs.uid
+            if obs.parent_uid:
+                payload["parent_uid"] = obs.parent_uid
+            payload["subagent"] = obs.subagent
+            if obs.title:
+                payload["title"] = obs.title
+            if obs.topic:
+                payload["topic"] = obs.topic
+            if obs.cwd:
+                payload["cwd"] = obs.cwd
+            if obs.models:
+                payload["models"] = list(obs.models)
+            if obs.turns is not None:
+                payload["turns"] = obs.turns
+            if obs.normalized_name:
+                payload["normalized_name"] = obs.normalized_name
+        if self.sessions:
+            payload["sessions"] = [obs.to_dict() for obs in self.sessions]
+        return payload
+
+
+@dataclass(frozen=True)
+class ScannedSessionFile:
+    """One local session transcript or export file scanned with `SessionFileIdentity`."""
+
+    path: Path
+    rel_path: str
+    parent_rel_path: str | None
+    identity: SessionFileIdentity
+    size: int = 0
+    created_at: datetime | None = None
+    modified_at: datetime | None = None
+    span: Span | None = None
+    is_offline: bool = False
+
+
+def is_candidate_session_filename(name: str) -> bool:
+    """Fast filename filter for potential session transcripts or conversation exports."""
+    low = name.strip().casefold()
+    if not low or low in SESSION_IGNORED_FILENAMES:
+        return False
+    return low.endswith(".jsonl") or bool(_EXPORT_FILE_RE.fullmatch(low))
+
+
+def _is_in_session_skip_dir(parts: Sequence[str]) -> bool:
+    for seg in parts:
+        if seg.casefold() in SESSION_SKIP_DIRS:
+            return True
+    return False
+
+
+def identify_session_path(
+    parts: Sequence[str],
+    name: str | None = None,
+    *,
+    location_kind: str | None = None,
+    is_offline: bool = False,
+) -> SessionFileIdentity | None:
+    """Identify a session transcript or export file from path segments and filename alone (zero disk I/O).
+
+    Works identically for M365 Graph drive items, SMB listings, and offline OneDrive placeholders.
+    """
+    from ..session_registry import cwd_from_path, normalize_session_uid
+
+    norm_parts = _normalize_parts(parts)
+    if name is not None:
+        fname = name.strip()
+        dir_parts = norm_parts[:-1] if (norm_parts and norm_parts[-1] == fname) else norm_parts
+    elif norm_parts:
+        fname = norm_parts[-1]
+        dir_parts = norm_parts[:-1]
+    else:
+        return None
+
+    if not is_candidate_session_filename(fname):
+        return None
+    if _is_in_session_skip_dir(dir_parts):
+        return None
+
+    in_archive = any(p.casefold() in ARCHIVE_DIR_NAMES for p in dir_parts)
+    flags = Flags.RO if in_archive else Flags.NONE
+    fname_fold = fname.casefold()
+    dir_lower = [p.casefold() for p in dir_parts]
+    joined = "/".join((*dir_parts, fname))
+    path_cwd = cwd_from_path(joined)
+
+    # 1. Conversation exports (`conversations.json`, `conversations-000.json`)
+    if _EXPORT_FILE_RE.fullmatch(fname_fold):
+        return SessionFileIdentity(
+            file_type="export",
+            harness=None,
+            name=fname,
+            identification_mode="path_only",
+            signals=("path:session_export",),
+            sessions=(),
+            in_archive=in_archive,
+            flags=flags,
+        )
+
+    # 2. Antigravity transcript inside `brain/<uuid>/.system_generated/logs/transcript[_full].jsonl`
+    if fname_fold in _AGY_TRANSCRIPT_FILES:
+        for idx in range(len(dir_parts) - 1, 0, -1):
+            if dir_lower[idx - 1] == "brain" and _UUID_RE.fullmatch(dir_parts[idx]):
+                uid = dir_parts[idx].casefold()
+                obs = SessionObservation(
+                    uid=uid,
+                    harness="agy",
+                    raw_uid=dir_parts[idx],
+                    display_name=uid,
+                    cwd=path_cwd,
+                    identification_mode="path_only",
+                )
+                return SessionFileIdentity(
+                    file_type="session",
+                    harness="agy",
+                    name=fname,
+                    identification_mode="path_only",
+                    signals=("path:agy_brain_transcript",),
+                    sessions=(obs,),
+                    in_archive=in_archive,
+                    flags=flags,
+                )
+
+    # 3. Codex rollout file (`rollout-YYYY-MM-DDTHH-MM-SS-<uuid>.jsonl`)
+    if m := _ROLLOUT_RE.fullmatch(fname):
+        uid = m.group("uid").casefold()
+        obs = SessionObservation(
+            uid=uid,
+            harness="cx",
+            raw_uid=m.group("uid"),
+            display_name=uid,
+            cwd=path_cwd,
+            identification_mode="path_only",
+        )
+        return SessionFileIdentity(
+            file_type="session",
+            harness="cx",
+            name=fname,
+            identification_mode="path_only",
+            signals=("path:codex_rollout",),
+            sessions=(obs,),
+            in_archive=in_archive,
+            flags=flags,
+        )
+
+    # 4. Prefixed session file (`cc-<uuid>.jsonl`, `cx-<uuid>.jsonl`)
+    if m := _PREFIXED_SESSION_FILE_RE.fullmatch(fname):
+        harness = m.group("harness").casefold()
+        raw_stem = fname.rsplit(".", 1)[0]
+        uid, parent_uid, subagent, alias = normalize_session_uid(raw_stem)
+        if uid:
+            obs = SessionObservation(
+                uid=uid,
+                harness=harness,
+                raw_uid=raw_stem,
+                uid_alias=alias,
+                parent_uid=parent_uid,
+                subagent=subagent,
+                display_name=uid,
+                cwd=path_cwd,
+                identification_mode="path_only",
+            )
+            return SessionFileIdentity(
+                file_type="session",
+                harness=harness,
+                name=fname,
+                identification_mode="path_only",
+                signals=(f"path:prefixed_{harness}_session",),
+                sessions=(obs,),
+                in_archive=in_archive,
+                flags=flags,
+            )
+
+    # 5. Claude Code subagent transcript (`agent-<id>.jsonl`)
+    if m := _AGENT_FILE_RE.fullmatch(fname):
+        raw_stem = fname.rsplit(".", 1)[0]
+        uid, _, _, alias = normalize_session_uid(raw_stem)
+        parent_uid = next((p.casefold() for p in reversed(dir_parts) if _UUID_RE.fullmatch(p)), None)
+        if uid:
+            obs = SessionObservation(
+                uid=uid,
+                harness="cc",
+                raw_uid=raw_stem,
+                uid_alias=alias,
+                parent_uid=parent_uid,
+                subagent=True,
+                display_name=uid,
+                cwd=path_cwd,
+                identification_mode="path_only",
+            )
+            return SessionFileIdentity(
+                file_type="session",
+                harness="cc",
+                name=fname,
+                identification_mode="path_only",
+                signals=("path:claude_subagent",),
+                sessions=(obs,),
+                in_archive=in_archive,
+                flags=flags,
+            )
+
+    # 6. Gemini CLI chat log (`session-YYYY-MM-DDT...jsonl`)
+    if _GEMINI_CHAT_FILE_RE.fullmatch(fname):
+        return SessionFileIdentity(
+            file_type="session",
+            harness="gemini",
+            name=fname,
+            identification_mode="path_only",
+            signals=("path:gemini_chat",),
+            sessions=(),
+            in_archive=in_archive,
+            flags=flags,
+        )
+
+    # 7. Bare `<uuid>.jsonl` inside a recognized session container directory
+    stem = fname[:-6] if fname_fold.endswith(".jsonl") else ""
+    if _UUID_RE.fullmatch(stem):
+        container_hit: tuple[str, str | None] | None = None
+        for seg in reversed(dir_lower):
+            if seg in SESSION_CONTAINER_HINTS:
+                container_hit = (seg, SESSION_CONTAINER_HINTS[seg])
+                break
+        if container_hit is not None:
+            seg_name, inferred_harness = container_hit
+            uid = stem.casefold()
+            obs = SessionObservation(
+                uid=uid,
+                harness=inferred_harness,
+                raw_uid=stem,
+                display_name=uid,
+                cwd=path_cwd,
+                identification_mode="path_only",
+            )
+            return SessionFileIdentity(
+                file_type="session",
+                harness=inferred_harness,
+                name=fname,
+                identification_mode="path_only",
+                signals=(f"path:uuid_in_{seg_name}",),
+                sessions=(obs,),
+                in_archive=in_archive,
+                flags=flags,
+            )
+
+    return None
+
+
+def _is_offline_stat(st: os.stat_result) -> bool:
+    return bool(getattr(st, "st_file_attributes", 0) & WINDOWS_OFFLINE_ATTRS)
+
+
+def _export_harness_slug(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    low = raw.strip().casefold()
+    if low == "claude":
+        return "claude_ai"
+    return low
+
+
+def identify_local_session_file(
+    path: str | Path,
+    *,
+    location_kind: str | None = None,
+    allow_parse: bool = True,
+) -> SessionFileIdentity | None:
+    """Identify a local session transcript or conversation export without hydrating offline cloud placeholders."""
+    from ..session_registry import normalize_session_uid, parse_session_file, valid_session_time
+    from .handlers import ExportHandler, SessionHandler
+
+    fp = Path(path)
+    if not is_candidate_session_filename(fp.name):
+        return None
+    try:
+        if fp.is_symlink():
+            return None
+        st = fp.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+
+    abs_fp = fp.absolute()
+    if _is_in_session_skip_dir(abs_fp.parts[:-1]):
+        return None
+
+    is_offline = _is_offline_stat(st)
+    if is_offline or not allow_parse:
+        ident = identify_session_path(abs_fp.parts, abs_fp.name, location_kind=location_kind, is_offline=is_offline)
+        if ident is None:
+            return None
+        return SessionFileIdentity(
+            file_type=ident.file_type,
+            harness=ident.harness,
+            name=ident.name,
+            identification_mode=ident.identification_mode,
+            signals=ident.signals,
+            sessions=ident.sessions,
+            in_archive=ident.in_archive,
+            flags=ident.flags,
+            line_count=0,
+            file_size=int(st.st_size),
+        )
+
+    in_archive = any(p.casefold() in ARCHIVE_DIR_NAMES for p in abs_fp.parts[:-1])
+    flags = Flags.RO if in_archive else Flags.NONE
+    fname_fold = abs_fp.name.casefold()
+
+    # 1. Conversation export files (`conversations.json`, `conversations-*.json`)
+    if _EXPORT_FILE_RE.fullmatch(fname_fold):
+        try:
+            exported = list(ExportHandler.sessions(abs_fp))
+        except Exception:
+            return None
+        if not exported:
+            return None
+        harness = _export_harness_slug(exported[0].type)
+        obs_list: list[SessionObservation] = []
+        for sess in exported:
+            uid, comp_parent, comp_sub, uid_alias = normalize_session_uid(sess.uid)
+            if not uid:
+                continue
+            s_start = valid_session_time(sess.span.start) if sess.span else valid_session_time(sess.created)
+            s_end = valid_session_time(sess.span.end) if sess.span else valid_session_time(sess.updated)
+            obs_list.append(
+                SessionObservation(
+                    uid=uid,
+                    harness=_export_harness_slug(sess.type) or harness,
+                    raw_uid=sess.uid,
+                    uid_alias=uid_alias,
+                    parent_uid=comp_parent,
+                    subagent=comp_sub,
+                    title=sess.data.get("title"),
+                    topic=sess.data.get("topic"),
+                    display_name=sess.name or uid,
+                    models=tuple(str(m) for m in (sess.data.get("models") or ()) if m),
+                    turns=int(sess.data["turns"]) if sess.data.get("turns") is not None else None,
+                    span_start=s_start,
+                    span_end=s_end,
+                    normalized_name=sess.data.get("normalized_name"),
+                    identification_mode="parsed",
+                )
+            )
+        if not obs_list:
+            return None
+        return SessionFileIdentity(
+            file_type="export",
+            harness=harness,
+            name=abs_fp.name,
+            identification_mode="parsed",
+            signals=(f"content:export:{harness}",),
+            sessions=tuple(obs_list),
+            in_archive=in_archive,
+            flags=flags,
+            line_count=len(obs_list),
+            file_size=int(st.st_size),
+        )
+
+    # 2. Native JSONL session transcripts (content sniffed first via SessionHandler.sniff)
+    if fname_fold.endswith(".jsonl"):
+        try:
+            sniffed = SessionHandler.sniff(abs_fp)
+        except OSError:
+            return None
+        if not sniffed:
+            return None
+        try:
+            parsed = parse_session_file(abs_fp, harness=sniffed, strict=False)
+        except OSError:
+            return None
+        if not parsed.harness or not parsed.uid:
+            return None
+        obs = SessionObservation(
+            uid=parsed.uid,
+            harness=parsed.harness,
+            raw_uid=parsed.raw_uid,
+            uid_alias=parsed.uid_alias,
+            parent_uid=parsed.parent_uid,
+            subagent=parsed.subagent,
+            sidechain_only=parsed.sidechain_only,
+            title=parsed.title,
+            topic=parsed.topic,
+            display_name=parsed.display_name or parsed.uid,
+            cwd=parsed.cwd,
+            models=parsed.models,
+            turns=parsed.turns,
+            messages=parsed.line_count,
+            human=len(parsed.human_messages),
+            span_start=parsed.span_start,
+            span_end=parsed.span_end,
+            normalized_name=parsed.normalized_name or None,
+            content_hash=parsed.content_hash,
+            identification_mode="parsed",
+        )
+        return SessionFileIdentity(
+            file_type="session",
+            harness=parsed.harness,
+            name=abs_fp.name,
+            identification_mode="parsed",
+            signals=(f"content:sniff:{parsed.harness}",),
+            sessions=(obs,),
+            in_archive=in_archive,
+            flags=flags,
+            line_count=parsed.line_count,
+            file_size=parsed.file_size,
+        )
+
+    return None
+
+
+def scan_session_files(
+    root: str | Path,
+    *,
+    max_depth: int = 8,
+    location_kind: str | None = None,
+    include_archive: bool = True,
+    max_files: int = 0,
+) -> list[ScannedSessionFile]:
+    """Walk a local directory tree and identify session transcripts and conversation exports.
+
+    Never follows symlinks/junctions, skips ignored/chunk directories, and never opens offline cloud placeholders.
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        raise NotADirectoryError(f"scan_session_files root is not a directory: {root_path}")
+
+    results: list[ScannedSessionFile] = []
+
+    def _walk(current: Path, rel_dir: str, depth: int) -> None:
+        if max_files > 0 and len(results) >= max_files:
+            return
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name.casefold())
+        except OSError:
+            return
+
+        subdirs: list[os.DirEntry[str]] = []
+        for entry in entries:
+            if max_files > 0 and len(results) >= max_files:
+                return
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    low = entry.name.casefold()
+                    if low in SESSION_SKIP_DIRS:
+                        continue
+                    if not include_archive and low in ARCHIVE_DIR_NAMES:
+                        continue
+                    if entry.is_junction() if hasattr(entry, "is_junction") else Path(entry.path).is_junction():
+                        continue
+                    if depth < max_depth:
+                        subdirs.append(entry)
+                elif entry.is_file(follow_symlinks=False):
+                    if not is_candidate_session_filename(entry.name):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_size <= 0:
+                        continue
+                    fp = Path(entry.path)
+                    identity = identify_local_session_file(fp, location_kind=location_kind)
+                    if identity is None:
+                        continue
+                    if identity.in_archive and not include_archive:
+                        continue
+                    created_at = _valid_utc_ts(getattr(st, "st_birthtime", None))
+                    modified_at = _valid_utc_ts(st.st_mtime)
+                    starts = [o.span_start for o in identity.sessions if o.span_start is not None]
+                    ends = [o.span_end for o in identity.sessions if o.span_end is not None]
+                    if starts or ends:
+                        lo = min(starts) if starts else min(ends)
+                        hi = max(ends) if ends else max(starts)
+                        span = Span(lo, max(lo, hi))
+                    elif modified_at is not None:
+                        span = Span(ts=modified_at)
+                    else:
+                        span = None
+                    rel_path = f"{rel_dir}/{entry.name}".lstrip("/")
+                    results.append(
+                        ScannedSessionFile(
+                            path=fp,
+                            rel_path=rel_path,
+                            parent_rel_path=rel_dir or None,
+                            identity=identity,
+                            size=int(st.st_size),
+                            created_at=created_at,
+                            modified_at=modified_at,
+                            span=span,
+                            is_offline=_is_offline_stat(st),
+                        )
+                    )
+            except OSError:
+                continue
+
+        for entry in subdirs:
+            if max_files > 0 and len(results) >= max_files:
+                return
+            next_rel = f"{rel_dir}/{entry.name}".lstrip("/")
+            _walk(Path(entry.path), next_rel, depth + 1)
+
+    _walk(root_path, "", 0)
+    return results

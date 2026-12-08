@@ -132,6 +132,9 @@ ENVELOPE = re.compile(r"\A.*?^##\s*My request for Codex:[^\S\n]*$", re.S | re.M)
 REALTIME_INPUT = re.compile(
     r"<realtime_delegation>\s*<input>(.*?)</input>", re.I | re.S
 )
+USER_REQUEST = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.I | re.S
+)
 AGY_CHUNKS = ".system_generated/logs/chunks"
 HOMES: dict[Harness, tuple[str, ...]] = {
     "hermes": ("state.db",),
@@ -1578,6 +1581,8 @@ class SessionHandler(FileHandler):
         """The text a person typed in a user message: the envelope stripped, '' when the message was generated."""
         if match := REALTIME_INPUT.search(text):
             text = match.group(1)
+        elif match := USER_REQUEST.search(text):
+            text = match.group(1)
         text = ENVELOPE.sub("", text, count=1).strip()
         if not text or any(pattern.search(text) for pattern in NON_HUMAN):
             return ""
@@ -1738,7 +1743,7 @@ def probe_path(path: str | Path) -> dict:
       ".SynologyWorking Directory", ".SynologyWorkingDirectory", "$RECYCLE.BIN", "RECYCLE.BIN",
       "System Volume Information", "OneDriveTemp", "Cache", ".cache",
     ),
-    "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-cli/brain/*"),
+    "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity/brain/*", ".gemini/antigravity-cli/brain/*"),
     "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
     "suffix_handlers": {
       ".sqlite": "SqliteHandler", ".sqlite3": "SqliteHandler", ".db": "SqliteHandler",

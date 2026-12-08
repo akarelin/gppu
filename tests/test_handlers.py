@@ -1113,3 +1113,11 @@ def test_repo_and_project_folder_handlers_probe_and_parse(tmp_path: Path) -> Non
     assert proj_rec.meta['kind'] == 'dated_project'
     assert proj_rec.data['tags'] == ['ai']
     assert proj_rec.data['date_prefix'] == '261208'
+
+
+def test_agy_user_request_envelope_and_antigravity_brain_folder(tmp_path: Path) -> None:
+    text = '<USER_REQUEST>\nIdentify sessions\n</USER_REQUEST>\n<ADDITIONAL_METADATA>2026-12-08</ADDITIONAL_METADATA>'
+    assert SessionHandler.typed(text) == 'Identify sessions'
+    brain = tmp_path / '.gemini' / 'antigravity' / 'brain' / AGY_UID
+    (brain / '.system_generated').mkdir(parents=True)
+    assert probe(brain).type == 'sessionfolder'

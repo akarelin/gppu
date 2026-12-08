@@ -9,10 +9,13 @@ from gppu.fs.identify import (
     extract_project_meta,
     identify_folder,
     identify_local_folder,
+    identify_local_session_file,
+    identify_session_path,
     m365_drive_uri,
     normalize_remote_slug,
     read_git_metadata,
     scan_folder_tree,
+    scan_session_files,
 )
 
 
@@ -212,3 +215,159 @@ class TestM365DriveUri:
             )
             == "m365://karelin/sharepoint/files/Library/Books/Tech"
         )
+
+
+class TestSessionIdentification:
+    def test_identify_session_path_source_agnostic_rules(self):
+        # 1. Antigravity transcript (both desktop and cli)
+        agy_uid = "011eccda-1994-4887-91e1-ad737069f01e"
+        agy = identify_session_path(
+            (".gemini", "antigravity", "brain", agy_uid, ".system_generated", "logs", "transcript.jsonl")
+        )
+        assert agy is not None
+        assert (agy.file_type, agy.harness, agy.identification_mode) == ("session", "agy", "path_only")
+        assert agy.primary is not None and agy.primary.uid == agy_uid
+
+        # Chunks inside Antigravity must be skipped
+        assert (
+            identify_session_path(
+                (".gemini", "antigravity-cli", "brain", agy_uid, ".system_generated", "logs", "chunks", "transcript.jsonl")
+            )
+            is None
+        )
+
+        # 2. Codex rollout
+        cx_uid = "01a057a0-ae07-7d12-acfc-2451c9eb96eb"
+        cx = identify_session_path(("Work", "09", "01", f"rollout-2026-08-31T04-42-23-{cx_uid}.jsonl"))
+        assert cx is not None and (cx.file_type, cx.harness, cx.primary.uid) == ("session", "cx", cx_uid)
+
+        # 3. Claude Code subagent with parent UUID folder
+        parent_uid = "c1dab221-fd0b-4ba9-85b6-7069e6eb1a98"
+        sub = identify_session_path(("dotClaude", "projects", "D--Dev-RAN", parent_uid, "subagents", "agent-a07f9338.jsonl"))
+        assert sub is not None and sub.harness == "cc"
+        assert sub.primary is not None
+        assert (sub.primary.uid, sub.primary.parent_uid, sub.primary.subagent) == ("a07f9338", parent_uid, True)
+        assert sub.primary.cwd == "D--Dev-RAN"
+
+        # 4. Prefixed cc-<uuid>.jsonl
+        cc_uid = "c325d4a4-2666-4610-a20c-d12cc016fb30"
+        pref = identify_session_path(("Projects", "10", "damaged-mirrors", f"cc-{cc_uid}.jsonl"))
+        assert pref is not None and pref.harness == "cc" and pref.primary.uid == cc_uid
+
+        # 5. Bare <uuid>.jsonl in session dir vs unrelated dir
+        bare_ok = identify_session_path(("RAN", "AI", "hermes", "_session", f"{cc_uid}.jsonl"))
+        assert bare_ok is not None and bare_ok.primary.uid == cc_uid
+        assert identify_session_path(("Documents", "Random", f"{cc_uid}.jsonl")) is None
+
+        # 6. Export file & ignored logs
+        exp = identify_session_path(("OneDrive", "Exports", "conversations-000.json"))
+        assert exp is not None and exp.file_type == "export"
+        assert identify_session_path(("dotClaude", "journal.jsonl")) is None
+        assert identify_session_path(("dotClaude", "history.jsonl")) is None
+
+    def test_identify_local_session_file_and_scan_tree(self, tmp_path: Path):
+        import json
+
+        # Claude Code session
+        cc_file = tmp_path / "Work" / "12" / "08" / "task" / "cc-demo.jsonl"
+        cc_file.parent.mkdir(parents=True)
+        cc_file.write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in (
+                    {
+                        "type": "user",
+                        "sessionId": "11111111-1111-1111-1111-111111111111",
+                        "uuid": "m1",
+                        "cwd": "D:/Dev/RAN",
+                        "timestamp": "2026-12-08T10:00:00Z",
+                        "message": {"role": "user", "content": "Wire sessions into catalog"},
+                    },
+                    {
+                        "type": "assistant",
+                        "sessionId": "11111111-1111-1111-1111-111111111111",
+                        "uuid": "m2",
+                        "timestamp": "2026-12-08T10:02:00Z",
+                        "message": {"role": "assistant", "model": "claude-opus-5", "content": [{"type": "text", "text": "Done"}]},
+                    },
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Antigravity session with <USER_REQUEST>
+        agy_uid = "22222222-2222-2222-2222-222222222222"
+        agy_file = tmp_path / ".gemini" / "antigravity" / "brain" / agy_uid / ".system_generated" / "logs" / "transcript.jsonl"
+        agy_file.parent.mkdir(parents=True)
+        agy_file.write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in (
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-08T11:00:00Z",
+                        "content": "<USER_REQUEST>\nBuild feature X\n</USER_REQUEST>\n<ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-12-08T11:01:00Z",
+                        "model": "gemini-4",
+                        "response": "Building X",
+                    },
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Chunks copy should be skipped
+        chunk_file = agy_file.parent / "chunks" / "transcript.jsonl"
+        chunk_file.parent.mkdir(parents=True)
+        chunk_file.write_text(agy_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+        # Anthropic web export (`conversations.json`)
+        exp_file = tmp_path / "Exports" / "conversations.json"
+        exp_file.parent.mkdir(parents=True)
+        exp_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "uuid": "33333333-3333-3333-3333-333333333333",
+                        "name": "Web Claude Chat",
+                        "created_at": "2026-12-07T09:00:00Z",
+                        "updated_at": "2026-12-07T09:05:00Z",
+                        "chat_messages": [
+                            {"sender": "human", "created_at": "2026-12-07T09:00:00Z", "content": [{"type": "text", "text": "Hello"}]},
+                            {"sender": "assistant", "created_at": "2026-12-07T09:01:00Z", "content": [{"type": "text", "text": "Hi"}]},
+                        ],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # Non-session JSONL should be ignored
+        noise = tmp_path / "Work" / "LOG_mouse.jsonl"
+        noise.write_text('{"event": "click", "x": 10}\n', encoding="utf-8")
+
+        cc_ident = identify_local_session_file(cc_file)
+        assert cc_ident is not None and (cc_ident.file_type, cc_ident.harness) == ("session", "cc")
+        assert cc_ident.primary.uid == "11111111-1111-1111-1111-111111111111"
+        assert cc_ident.primary.cwd == "D:/Dev/RAN"
+
+        agy_ident = identify_local_session_file(agy_file)
+        assert agy_ident is not None and (agy_ident.file_type, agy_ident.harness) == ("session", "agy")
+        assert agy_ident.primary.uid == agy_uid
+        assert agy_ident.primary.display_name == "Build feature X"
+
+        exp_ident = identify_local_session_file(exp_file)
+        assert exp_ident is not None and (exp_ident.file_type, exp_ident.harness) == ("export", "claude_ai")
+        assert len(exp_ident.sessions) == 1 and exp_ident.sessions[0].title == "Web Claude Chat"
+
+        assert identify_local_session_file(noise) is None
+
+        scanned = scan_session_files(tmp_path, max_depth=8)
+        found_harnesses = sorted(s.identity.harness for s in scanned)
+        assert found_harnesses == ["agy", "cc", "claude_ai"]
