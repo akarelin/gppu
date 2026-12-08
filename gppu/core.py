@@ -77,6 +77,7 @@ class Shard:
     FS_FILES = 0x1002
     FS_INSTANCES = 0x100A
     FS_LINKS = 0x1010
+    FS_EVENTS = 0x1020
 
     SESSIONS_TYPES = 0x2000
     SESSIONS_SESSIONS = 0x2001
@@ -688,3 +689,57 @@ class FsInstance(Node):
     def gone_at(self) -> str | None:
         val = self.meta.get("gone_at")
         return None if val is None else str(val)
+
+
+@dataclass
+class FsEvent(Event):
+    """Linked Data 0.4.0 filesystem history Event record (fs.events, shard 0x1020)."""
+
+    @property
+    def uri(self) -> str | None:
+        val = self.meta.get("uri") or self.data.get("uri")
+        return None if val is None else str(val)
+
+    @property
+    def action(self) -> str | None:
+        return None if self.kind is None else str(self.kind)
+
+    @property
+    def service(self) -> str | None:
+        val = self.data.get("service")
+        return None if val is None else str(val)
+
+    @property
+    def source(self) -> str | None:
+        val = self.meta.get("source") or self.data.get("source")
+        return None if val is None else str(val)
+
+    @property
+    def source_key(self) -> str | None:
+        val = self.meta.get("source_key") or self.data.get("source_key")
+        return None if val is None else str(val)
+
+    @property
+    def server(self) -> str | None:
+        val = self.data.get("server") or self.meta.get("host")
+        return None if val is None else str(val)
+
+    @property
+    def share_name(self) -> str | None:
+        val = self.data.get("share_name")
+        return None if val is None else str(val)
+
+    @property
+    def actor(self) -> str | None:
+        val = self.data.get("actor")
+        return None if val is None else str(val)
+
+    @property
+    def old_uri(self) -> str | None:
+        val = self.data.get("old_uri")
+        return None if val is None else str(val)
+
+    @property
+    def size_bytes(self) -> int | None:
+        val = self.data.get("size_bytes")
+        return None if val is None else int(val)

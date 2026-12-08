@@ -36,6 +36,7 @@ from .core import (
     Entity,
     Event,
     Flags,
+    FsEvent,
     FsFile,
     FsInstance,
     FsLocation,
@@ -177,7 +178,7 @@ __all__ = [
     'Span', 'TimeSpan',
     'Flags', 'Status', 'Slug',
     'Record', 'Type', 'Link', 'Node', 'Entity', 'Event', 'Activity', 'Table', 'Session', 'Message',
-    'FsLocation', 'FsFile', 'FsInstance',
+    'FsLocation', 'FsFile', 'FsInstance', 'FsEvent',
 
     # .. mqtt library
     'mixin_Timers', 'mixin_Mqtt', 'ServiceApp', 'AppService',

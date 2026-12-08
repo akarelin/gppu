@@ -19,6 +19,7 @@ from gppu import (
     Entity,
     Event,
     Flags,
+    FsEvent,
     FsFile,
     FsInstance,
     FsLocation,
@@ -338,3 +339,45 @@ class TestFlagsStatusSlugAndRecords:
         assert inst.source == "m365"
         assert inst.source_key == "karelin:drv-1:itm-1"
         assert ShardUUID.parse(inst.to_row()["id"]).shard == Shard.FS_INSTANCES
+
+    def test_fs_event_core_record_and_shard(self):
+        assert Shard.FS_EVENTS == 0x1020
+        assert Shard.make(SchemaShard.FS, DataShard.EVENTS) == Shard.FS_EVENTS
+        assert Shard.split(Shard.FS_EVENTS) == (0x10, 0x20)
+
+        file_id = ShardUUID.create(Shard.FS_FILES)
+        ev_id = ShardUUID.create(Shard.FS_EVENTS)
+        ev = FsEvent(
+            id=ev_id,
+            type=Slug("file_event"),
+            kind=Slug("rename"),
+            status=Status.ACTIVE,
+            parent_id=file_id,
+            span=Span(ts="2026-12-08T10:15:00Z"),
+            data={
+                "service": "synology_drive",
+                "server": "s1",
+                "share_name": "SD",
+                "actor": "Alex",
+                "old_uri": "smb://s1.karel.in/SD/old.txt",
+                "size_bytes": 1234,
+            },
+            meta={
+                "display_name": "rename: new.txt",
+                "uri": "smb://s1.karel.in/SD/new.txt",
+                "source": "synology_drive_log",
+                "source_key": "s1:999",
+            },
+        )
+        assert isinstance(ev, Event)
+        assert ev.action == "rename"
+        assert ev.service == "synology_drive"
+        assert ev.server == "s1"
+        assert ev.share_name == "SD"
+        assert ev.actor == "Alex"
+        assert ev.uri == "smb://s1.karel.in/SD/new.txt"
+        assert ev.old_uri == "smb://s1.karel.in/SD/old.txt"
+        assert ev.source == "synology_drive_log"
+        assert ev.source_key == "s1:999"
+        assert ev.size_bytes == 1234
+        assert ShardUUID.parse(ev.to_row()["id"]).shard == Shard.FS_EVENTS
