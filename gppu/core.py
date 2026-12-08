@@ -3,8 +3,7 @@
 Implements Alex's active Obsidian specifications:
 - UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
 - Time.md v0.2.0 (Span / tstzrange and ts)
-- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Event, Activity, Table)
-- Linked Data Sources.md (deterministic external source UUIDv8 in tables shard)
+- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x0004)
 """
 
 from __future__ import annotations
