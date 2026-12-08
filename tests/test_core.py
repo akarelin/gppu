@@ -19,6 +19,9 @@ from gppu import (
     Entity,
     Event,
     Flags,
+    FsFile,
+    FsInstance,
+    FsLocation,
     Link,
     Message,
     Node,
@@ -278,3 +281,60 @@ class TestFlagsStatusSlugAndRecords:
         assert msg.line == 1
         assert msg.to_row()["parent_id"] == str(sess_id)
         assert ShardUUID.parse(msg.to_row()["id"]).shard == Shard.SESSIONS_MESSAGES
+
+    def test_fs_location_file_and_instance_core_records(self):
+        loc_id = ShardUUID.create(Shard.FS_LOCATIONS)
+        file_id = ShardUUID.create(Shard.FS_FILES)
+        inst_id = ShardUUID.create(Shard.FS_INSTANCES)
+        span = Span("2026-12-08T01:00:00Z", "2026-12-08T02:00:00Z")
+
+        loc = FsLocation(
+            id=loc_id,
+            type=Slug("drive"),
+            kind=Slug("m365_onedrive"),
+            status=Status.ACTIVE,
+            data={"scheme": "m365", "tenant": "karelin"},
+            meta={"display_name": "OneDrive", "uri": "m365://karelin/sharepoint/personal/alex_karelin_com/files/Documents"},
+        )
+        assert isinstance(loc, Node)
+        assert loc.uri == "m365://karelin/sharepoint/personal/alex_karelin_com/files/Documents"
+        assert ShardUUID.parse(loc.to_row()["id"]).shard == Shard.FS_LOCATIONS
+
+        folder = FsFile(
+            id=file_id,
+            type=Slug("project_folder"),
+            kind=Slug("onedrive_project"),
+            status=Status.ACTIVE,
+            parent_id=loc_id,
+            span=span,
+            data={"is_folder": True, "is_project_folder": True},
+            meta={
+                "display_name": "Creekview Foundation",
+                "uri": "m365://karelin/sharepoint/personal/alex_karelin_com/files/Documents/Projects Everlasting/Creekview Foundation",
+                "host": "alex-pc",
+            },
+        )
+        assert isinstance(folder, Node)
+        assert folder.host == "alex-pc"
+        assert folder.to_row()["parent_id"] == str(loc_id)
+        assert ShardUUID.parse(folder.to_row()["id"]).shard == Shard.FS_FILES
+
+        inst = FsInstance(
+            id=inst_id,
+            type=Slug("instance"),
+            kind=Slug("m365_onedrive"),
+            status=Status.ACTIVE,
+            parent_id=file_id,
+            span=span,
+            data={"m365_drive_id": "drv-1", "m365_item_id": "itm-1"},
+            meta={
+                "display_name": "Creekview Foundation",
+                "uri": folder.uri,
+                "source": "m365",
+                "source_key": "karelin:drv-1:itm-1",
+            },
+        )
+        assert isinstance(inst, Node)
+        assert inst.source == "m365"
+        assert inst.source_key == "karelin:drv-1:itm-1"
+        assert ShardUUID.parse(inst.to_row()["id"]).shard == Shard.FS_INSTANCES

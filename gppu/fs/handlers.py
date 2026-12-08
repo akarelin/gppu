@@ -374,6 +374,57 @@ class ProjectsFolderHandler(PartitionedFolderHandler):
     partitions = ("%m",)
 
 
+class RepoHandler(FolderHandler):
+    """A Git repository folder (normal clone, worktree, or submodule).
+
+    Reads `.git/config` and `.git/HEAD` directly without invoking subprocesses, and reports
+    top-level `Repositories.md` special folders alongside direct folder counts and span.
+
+    Returns: FolderHandler's record with type `repo`; data.repo (remote_url, remote_slug, remotes,
+    branch, head, is_worktree, is_submodule, special_folders), data.is_repo, data.is_project_folder,
+    data.signals, and project metadata when the repo also lives inside a project hierarchy.
+    """
+
+    type = "repo"
+
+    @classmethod
+    def parse(cls, path: str | Path) -> Record:
+        from .identify import identify_local_folder
+
+        record = super().parse(path)
+        identity = identify_local_folder(path)
+        record.data.update(identity.to_data())
+        if identity.kind:
+            record.meta["kind"] = identity.kind
+        if identity.flags:
+            record.flags |= int(identity.flags)
+        return record
+
+
+class ProjectFolderHandler(FolderHandler):
+    """A project or work-task folder (inside `Projects`, `Projects Everlasting`, `Work`, a Git repo's
+    `Projects`/`Systems`/`Processes` directory, or marked by `PLAN_*.md` / `SPEC*.md` / project files).
+
+    Returns: FolderHandler's record with type `project_folder`; data.project_name, data.date_prefix,
+    data.tags, data.project_markers, data.signals, and meta.kind.
+    """
+
+    type = "project_folder"
+
+    @classmethod
+    def parse(cls, path: str | Path) -> Record:
+        from .identify import identify_local_folder
+
+        record = super().parse(path)
+        identity = identify_local_folder(path)
+        record.data.update(identity.to_data())
+        if identity.kind:
+            record.meta["kind"] = identity.kind
+        if identity.flags:
+            record.flags |= int(identity.flags)
+        return record
+
+
 class FileHandler(Handler):
     """A file of a type no more specific handler reads.
 
@@ -903,10 +954,8 @@ class SessionHandler(FileHandler):
             payload = message.get("payload") or {}
             if message.get("type") == "session_meta" and not named:
                 named = True
-                source = payload.get("source")
                 session["uid"] = session["uid"] or payload.get("id") or payload.get("session_id")
-                session["parent_uid"] = (((source.get("subagent") or {}).get("thread_spawn") or {}).get("parent_thread_id")
-                                         if isinstance(source, dict) else None)
+                session["parent_uid"], _ = cls._parent((message,))
                 session["cwd"] = payload.get("cwd")
             message_uid = str(uuid5(NAMESPACE, f"{session['uid']}/{message.get('ordinal', n)}"))
             if message.get("type") != "response_item" or payload.get("type") not in CODEX_MESSAGES:
@@ -1670,7 +1719,8 @@ class SessionFolderHandler(FolderHandler):
 HANDLERS: dict[str, type[Handler]] = {
     handler.type: handler
     for handler in (FolderHandler, FileHandler, SqliteHandler, MarkdownHandler, CSVHandler, LogHandler, EmailHandler,
-                    SessionHandler, ExportHandler, SessionFolderHandler, WorkFolderHandler, ProjectsFolderHandler)
+                    SessionHandler, ExportHandler, SessionFolderHandler, WorkFolderHandler, ProjectsFolderHandler,
+                    RepoHandler, ProjectFolderHandler)
 }
 # .. The types of the handlers that read a folder.
 FOLDERS = tuple(handler.type for handler in HANDLERS.values() if issubclass(handler, FolderHandler))
@@ -1689,7 +1739,7 @@ def probe_path(path: str | Path) -> dict:
       "System Volume Information", "OneDriveTemp", "Cache", ".cache",
     ),
     "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-cli/brain/*"),
-    "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler"},
+    "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
     "suffix_handlers": {
       ".sqlite": "SqliteHandler", ".sqlite3": "SqliteHandler", ".db": "SqliteHandler",
       ".md": "MarkdownHandler", ".csv": "CSVHandler", ".log": "LogHandler",
@@ -1736,11 +1786,17 @@ def probe_path(path: str | Path) -> dict:
   handler = None
   if result["status"] == "normal":
     if result["folder"]:
-      handler = (
-        "SessionFolderHandler"
-        if any(path.match(p) for p in _CONFIG["session_folders"])
-        else _CONFIG["partitioned_folders"].get(path.name, "FolderHandler")
-      )
+      if any(path.match(p) for p in _CONFIG["session_folders"]):
+        handler = "SessionFolderHandler"
+      elif os.path.lexists(path / ".git"):
+        handler = "RepoHandler"
+      elif path.name in _CONFIG["partitioned_folders"]:
+        handler = _CONFIG["partitioned_folders"][path.name]
+      else:
+        from .identify import identify_folder
+        repo_root = next((a.parts for a in path.parents if os.path.lexists(a / ".git")), None)
+        ident = identify_folder(path.parts, (), repo_root_parts=repo_root)
+        handler = "ProjectFolderHandler" if ident.type == "project_folder" else "FolderHandler"
     elif result["file"]:
       handler = (
         next((h for name, h in _CONFIG["named_handlers"].items() if path.match(name)),

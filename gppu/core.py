@@ -582,3 +582,109 @@ class Message(Record):
     def line(self) -> int | None:
         val = self.meta.get("line")
         return None if val is None else int(val)
+
+
+@dataclass
+class FsLocation(Node):
+    """Linked Data 0.4.0 filesystem Location record (fs.locations, shard 0x1001)."""
+
+    @property
+    def uri(self) -> str | None:
+        val = self.meta.get("uri")
+        return None if val is None else str(val)
+
+    @property
+    def host(self) -> str | None:
+        val = self.meta.get("host") or self.data.get("host")
+        return None if val is None else str(val)
+
+    @property
+    def scheme(self) -> str | None:
+        val = self.data.get("scheme")
+        if val is not None:
+            return str(val)
+        uri = self.uri
+        if uri and "://" in uri:
+            return uri.split("://", 1)[0]
+        return None
+
+    @property
+    def host(self) -> str | None:
+        val = self.data.get("host") or self.meta.get("host")
+        return None if val is None else str(val)
+
+    @property
+    def tenant(self) -> str | None:
+        val = self.data.get("tenant")
+        return None if val is None else str(val)
+
+
+@dataclass
+class FsFile(Node):
+    """Linked Data 0.4.0 canonical File/Folder record (fs.files, shard 0x1002)."""
+
+    @property
+    def uri(self) -> str | None:
+        val = self.meta.get("uri")
+        return None if val is None else str(val)
+
+    @property
+    def host(self) -> str | None:
+        val = self.meta.get("host") or self.data.get("host")
+        return None if val is None else str(val)
+
+    @property
+    def rel_path(self) -> str | None:
+        val = self.data.get("rel_path")
+        return None if val is None else str(val)
+
+    @property
+    def extension(self) -> str | None:
+        val = self.data.get("extension")
+        return None if val is None else str(val)
+
+    @property
+    def is_folder(self) -> bool:
+        if "is_folder" in self.data:
+            return bool(self.data["is_folder"])
+        return str(self.type) in ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
+
+
+@dataclass
+class FsInstance(Node):
+    """Linked Data 0.4.0 File/Folder copy Instance record (fs.instances, shard 0x100A)."""
+
+    @property
+    def uri(self) -> str | None:
+        val = self.meta.get("uri")
+        return None if val is None else str(val)
+
+    @property
+    def host(self) -> str | None:
+        val = self.meta.get("host") or self.data.get("host")
+        return None if val is None else str(val)
+
+    @property
+    def source(self) -> str | None:
+        val = self.meta.get("source") or self.data.get("source")
+        return None if val is None else str(val)
+
+    @property
+    def source_key(self) -> str | None:
+        val = self.meta.get("source_key") or self.data.get("source_key")
+        return None if val is None else str(val)
+
+    @property
+    def size(self) -> int | None:
+        val = self.data.get("size")
+        return None if val is None else int(val)
+
+    @property
+    def etag(self) -> str | None:
+        val = self.data.get("etag")
+        return None if val is None else str(val)
+
+    @property
+    def gone_at(self) -> str | None:
+        val = self.meta.get("gone_at")
+        return None if val is None else str(val)

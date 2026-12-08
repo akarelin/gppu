@@ -1080,3 +1080,36 @@ def test_gppufs_reads_an_export_inside_a_zip(tmp_path: Path) -> None:
   fs = GppuFileSystem()
   assert fs.info(tmp_path / 'chatgpt.zip' / 'conversations.json')['gppu']['handlers'] == ['export']
   assert fs.info(tmp_path / 'chatgpt.zip' / 'conversations.json', refresh=True)['gppu']['record']['data'] == {'harness': 'chatgpt', 'sessions': 1}
+
+
+def test_repo_and_project_folder_handlers_probe_and_parse(tmp_path: Path) -> None:
+    repo = tmp_path / 'Dev' / 'demo-repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / '.git' / 'HEAD').write_text('ref: refs/heads/master\n', encoding='utf-8')
+    (repo / '.git' / 'config').write_text(
+        '[remote "origin"]\n\turl = git@github.com:akarelin/demo-repo.git\n',
+        encoding='utf-8',
+    )
+    (repo / 'Projects' / 'SubApp').mkdir(parents=True)
+    (repo / 'Projects' / 'SubApp' / 'PLAN_SUBAPP.md').write_text('# Plan\n', encoding='utf-8')
+
+    proj = tmp_path / 'Projects' / '12' / '261208 #AI Lattice Run'
+    proj.mkdir(parents=True)
+    (proj / 'notes.md').write_text('hello', encoding='utf-8')
+
+    assert 'repo' in HANDLERS and 'project_folder' in HANDLERS
+    assert probe(repo).type == 'repo'
+    assert probe(proj).type == 'project_folder'
+    assert probe(tmp_path / 'Projects').type == 'projects'
+
+    repo_rec = handlers_module.RepoHandler.parse(repo)
+    assert repo_rec.type == 'repo'
+    assert repo_rec.data['repo']['remote_slug'] == 'github.com/akarelin/demo-repo'
+    assert repo_rec.data['repo']['branch'] == 'master'
+    assert 'Projects' in repo_rec.data['repo']['special_folders']
+
+    proj_rec = handlers_module.ProjectFolderHandler.parse(proj)
+    assert proj_rec.type == 'project_folder'
+    assert proj_rec.meta['kind'] == 'dated_project'
+    assert proj_rec.data['tags'] == ['ai']
+    assert proj_rec.data['date_prefix'] == '261208'
