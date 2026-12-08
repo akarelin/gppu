@@ -3,7 +3,7 @@
 Implements Alex's active Obsidian specifications:
 - UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
 - Time.md v0.2.0 (Span / tstzrange and ts)
-- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x0004)
+- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ class DataShard(IntEnum):
     DATA7 = 0x07
     DATA8 = 0x08
     DATA9 = 0x09
+    INSTANCES = 0x0A
     LINKS = 0x10
     EVENTS = 0x20
     TABLES = 0x30
@@ -65,7 +66,7 @@ class Shard:
     LD_NODES = 0x0001
     LD_ENTITIES = 0x0002
     LD_WORK = 0x0003
-    LD_INSTANCES = 0x0004
+    LD_INSTANCES = 0x000A
     LD_LINKS = 0x0010
     LD_EVENTS = 0x0020
     LD_TABLES = 0x0030
@@ -73,7 +74,7 @@ class Shard:
     FS_TYPES = 0x1000
     FS_LOCATIONS = 0x1001
     FS_FILES = 0x1002
-    FS_INSTANCES = 0x1003
+    FS_INSTANCES = 0x100A
     FS_LINKS = 0x1010
 
     SESSIONS_TYPES = 0x2000

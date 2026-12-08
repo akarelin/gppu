@@ -3,7 +3,7 @@
 Verifies exact conformance to:
 - UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
 - Time.md v0.2.0 (Span / TimeSpan / tstzrange)
-- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x0004)
+- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from gppu.core import UUID_V8_PATTERN
 class TestShardUUID:
     def test_exact_bit_layout_matches_uuid_md_v020(self):
         # Known values so every single bit field is verified explicitly.
-        shard = Shard.LD_INSTANCES  # schema=0x00 (ld), data=0x04 (instances)
+        shard = Shard.LD_INSTANCES  # schema=0x00 (ld), data=0x0A (instances)
         ts_ms = 0x19AB_CDEF_0123  # 48-bit Unix ms
         rand = 0x2_ABCD_EF12_3456 & ((1 << 50) - 1)
 
@@ -50,7 +50,7 @@ class TestShardUUID:
         assert UUID_V8_PATTERN.match(str(uid))
         assert uid.shard == shard
         assert uid.schema_byte == 0x00
-        assert uid.data_byte == 0x04
+        assert uid.data_byte == 0x0A
         assert uid.format_version == 1
         assert uid.timestamp_ms == ts_ms
         assert uid.random_bits == rand
@@ -59,7 +59,7 @@ class TestShardUUID:
         # Verify byte-level positions: bytes 0..1 = shard, byte 2 = 0x01
         raw = uid.bytes
         assert raw[0] == 0x00
-        assert raw[1] == 0x04
+        assert raw[1] == 0x0A
         assert raw[2] == 0x01
         # Upper nibble of byte 6 must be 0x8 (RFC 9562 version 8)
         assert (raw[6] >> 4) == 0x8
@@ -76,7 +76,8 @@ class TestShardUUID:
             ShardUUID.parse(uuid4())
 
     def test_shard_make_split_and_bounds(self):
-        assert Shard.make(SchemaShard.LD, DataShard.DATA4) == Shard.LD_INSTANCES
+        assert Shard.make(SchemaShard.LD, DataShard.INSTANCES) == Shard.LD_INSTANCES
+        assert Shard.make(SchemaShard.FS, DataShard.INSTANCES) == Shard.FS_INSTANCES
         assert Shard.split(Shard.SESSIONS_MESSAGES) == (0x20, 0x02)
         with pytest.raises(ValueError):
             ShardUUID.create(0x10000)
