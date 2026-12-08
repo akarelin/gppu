@@ -879,11 +879,16 @@ def parse_session_file(
             msg_uid_base = str(raw_uid or fp.stem)
             for idx, turn in enumerate(turns_seq, offset_lines + 1):
                 muid = str(uuid5(NAMESPACE, f"{resolved_harness}/{msg_uid_base}/{idx}"))
+                preview_src = (
+                    (SessionHandler.typed(turn.text) or turn.text)
+                    if turn.role == "user"
+                    else turn.text
+                )
                 all_msgs.append(
                     Record(
                         type=turn.role,
                         span=TimeSpan(ts=turn.timestamp) if turn.timestamp else None,
-                        name=first_line(turn.text) or turn.role,
+                        name=first_line(preview_src) or turn.role,
                         data=strip_nul({"role": turn.role, "content": turn.text}),
                         meta={"uid": muid, "line": idx},
                     )
@@ -1072,3 +1077,69 @@ def merge_transcript_records(
     if paginated:
         merged = [{**r, "ordinal": idx} for idx, r in enumerate(merged)]
     return merged
+
+
+def _file_uri_to_folder(uri: str) -> str:
+    """Convert an Antigravity `file:///D:/Dev/RAN` or `file:///home/alex/RAN` workspace URI to a folder path."""
+    from urllib.parse import unquote
+
+    text = unquote(str(uri or "").strip())
+    if text.lower().startswith("file:///"):
+        body = text[8:]
+        # Windows drive path `D:/...` vs POSIX `/home/...`
+        if len(body) >= 2 and body[1] == ":":
+            return body.rstrip("/") or body
+        return "/" + body.lstrip("/").rstrip("/")
+    return text.rstrip("/")
+
+
+def read_agy_summaries(root: str | Path) -> dict[str, dict[str, Any]]:
+    """Read Antigravity `conversation_summaries.db` read-only, keyed by lowercased conversation UUID.
+
+    Returns `{uid: {title, preview, cwd, step_count, parent_id, nesting_depth, modified}}`.
+    """
+    import sqlite3
+
+    sdb = Path(root) / "conversation_summaries.db"
+    if not sdb.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True, timeout=2.0)
+    try:
+        rows = con.execute(
+            "SELECT conversation_id, title, preview, step_count, workspace_uris, "
+            "parent_conversation_id, nesting_depth, last_modified_time "
+            "FROM conversation_summaries"
+        ).fetchall()
+    finally:
+        con.close()
+
+    for cid, title, preview, steps, ws_raw, parent_id, depth, modified in rows:
+        uid = str(cid or "").strip().lower()
+        if not uid:
+            continue
+        cwd = ""
+        if isinstance(ws_raw, str) and ws_raw.strip():
+            try:
+                uris = json.loads(ws_raw)
+            except json.JSONDecodeError:
+                uris = []
+            if isinstance(uris, list):
+                for u in uris:
+                    if isinstance(u, str) and u.strip():
+                        cwd = _file_uri_to_folder(u)
+                        if cwd:
+                            break
+        title_txt = str(title or "").strip()
+        preview_txt = str(preview or "").strip()
+        parent_txt = str(parent_id or "").strip().lower()
+        out[uid] = {
+            "title": title_txt,
+            "preview": preview_txt,
+            "cwd": cwd,
+            "step_count": int(steps or 0),
+            "parent_id": parent_txt or None,
+            "nesting_depth": int(depth or 0),
+            "modified": valid_session_time(modified),
+        }
+    return out
