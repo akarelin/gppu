@@ -80,6 +80,7 @@ class Shard:
     SESSIONS_TYPES = 0x2000
     SESSIONS_SESSIONS = 0x2001
     SESSIONS_MESSAGES = 0x2002
+    SESSIONS_INSTANCES = 0x200A
     SESSIONS_LINKS = 0x2010
 
     @classmethod
@@ -575,3 +576,33 @@ class Message(Record):
     def line(self) -> int | None:
         val = self.meta.get("line")
         return None if val is None else int(val)
+
+
+@dataclass
+class SessionObservation(Record):
+    """Linked Data 0.4.0 Session Observation / File Copy record (sessions.instances, shard 0x200A)."""
+
+    @property
+    def source(self) -> str | None:
+        val = self.meta.get("source") or self.kind
+        return None if val is None else str(val)
+
+    @property
+    def source_id(self) -> str | None:
+        val = self.meta.get("source_id")
+        return None if val is None else str(val)
+
+    @property
+    def session_uid(self) -> str | None:
+        val = self.meta.get("session_uid")
+        return None if val is None else str(val)
+
+    @property
+    def evidence_hash(self) -> str | None:
+        val = self.meta.get("evidence_hash")
+        return None if val is None else str(val)
+
+    @property
+    def relation(self) -> str | None:
+        val = self.data.get("relation")
+        return None if val is None else str(val)
