@@ -1347,6 +1347,41 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
                 last=None if last is None else datetime.fromtimestamp(last, timezone.utc).astimezone(),
                 seen=None if seen is None else datetime.fromisoformat(seen))
 
+  def external_data(self, path: str | Path, *, kind: str | None = None,
+                    apart: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Every file below path whose handler flagged `record.data.external_data.candidate`, read from the SQLite
+    indexes without touching the filesystem."""
+    with self._lock:
+      key = self._key(path)
+      owner = self._owner(key)
+      if owner is None:
+        return []
+      return self._external_data_below(owner, {self._key(f) for f in apart},
+                                       None if owner == key else key, kind=kind)
+
+  def _external_data_below(self, owner: str, apart: set[str], key: str | None = None,
+                           *, kind: str | None = None) -> list[dict[str, Any]]:
+    here = '.' if key is None else self._relative(key, owner)
+    where = "path<>'.'" if here == '.' else 'path > :low AND path < :high'
+    query = (f"SELECT path, metadata FROM gppufs_entries WHERE {where}"
+             " AND json_extract(metadata, '$.gppu.record.data.external_data.candidate') = 1")
+    params: dict[str, Any] = {'low': f'{here}/', 'high': f'{here}0'}
+    if kind is not None:
+      query += " AND json_extract(metadata, '$.gppu.record.data.external_data.kind') = :kind"
+      params['kind'] = kind
+    found: list[dict[str, Any]] = []
+    with self._database(owner) as database:
+      if database is None:
+        return []
+      for rel_path, raw in database.execute(query, params).fetchall():
+        found.append(self._addressed(self._absolute(rel_path, owner), json.loads(raw)))
+      nested = [self._absolute(path, owner) for (path,) in database.execute(self._nested).fetchall()]
+    for folder in nested:
+      if folder in apart or (key is not None and (folder == key or not self._within(folder, key))):
+        continue
+      found.extend(self._external_data_below(folder, apart, kind=kind))
+    return found
+
   def spans(self, path: str | Path | None, depth: int) -> dict[str, TimeSpan]:
     """The span of the files below a folder, from the first to the last modified time, for each path below it that its first
     depth names give: aggregated in the folder's index, touching no filesystem, what the things of a partitioned folder span

@@ -50,6 +50,7 @@ from jinja2 import DictLoader, UndefinedError
 from ..gppu import TimeSpan, OSType, detect_os, full_path, glob, jinja, jinja_template, y2path
 from .uri import y2uri
 from . import handlers
+from . import external_data
 
 
 # region - providers
@@ -990,6 +991,10 @@ def _walked(name: str, kind: str, size: int | None, modified: datetime | None, r
     row['fingerprints'] = [('session', f'{record.type}/{record.uid}')]
   elif record.type == handlers.SessionFolderHandler.type and record.data.get('uid'):
     row['fingerprints'] = [('session', f"{record.data['harness']}/{record.data['uid']}")]
+  if (ext := record.data.get('external_data')) and ext.get('candidate'):
+    row.setdefault('fingerprints', []).append(('external_data', str(ext['kind'])))
+  if record.span is not None:
+    row['span'] = record.span
   if 'target' in record.data:
     row['target'] = record.data['target']
   if unread is not None:

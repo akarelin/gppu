@@ -533,15 +533,37 @@ class CSVHandler(FileHandler):
 
     @classmethod
     def parse(cls, path: str | Path) -> Record:
+        from .external_data import identify_csv_external_data
+
         record = super().parse(path)
-        with Path(path).absolute().open(encoding="utf-8-sig", newline="") as stream:
-            rows = [tuple(row) for row in csv.reader(stream, strict=True)]
+        target = Path(path).absolute()
+        try:
+            with target.open(encoding="utf-8-sig", newline="") as stream:
+                rows = [tuple(row) for row in csv.reader(stream, strict=True)]
+        except (UnicodeDecodeError, csv.Error):
+            # Declared recovery for legacy Cyrillic / non-strict bank statement exports (e.g. AlfaBank cp1251/cp866,
+            # Citibank Russia unescaped inner quotes); non-candidate malformed CSVs still raise the original error.
+            candidate = identify_csv_external_data(target)
+            if candidate is None:
+                raise
+            record.data.update(
+                header=list(candidate.columns),
+                rows=candidate.row_count or 0,
+                external_data=candidate.to_dict(),
+            )
+            if candidate.span_start is not None:
+                record.span = TimeSpan(candidate.span_start, candidate.span_end or candidate.span_start)
+            return record
         header, rows = (rows[0], rows[1:]) if rows else ((), [])
         keys = {key.casefold() for key in cls.time_keys}
         columns = [index for index, name in enumerate(header) if name.strip().casefold() in keys]
         record.data.update(header=list(header), rows=len(rows))
         record.span = cls.spanning([time for row in rows for index in columns
                                        if index < len(row) and (time := cls._time(row[index])) is not None])
+        if (candidate := identify_csv_external_data(target)) is not None:
+            record.data["external_data"] = candidate.to_dict()
+            if record.span is None and candidate.span_start is not None:
+                record.span = TimeSpan(candidate.span_start, candidate.span_end or candidate.span_start)
         return record
 
     @classmethod
