@@ -4,14 +4,30 @@ CREATE SCHEMA ld;
 CREATE SCHEMA fs;
 CREATE SCHEMA sessions;
 
--- id: the shard in two bytes (shard1, shard2), version 1, 5 reserved bytes of 0, then 6 bytes of uuidv7 time and 2 random
+-- id: RFC 9562 shard-aware UUIDv8 matching UUID.md v0.2.0 and generated/tables.sql shard_uuidv8
 CREATE FUNCTION ld.uuid_create(shard int)
 RETURNS uuid
 LANGUAGE sql
 VOLATILE
 AS $$
-    SELECT encode(substring(int4send(shard) FROM 3 FOR 2) || '\x010000000000'::bytea || substring(v7 FROM 1 FOR 6) || substring(v7 FROM 11 FOR 2), 'hex')::uuid
-    FROM (SELECT uuid_send(uuidv7()) AS v7) AS s;
+    SELECT (
+        lpad(to_hex(substring(bits from 1 for 32)::bit(32)::int), 8, '0')
+        || lpad(to_hex(substring(bits from 33 for 32)::bit(32)::int), 8, '0')
+        || lpad(to_hex(substring(bits from 65 for 32)::bit(32)::int), 8, '0')
+        || lpad(to_hex(substring(bits from 97 for 32)::bit(32)::int), 8, '0')
+    )::uuid
+    FROM (
+        SELECT
+            shard::bit(16)
+            || 1::bit(8)
+            || substring(ms::bit(48) from 1 for 24)
+            || 8::bit(4)
+            || substring(ms::bit(48) from 25 for 12)
+            || 2::bit(2)
+            || substring(ms::bit(48) from 37 for 12)
+            || substring(('x' || right(replace(gen_random_uuid()::text, '-', ''), 13))::bit(52) from 1 for 50) AS bits
+        FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms) AS now
+    ) AS made;
 $$;
 
 -- .. a read-only record (ro, system, deleted or archived: Linked Data, # Flags) changes only its flags, and is never deleted;

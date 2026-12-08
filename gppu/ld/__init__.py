@@ -12,7 +12,6 @@ session.
 Needs the `ld` extra, and fastapi-querybuilder installed with `--no-deps`: its metadata lists poetry, uvicorn and aiosqlite as runtime
 dependencies."""
 from datetime import UTC, datetime, timedelta
-from enum import IntFlag
 from collections.abc import Sequence
 from typing import Any, ClassVar, Self, TypeVar
 from uuid import UUID
@@ -40,6 +39,7 @@ from sqlalchemy.sql.sqltypes import NullType
 from sqlalchemy.sql.visitors import iterate
 from sqlmodel import Column, Field, SQLModel, func, select
 
+from ..core import Flags, NONE_SET, OWN, READ_ONLY, UNSEEN, ShardUUID, Slug, Span as CoreSpan, Status
 from ..data import _SQABase
 from ..gppu import TimeSpan
 
@@ -72,34 +72,19 @@ Page = CustomizedPage[CursorPage[T], UseName('Page'), UseIncludeTotal(True), Use
 Params = Page.__params_type__
 
 
-class Flags(IntFlag):
-    """A record's `flags` (# Flags): `ro` and `system` are read only, `deleted` and `archived` read only and out of sight,
-    `system` and `hidden` out of sight. A record out of sight is read by its id, and no list returns it, nor a search unless its
-    filters ask for `flags`. Flags change only by their transitions (`transitions`)."""
-    RO = 0x01
-    SYSTEM = 0x02
-    DELETED = 0x04
-    HIDDEN = 0x08
-    ARCHIVED = 0x10
-
-
-READ_ONLY = Flags.RO | Flags.SYSTEM | Flags.DELETED | Flags.ARCHIVED
-UNSEEN = Flags.SYSTEM | Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED
-NONE_SET = {Flags.DELETED: 'delete', Flags.ARCHIVED: 'archive', Flags.HIDDEN: 'toggle hidden', Flags.RO: 'toggle ro'}
-OWN = {Flags.RO: 'toggle ro', Flags.DELETED: 'un-delete', Flags.HIDDEN: 'toggle hidden', Flags.ARCHIVED: 'un-archive'}   # .. system has none
-
-
 def transitions(flags: int) -> dict[Flags, str]:
     """The flag each transition of a record's `flags` toggles, by its name (# Flags): with none set, delete, archive, toggle hidden
     and toggle ro; with flags set, each one's own."""
-    return NONE_SET if not flags else {f: name for f, name in OWN.items() if flags & f}
+    return Flags(flags).transitions()
 
 
 def flagged(id: UUID, flags: int, to: int) -> int:
     """`to`, the record's flags changed by one of their transitions, or not changed; any other change is refused, 422 naming them."""
-    if to != flags and to ^ flags not in (allowed := transitions(flags)):
+    try:
+        return int(Flags(flags).transition_to(to))
+    except ValueError:
+        allowed = transitions(flags)
         raise HTTPException(422, f"{id}'s flags, {Flags(flags).name or 'none'}, change only by {', '.join(allowed.values()) or 'no transition'}")
-    return to
 
 
 def utc(t: Any) -> datetime | None:
@@ -109,8 +94,8 @@ def utc(t: Any) -> datetime | None:
     return t.replace(tzinfo=UTC) if t and not t.tzinfo else t
 
 
-class Span(TimeSpan):
-    """gppu's `TimeSpan` as Linked Data reads and sends it, in any of its forms: `start` and `end`, an open end left out; `date` and
+class Span(CoreSpan):
+    """gppu's `CoreSpan` as Linked Data reads and sends it, in any of its forms: `start` and `end`, an open end left out; `date` and
     `duration` (ISO 8601, or seconds); a `date` alone; a `ts` alone. A time without a zone is UTC, as the store holds it, and a span is
     sent in UTC: `{"start", "end", "bounds"}`."""
     def __init__(self, start=None, end=None, *, date=None, duration=None, ts=None, bounds: str = '[]'):

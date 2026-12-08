@@ -30,7 +30,26 @@ from .app import (
     AppService,
 )
 
+from .core import (
+    Activity,
+    DataShard,
+    Event,
+    Flags,
+    Link,
+    Node,
+    Record,
+    SchemaShard,
+    Shard,
+    ShardUUID,
+    Slug,
+    Span,
+    Status,
+    Table,
+    Type,
+)
+
 from .gppu import (
+    TimeSpan,
     y2list,
     y2path,
     Path,
@@ -147,9 +166,17 @@ __all__ = [
     # .. y2xxx classes
     'y2list', 'y2path', 'Path', 'y2uri', 'y2topic',
 
+    # .. Core shared Linked Data / Lake types (UUID.md, Time.md, Linked Data.md)
+    'ShardUUID', 'SchemaShard', 'DataShard', 'Shard', 'uuid_create',
+    'Span', 'TimeSpan',
+    'Flags', 'Status', 'Slug',
+    'Record', 'Type', 'Link', 'Node', 'Event', 'Activity', 'Table',
+
     # .. mqtt library
     'mixin_Timers', 'mixin_Mqtt', 'ServiceApp', 'AppService',
 ]
+
+uuid_create = ShardUUID.create
 
 
 def __getattr__(name: str):

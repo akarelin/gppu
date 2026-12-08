@@ -1,0 +1,241 @@
+"""Comprehensive tests for gppu.core shared Linked Data and Lake types.
+
+Verifies exact conformance to:
+- UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
+- Time.md v0.2.0 (Span / TimeSpan / tstzrange)
+- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Event, Activity, Table)
+- Linked Data Sources.md (deterministic external source UUIDv8)
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from uuid import RFC_4122, uuid4
+
+import pytest
+
+from gppu import (
+    Activity,
+    DataShard,
+    Event,
+    Flags,
+    Link,
+    Node,
+    Record,
+    SchemaShard,
+    Shard,
+    ShardUUID,
+    Slug,
+    Span,
+    Status,
+    Table,
+    TimeSpan,
+    Type,
+    uuid_create,
+)
+from gppu.core import UUID_V8_PATTERN
+
+
+class TestShardUUID:
+    def test_exact_bit_layout_matches_uuid_md_v020(self):
+        # Known values so every single bit field is verified explicitly.
+        shard = 0x3001  # schema=0x30 (CRM), data=0x01 (person)
+        ts_ms = 0x19AB_CDEF_0123  # 48-bit Unix ms
+        rand = 0x2_ABCD_EF12_3456 & ((1 << 50) - 1)
+
+        uid = ShardUUID.create(shard, timestamp_ms=ts_ms, random_bits=rand)
+
+        assert uid.version == 8
+        assert uid.variant == RFC_4122
+        assert UUID_V8_PATTERN.match(str(uid))
+        assert uid.shard == shard
+        assert uid.schema_byte == 0x30
+        assert uid.data_byte == 0x01
+        assert uid.format_version == 1
+        assert uid.timestamp_ms == ts_ms
+        assert uid.random_bits == rand
+        assert uid.is_valid_shard_uuidv8 is True
+
+        # Verify byte-level positions: bytes 0..1 = shard, byte 2 = 0x01
+        raw = uid.bytes
+        assert raw[0] == 0x30
+        assert raw[1] == 0x01
+        assert raw[2] == 0x01
+        # Upper nibble of byte 6 must be 0x8 (RFC 9562 version 8)
+        assert (raw[6] >> 4) == 0x8
+        # Top 2 bits of byte 8 must be 0b10 (RFC 9562 variant)
+        assert (raw[8] >> 6) == 0b10
+
+    def test_parse_accepts_str_uuid_bytes_and_rejects_non_v8(self):
+        uid = ShardUUID.create(Shard.CRM_LINKS)
+        assert ShardUUID.parse(str(uid)) == uid
+        assert ShardUUID.parse(uid.bytes) == uid
+        assert ShardUUID.parse(uid) == uid
+
+        with pytest.raises(ValueError, match="not a valid"):
+            ShardUUID.parse(uuid4())
+
+    def test_external_source_uuid_is_deterministic_and_valid_v8(self):
+        a = ShardUUID.for_external("m365.contact", "AAMkAD-123")
+        b = ShardUUID.for_external("m365.contact", "AAMkAD-123")
+        c = ShardUUID.for_external("m365.contact", "AAMkAD-456")
+
+        assert a == b
+        assert a != c
+        assert a.shard == Shard.LD_TABLES
+        assert a.is_valid_shard_uuidv8 is True
+        assert UUID_V8_PATTERN.match(str(a))
+
+    def test_shard_make_split_and_bounds(self):
+        assert Shard.make(SchemaShard.CRM, DataShard.DATA1) == Shard.CRM_PERSON
+        assert Shard.split(Shard.SESSIONS_MESSAGES) == (0x20, 0x02)
+        with pytest.raises(ValueError):
+            ShardUUID.create(0x10000)
+        with pytest.raises(ValueError):
+            Shard.make(0x100, 0x00)
+
+    def test_uuid_create_exported_at_top_level_returns_shard_uuid(self):
+        uid = uuid_create(Shard.FS_FILES)
+        assert isinstance(uid, ShardUUID)
+        assert uid.shard == Shard.FS_FILES
+        assert uid.is_valid_shard_uuidv8
+
+
+class TestSpanAndTimeSpan:
+    def test_four_time_md_forms(self):
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+        t1 = datetime(2026, 12, 8, 11, 30, 0, tzinfo=UTC)
+
+        # 1. start and end -> [start, end]
+        s1 = Span(t0, t1)
+        assert (s1.start, s1.end, s1.bounds) == (t0, t1, "[]")
+        assert s1.ts == t0
+        assert s1.duration == timedelta(minutes=90)
+
+        # 2. date and duration -> [date, date + duration]
+        s2 = Span(date=date(2026, 12, 8), duration=timedelta(hours=2))
+        assert s2.start == datetime(2026, 12, 8, 0, 0, 0, tzinfo=UTC)
+        assert s2.end == datetime(2026, 12, 8, 2, 0, 0, tzinfo=UTC)
+        assert s2.bounds == "[]"
+
+        # 3. date alone -> [date, date + 1 day)
+        s3 = Span(date=date(2026, 12, 8))
+        assert s3.start == datetime(2026, 12, 8, 0, 0, 0, tzinfo=UTC)
+        assert s3.end == datetime(2026, 12, 9, 0, 0, 0, tzinfo=UTC)
+        assert s3.bounds == "[)"
+
+        # 4. ts alone -> [ts, ts + 1 second)
+        s4 = Span(ts="2026-12-08T10:00:00Z")
+        assert s4.start == t0
+        assert s4.end == t0 + timedelta(seconds=1)
+        assert s4.bounds == "[)"
+
+    def test_contains_respects_bounds_and_open_end(self):
+        t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+        t1 = datetime(2026, 12, 8, 11, 0, 0, tzinfo=UTC)
+
+        closed = Span(t0, t1, bounds="[]")
+        half_open = Span(t0, t1, bounds="[)")
+        ongoing = Span(t0, None)
+
+        assert t0 in closed
+        assert t1 in closed
+        assert t0 in half_open
+        assert t1 not in half_open
+        assert Span(t0, t1, bounds="[)") in closed
+        assert closed not in half_open
+        assert t1 in ongoing
+        assert Span(t0, t1) in ongoing
+        assert (t0 - timedelta(seconds=1)) not in ongoing
+
+    def test_tstzrange_and_dict_round_trip(self):
+        s = Span("2026-12-08T10:00:00Z", "2026-12-08T12:00:00Z", bounds="[)")
+        literal = s.to_tstzrange()
+        assert literal == "[2026-12-08T10:00:00+00:00,2026-12-08T12:00:00+00:00)"
+        assert Span.from_tstzrange(literal) == s
+        assert Span.from_dict(s.to_dict()) == s
+
+        open_span = Span("2026-12-08T10:00:00Z", None)
+        assert open_span.to_tstzrange() == "[2026-12-08T10:00:00+00:00,)"
+        parsed_open = Span.from_tstzrange(open_span.to_tstzrange())
+        assert parsed_open.start == open_span.start and parsed_open.end is None
+
+    def test_timespan_accepts_date_object(self):
+        ts = TimeSpan(date=date(2026, 12, 8))
+        assert ts.end - ts.start == timedelta(days=1)
+        assert ts.bounds == "[)"
+
+
+class TestFlagsStatusSlugAndRecords:
+    def test_flags_visibility_ro_and_transitions(self):
+        assert Flags.NONE.is_visible and not Flags.NONE.is_read_only
+        assert not Flags.HIDDEN.is_visible and not Flags.HIDDEN.is_read_only
+        assert Flags.RO.is_visible and Flags.RO.is_read_only
+        assert not Flags.DELETED.is_visible and Flags.DELETED.is_read_only
+        assert not Flags.ARCHIVED.is_visible and Flags.ARCHIVED.is_read_only
+        assert not Flags.SYSTEM.is_visible and Flags.SYSTEM.is_read_only
+
+        assert Flags.NONE.transition_to(Flags.DELETED) == Flags.DELETED
+        assert Flags.DELETED.transition_to(Flags.NONE) == Flags.NONE
+        with pytest.raises(ValueError, match="cannot transition"):
+            Flags.SYSTEM.transition_to(Flags.NONE)
+        with pytest.raises(ValueError, match="cannot transition"):
+            Flags.NONE.transition_to(Flags.RO | Flags.DELETED)
+
+    def test_status_flags_and_slug(self):
+        assert Status.NEW.flag == Flags.HIDDEN
+        assert Status.ACTIVE.flag == Flags.NONE
+        assert Status.ARCHIVED.flag == Flags.ARCHIVED
+        assert Status.REJECTED.flag == Flags.DELETED
+        assert Status.COMPLETED.flag == Flags.ARCHIVED
+
+        assert Slug("contact_link") == "contact_link"
+        assert Slug.from_name("M365 Contact!") == "m365_contact"
+        with pytest.raises(ValueError):
+            Slug("Invalid Space")
+
+    def test_record_link_type_node_event_activity_table(self):
+        person_id = ShardUUID.create(Shard.CRM_PERSON)
+        contact_id = ShardUUID.create(Shard.CRM_CONTACT)
+        span = Span(ts="2026-12-08T02:00:00Z")
+
+        node = Node(
+            id=person_id,
+            type=Slug("person"),
+            kind=Slug("human"),
+            status=Status.ACTIVE,
+            meta={"display_name": "Alex Karelin"},
+            data={"company_name": "Karelin"},
+            span=span,
+        )
+        row = node.to_row()
+        assert row["id"] == str(person_id)
+        assert row["title"] == "Alex Karelin"
+        assert row["ts"] == "2026-12-08T02:00:00+00:00"
+        assert row["flags"] == 0
+
+        link = Link(
+            id=ShardUUID.create(Shard.CRM_LINKS),
+            type=Slug("belongs_to"),
+            kind=Slug("email"),
+            status=Status.ACTIVE,
+            from_id=contact_id,
+            to_id=person_id,
+            data={"match_key": "email:alex@karelin.com"},
+        )
+        link_row = link.to_row()
+        assert link_row["from_id"] == str(contact_id)
+        assert link_row["to_id"] == str(person_id)
+
+        typ = Type(
+            id=ShardUUID.create(Shard.CRM_TYPES),
+            type=Slug("type"),
+            meta={"display_name": "Person", "iri": "uo:Person", "stored_as": "crm.general.person"},
+        )
+        assert typ.iri == "uo:Person"
+        assert typ.stored_as == "crm.general.person"
+
+        ev = Event(id=ShardUUID.create(Shard.LD_EVENTS), type=Slug("event"), span=span)
+        act = Activity(id=ShardUUID.create(Shard.LD_EVENTS), type=Slug("activity"), span=Span(date=date(2026, 12, 8)))
+        tbl = Table(id=ShardUUID.create(Shard.LD_TABLES), type=Slug("table"), meta={"display_name": "crm.general.person"})
+        assert isinstance(act, Event) and isinstance(ev, Node) and isinstance(tbl, Record)

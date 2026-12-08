@@ -29,7 +29,7 @@ from collections import defaultdict, UserDict, UserList
 from collections.abc import Mapping
 
 from functools import cache, partial, wraps
-from datetime import datetime as dt, timedelta
+from datetime import date, datetime as dt, timedelta
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -107,6 +107,9 @@ def _safe_datetime(o: object) -> dt | None:
   if isinstance(o, dt):
     if o.tzinfo is None: return o.replace(tzinfo=MY_TZ)
     return o.astimezone(MY_TZ)
+
+  if isinstance(o, date):
+    return dt(o.year, o.month, o.day, tzinfo=MY_TZ)
 
   if isinstance(o, str):
     try: result = dt.fromisoformat(o)
@@ -197,6 +200,38 @@ class TimeSpan(Span):
     if self.end is not None and self.end < self.start: raise ValueError('TimeSpan end precedes start')
     if bounds not in ('[]', '[)'): raise ValueError(f"TimeSpan bounds are '[]' or '[)', not {bounds!r}")
     self.bounds = bounds
+
+  @property
+  def ts(self) -> dt: return self.start
+
+  @property
+  def duration(self) -> timedelta | None:
+    return None if self.end is None else self.end - self.start
+
+  def __contains__(self, value: Span | dt) -> bool:
+    if isinstance(value, TimeSpan):
+      if value.start < self.start: return False
+      if self.end is None: return True
+      if value.end is None: return False
+      if value.end > self.end: return False
+      if value.end == self.end and self.bounds == '[)' and value.bounds == '[]': return False
+      return True
+    point = _safe_datetime(value)
+    if point is None: return False
+    if point < self.start: return False
+    if self.end is None: return True
+    return point <= self.end if self.bounds == '[]' else point < self.end
+
+  def __eq__(self, other: object) -> bool:
+    if not isinstance(other, TimeSpan): return NotImplemented
+    return (self.start, self.end, self.bounds) == (other.start, other.end, other.bounds)
+
+  def __hash__(self) -> int: return hash((self.start, self.end, self.bounds))
+
+  def __repr__(self) -> str:
+    end = '' if self.end is None else self.end.isoformat()
+    rb = ')' if self.end is None else self.bounds[1]
+    return f"TimeSpan({self.bounds[0]}{self.start.isoformat()},{end}{rb})"
 
 
 class y2list(UserList):

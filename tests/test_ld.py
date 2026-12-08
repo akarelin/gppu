@@ -17,8 +17,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends
 from fastapi.testclient import TestClient
 
-from gppu import Env
-from gppu.gppu import uuid_create
+from gppu import Env, ShardUUID, uuid_create
 from gppu.data import _SQABase
 from gppu.fs import catalog as locations
 from gppu.fs import files
@@ -65,8 +64,9 @@ def links_of(record) -> str:
 
 
 def header(record) -> bytes:
-    """An id's first eight bytes: shard1, shard2, version 1 and five reserved bytes of 0."""
-    return UUID(record['id']).bytes[:8]
+    """An id's first three bytes: shard1, shard2, and format version 1 (RFC 9562 UUIDv8)."""
+    parsed = ShardUUID.parse(record['id'])
+    return parsed.bytes[:3]
 
 
 def test_a_record_is_made_in_the_table_of_its_path(api):
@@ -74,8 +74,8 @@ def test_a_record_is_made_in_the_table_of_its_path(api):
     entity = ok(api.post('/nodes', json={'type': 'entity'}))
     activity = ok(api.post('/events', json={'type': 'activity', 'span': {'start': '2026-10-27T10:00:00Z', 'end': '2026-10-27T11:00:00Z'}}))
     event = ok(api.post('/events', json={'type': 'event'}))
-    assert header(node) == header(entity) == bytes([0x00, 0x01, 1]) + bytes(5)
-    assert header(activity) == header(event) == bytes([0x00, 0x20, 1]) + bytes(5)
+    assert header(node) == header(entity) == bytes([0x00, 0x01, 1])
+    assert header(activity) == header(event) == bytes([0x00, 0x20, 1])
     assert node['flags'] == 0 and 'name' not in node and node['status'] is None and node['kind'] is None
     assert activity['ts'].startswith('2026-10-27T10:00:00')
 
@@ -242,7 +242,7 @@ def test_the_file_system_is_in_its_own_schema(api):
     instance = ok(api.post('/fs/instances', json={'type': 'instance', 'parent_id': file['id'], 'meta': {'kind': 'symlink'}, 'data': {'source': 'test', 'size': 3}}))
     node = ok(api.post('/nodes', json={'type': 'entity'}))
     link = ok(api.post('/fs/links', json={'type': 'link', 'from_id': host['id'], 'to_id': node['id']}))
-    assert [header(r) for r in (host, file, instance, link)] == [bytes([0x10, s, 1]) + bytes(5) for s in (0x01, 0x02, 0x03, 0x10)]
+    assert [header(r) for r in (host, file, instance, link)] == [bytes([0x10, s, 1]) for s in (0x01, 0x02, 0x03, 0x10)]
     assert ok(api.get(f"/fs/files/{file['id']}"))['type'] == 'markdown' and instance['kind'] == 'symlink' and host['status'] == 'active'
     assert [l['id'] for l in ok(api.get('/fs/links', params={'filters': links_of(node)}))['items']] == [link['id']]
     assert ok(api.get('/links', params={'filters': links_of(node)}))['items'] == []   # .. each schema's links are its own
@@ -255,7 +255,7 @@ def test_a_session_is_known_by_its_harness_and_uid(api):
                                              'span': {'start': '2026-10-28T10:00:00Z', 'end': '2026-10-28T10:05:00Z'}}))
     again = ok(api.post('/sessions', json={'type': 'session', 'meta': {'harness': 'cc', 'uid': 'u1', 'status': 'completed'}, 'data': {'turns': 2}}))
     other = ok(api.post('/sessions', json={'type': 'session', 'meta': {'harness': 'cx', 'uid': 'u1'}}))
-    assert header(session) == bytes([0x20, 0x01, 1]) + bytes(5)
+    assert header(session) == bytes([0x20, 0x01, 1])
     assert again['id'] == session['id'] and again['status'] == 'completed' and again['data'] == {'cwd': '/a', 'turns': 2}
     assert other['id'] != session['id'] and ok(api.get(f"/sessions/{session['id']}"))['meta']['uid'] == 'u1'
     message = ok(api.post('/sessions/messages', json={'type': 'message', 'parent_id': session['id'], 'meta': {'kind': 'user', 'uid': 'm1', 'line': 1}}))
