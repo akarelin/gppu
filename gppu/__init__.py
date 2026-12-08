@@ -33,6 +33,7 @@ from .app import (
 from .core import (
     Activity,
     DataShard,
+    Entity,
     Event,
     Flags,
     Link,
@@ -170,7 +171,7 @@ __all__ = [
     'ShardUUID', 'SchemaShard', 'DataShard', 'Shard', 'uuid_create',
     'Span', 'TimeSpan',
     'Flags', 'Status', 'Slug',
-    'Record', 'Type', 'Link', 'Node', 'Event', 'Activity', 'Table',
+    'Record', 'Type', 'Link', 'Node', 'Entity', 'Event', 'Activity', 'Table',
 
     # .. mqtt library
     'mixin_Timers', 'mixin_Mqtt', 'ServiceApp', 'AppService',

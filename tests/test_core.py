@@ -17,6 +17,7 @@ import pytest
 from gppu import (
     Activity,
     DataShard,
+    Entity,
     Event,
     Flags,
     Link,
@@ -39,7 +40,7 @@ from gppu.core import UUID_V8_PATTERN
 class TestShardUUID:
     def test_exact_bit_layout_matches_uuid_md_v020(self):
         # Known values so every single bit field is verified explicitly.
-        shard = 0x3001  # schema=0x30 (CRM), data=0x01 (person)
+        shard = Shard.LD_INSTANCES  # schema=0x00 (ld), data=0x04 (instances)
         ts_ms = 0x19AB_CDEF_0123  # 48-bit Unix ms
         rand = 0x2_ABCD_EF12_3456 & ((1 << 50) - 1)
 
@@ -49,8 +50,8 @@ class TestShardUUID:
         assert uid.variant == RFC_4122
         assert UUID_V8_PATTERN.match(str(uid))
         assert uid.shard == shard
-        assert uid.schema_byte == 0x30
-        assert uid.data_byte == 0x01
+        assert uid.schema_byte == 0x00
+        assert uid.data_byte == 0x04
         assert uid.format_version == 1
         assert uid.timestamp_ms == ts_ms
         assert uid.random_bits == rand
@@ -58,8 +59,8 @@ class TestShardUUID:
 
         # Verify byte-level positions: bytes 0..1 = shard, byte 2 = 0x01
         raw = uid.bytes
-        assert raw[0] == 0x30
-        assert raw[1] == 0x01
+        assert raw[0] == 0x00
+        assert raw[1] == 0x04
         assert raw[2] == 0x01
         # Upper nibble of byte 6 must be 0x8 (RFC 9562 version 8)
         assert (raw[6] >> 4) == 0x8
@@ -67,7 +68,7 @@ class TestShardUUID:
         assert (raw[8] >> 6) == 0b10
 
     def test_parse_accepts_str_uuid_bytes_and_rejects_non_v8(self):
-        uid = ShardUUID.create(Shard.CRM_LINKS)
+        uid = ShardUUID.create(Shard.LD_LINKS)
         assert ShardUUID.parse(str(uid)) == uid
         assert ShardUUID.parse(uid.bytes) == uid
         assert ShardUUID.parse(uid) == uid
@@ -75,19 +76,8 @@ class TestShardUUID:
         with pytest.raises(ValueError, match="not a valid"):
             ShardUUID.parse(uuid4())
 
-    def test_external_source_uuid_is_deterministic_and_valid_v8(self):
-        a = ShardUUID.for_external("m365.contact", "AAMkAD-123")
-        b = ShardUUID.for_external("m365.contact", "AAMkAD-123")
-        c = ShardUUID.for_external("m365.contact", "AAMkAD-456")
-
-        assert a == b
-        assert a != c
-        assert a.shard == Shard.LD_TABLES
-        assert a.is_valid_shard_uuidv8 is True
-        assert UUID_V8_PATTERN.match(str(a))
-
     def test_shard_make_split_and_bounds(self):
-        assert Shard.make(SchemaShard.CRM, DataShard.DATA1) == Shard.CRM_PERSON
+        assert Shard.make(SchemaShard.LD, DataShard.DATA4) == Shard.LD_INSTANCES
         assert Shard.split(Shard.SESSIONS_MESSAGES) == (0x20, 0x02)
         with pytest.raises(ValueError):
             ShardUUID.create(0x10000)
@@ -195,11 +185,12 @@ class TestFlagsStatusSlugAndRecords:
             Slug("Invalid Space")
 
     def test_record_link_type_node_event_activity_table(self):
-        person_id = ShardUUID.create(Shard.CRM_PERSON)
-        contact_id = ShardUUID.create(Shard.CRM_CONTACT)
+        person_id = ShardUUID.create(Shard.LD_ENTITIES)
+        contact_id = ShardUUID.create(Shard.LD_NODES)
+        instance_id = ShardUUID.create(Shard.LD_INSTANCES)
         span = Span(ts="2026-12-08T02:00:00Z")
 
-        node = Node(
+        entity = Entity(
             id=person_id,
             type=Slug("person"),
             kind=Slug("human"),
@@ -208,14 +199,23 @@ class TestFlagsStatusSlugAndRecords:
             data={"company_name": "Karelin"},
             span=span,
         )
-        row = node.to_row()
+        assert isinstance(entity, Node)
+        row = entity.to_row()
         assert row["id"] == str(person_id)
         assert row["title"] == "Alex Karelin"
         assert row["ts"] == "2026-12-08T02:00:00+00:00"
         assert row["flags"] == 0
 
-        link = Link(
-            id=ShardUUID.create(Shard.CRM_LINKS),
+        link1 = Link(
+            id=ShardUUID.create(Shard.LD_LINKS),
+            type=Slug("instance_of"),
+            kind=Slug("m365"),
+            status=Status.ACTIVE,
+            from_id=instance_id,
+            to_id=contact_id,
+        )
+        link2 = Link(
+            id=ShardUUID.create(Shard.LD_LINKS),
             type=Slug("belongs_to"),
             kind=Slug("email"),
             status=Status.ACTIVE,
@@ -223,19 +223,18 @@ class TestFlagsStatusSlugAndRecords:
             to_id=person_id,
             data={"match_key": "email:alex@karelin.com"},
         )
-        link_row = link.to_row()
-        assert link_row["from_id"] == str(contact_id)
-        assert link_row["to_id"] == str(person_id)
+        assert link1.to_row()["from_id"] == str(instance_id)
+        assert link2.to_row()["to_id"] == str(person_id)
 
         typ = Type(
-            id=ShardUUID.create(Shard.CRM_TYPES),
+            id=ShardUUID.create(Shard.LD_TYPES),
             type=Slug("type"),
-            meta={"display_name": "Person", "iri": "uo:Person", "stored_as": "crm.general.person"},
+            meta={"display_name": "Person", "iri": "uo:Person", "stored_as": "ld.entities"},
         )
         assert typ.iri == "uo:Person"
-        assert typ.stored_as == "crm.general.person"
+        assert typ.stored_as == "ld.entities"
 
         ev = Event(id=ShardUUID.create(Shard.LD_EVENTS), type=Slug("event"), span=span)
         act = Activity(id=ShardUUID.create(Shard.LD_EVENTS), type=Slug("activity"), span=Span(date=date(2026, 12, 8)))
-        tbl = Table(id=ShardUUID.create(Shard.LD_TABLES), type=Slug("table"), meta={"display_name": "crm.general.person"})
+        tbl = Table(id=ShardUUID.create(Shard.LD_TABLES), type=Slug("table"), meta={"display_name": "ld.entities"})
         assert isinstance(act, Event) and isinstance(ev, Node) and isinstance(tbl, Record)

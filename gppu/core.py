@@ -9,7 +9,6 @@ Implements Alex's active Obsidian specifications:
 
 from __future__ import annotations
 
-import hashlib
 import re
 import secrets
 import time
@@ -40,7 +39,6 @@ class SchemaShard(IntEnum):
     LD = 0x00
     FS = 0x10
     SESSIONS = 0x20
-    CRM = 0x30
 
 
 class DataShard(IntEnum):
@@ -68,6 +66,7 @@ class Shard:
     LD_NODES = 0x0001
     LD_ENTITIES = 0x0002
     LD_WORK = 0x0003
+    LD_INSTANCES = 0x0004
     LD_LINKS = 0x0010
     LD_EVENTS = 0x0020
     LD_TABLES = 0x0030
@@ -82,12 +81,6 @@ class Shard:
     SESSIONS_SESSIONS = 0x2001
     SESSIONS_MESSAGES = 0x2002
     SESSIONS_LINKS = 0x2010
-
-    CRM_TYPES = 0x3000
-    CRM_PERSON = 0x3001
-    CRM_ORG = 0x3002
-    CRM_CONTACT = 0x3003
-    CRM_LINKS = 0x3010
 
     @classmethod
     def make(cls, schema: int, data: int) -> int:
@@ -163,22 +156,6 @@ $$;
             | rand
         )
         return cls(int=value)
-
-    @classmethod
-    def for_external(
-        cls,
-        source_class: str,
-        source_id: str,
-        *,
-        shard: int = Shard.LD_TABLES,
-    ) -> Self:
-        """Deterministic UUIDv8 for an external read-only source row (Linked Data Sources.md)."""
-        if not source_class or not source_id:
-            raise ValueError("source_class and source_id must be non-empty")
-        digest = hashlib.sha256(f"{source_class}\x00{source_id}".encode("utf-8")).digest()
-        ms = int.from_bytes(digest[:6], "big")
-        rand = int.from_bytes(digest[6:13], "big") & UUID_RANDOM_MASK
-        return cls.create(shard, timestamp_ms=ms, random_bits=rand)
 
     @classmethod
     def parse(cls, value: str | UUID | bytes) -> Self:
@@ -541,6 +518,11 @@ class Link(Record):
 @dataclass
 class Node(Record):
     """Linked Data 0.4.0 Node record."""
+
+
+@dataclass
+class Entity(Node):
+    """Linked Data 0.4.0 canonical Entity record (Person, Org, named entities in ld.entities)."""
 
 
 @dataclass
