@@ -11,7 +11,9 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 SESSION_TIME_FLOOR = datetime(2023, 1, 1, tzinfo=UTC)
@@ -635,3 +637,368 @@ def reconstruct_session(
         "data": strip_nul(data),
         "meta": strip_nul(meta),
     }
+
+
+@dataclass
+class ParsedSessionFile:
+    """Unified parsed representation of a JSONL session file shared by Dagster26 and sessions-clean."""
+
+    path: str
+    harness: str | None
+    uid: str | None
+    raw_uid: str | None
+    uid_alias: str | None
+    parent_uid: str | None
+    subagent: bool
+    sidechain_only: bool
+    turns: int
+    human_messages: tuple[str, ...]
+    typed_topic: str
+    ignored_prompts: tuple[str, ...]
+    title: str | None
+    topic: str | None
+    name: str | None
+    display_name: str | None
+    normalized_name: str
+    cwd: str | None
+    models: tuple[str, ...]
+    times: tuple[datetime, ...]
+    span_start: datetime | None
+    span_end: datetime | None
+    line_count: int
+    end_bytes: int
+    file_size: int
+    messages: tuple[Any, ...] = ()
+    lines: tuple[dict[str, Any], ...] = ()
+    content_hash: str | None = None
+
+    def to_copy_descriptor(self, source: str | None = None) -> dict[str, Any]:
+        """Build a copy descriptor dict for `compare_transcript_copies` / `diff_transcript_copies`."""
+        return {
+            "source": source if source is not None else self.path,
+            "records": self.lines,
+            "uid": self.uid or "",
+            "harness": self.harness,
+            "parent_uid": self.parent_uid,
+            "subagent": self.subagent,
+            "content_hash": self.content_hash,
+        }
+
+
+def parse_session_file(
+    path: str | Path,
+    *,
+    offset_bytes: int = 0,
+    offset_lines: int = 0,
+    harness: str | None = None,
+    uid: str | None = None,
+    keep_lines: bool = False,
+    keep_messages: bool = False,
+    compute_hash: bool = False,
+    strict: bool = False,
+) -> ParsedSessionFile:
+    """Parse a JSONL session file using one shared `SessionHandler` + registry code path.
+
+    Used identically by `Dagster26` (`sessions/importer.py`) and `RAN/Hosts/tui/sessions-clean.py`.
+    - When `strict=True`, raises `ValueError` on empty files or unrecognized harnesses.
+    - When `strict=False`, returns an empty/unrecognized `ParsedSessionFile` cleanly for incremental pipelines.
+    """
+    from .fs.handlers import SNIFF, SessionHandler
+
+    fp = Path(path).absolute()
+    file_size = fp.stat().st_size
+    new_lines, end_bytes = SessionHandler.read_lines(fp, offset_bytes=offset_bytes)
+
+    resolved_harness = normalize_harness(harness)
+    if not resolved_harness and new_lines:
+        resolved_harness = normalize_harness(SessionHandler._harness(tuple(new_lines[:SNIFF])))
+    if not resolved_harness and offset_bytes > 0:
+        resolved_harness = normalize_harness(SessionHandler.sniff(fp))
+
+    if not new_lines:
+        if strict:
+            raise ValueError(f"{fp}: session file is empty")
+        norm_uid, comp_parent, comp_sub, uid_alias = normalize_session_uid(uid)
+        return ParsedSessionFile(
+            path=str(fp),
+            harness=resolved_harness,
+            uid=norm_uid,
+            raw_uid=uid,
+            uid_alias=uid_alias,
+            parent_uid=comp_parent,
+            subagent=comp_sub,
+            sidechain_only=False,
+            turns=0,
+            human_messages=(),
+            typed_topic="",
+            ignored_prompts=(),
+            title=None,
+            topic=None,
+            name=None,
+            display_name=norm_uid,
+            normalized_name="",
+            cwd=cwd_from_path(str(fp)),
+            models=(),
+            times=(),
+            span_start=None,
+            span_end=None,
+            line_count=0,
+            end_bytes=end_bytes,
+            file_size=file_size,
+        )
+
+    if not resolved_harness or resolved_harness not in SessionHandler.TURNS:
+        if strict:
+            raise ValueError(f"{fp}: its messages name no harness")
+        return ParsedSessionFile(
+            path=str(fp),
+            harness=None,
+            uid=None,
+            raw_uid=None,
+            uid_alias=None,
+            parent_uid=None,
+            subagent=False,
+            sidechain_only=False,
+            turns=0,
+            human_messages=(),
+            typed_topic="",
+            ignored_prompts=(),
+            title=None,
+            topic=None,
+            name=None,
+            display_name=None,
+            normalized_name="",
+            cwd=cwd_from_path(str(fp)),
+            models=(),
+            times=(),
+            span_start=None,
+            span_end=None,
+            line_count=len(new_lines),
+            end_bytes=end_bytes,
+            file_size=file_size,
+            lines=tuple(new_lines) if keep_lines else (),
+            content_hash=evidence_hash(new_lines) if (compute_hash or keep_lines) else None,
+        )
+
+    line_tuple = tuple(new_lines)
+    turns_seq = getattr(SessionHandler, SessionHandler.TURNS[resolved_harness])(line_tuple)
+    human_msgs = SessionHandler.human_messages(turns_seq)
+    typed_topic = SessionHandler._topic(turns_seq)
+
+    parent_fn = SessionHandler.PARENT.get(resolved_harness)
+    handler_parent, handler_subagent = (
+        getattr(SessionHandler, parent_fn)(line_tuple) if parent_fn else (None, False)
+    )
+    mainline = any(m.get("isSidechain") is False for m in line_tuple)
+    sidechain = any(m.get("isSidechain") is True for m in line_tuple)
+    sidechain_only = sidechain and not mainline
+
+    all_msgs: list[Any] = []
+    if resolved_harness in ("cc", "cx"):
+        parsed, all_msgs = SessionHandler.parse_messages(
+            resolved_harness,
+            new_lines,
+            offset=offset_lines,
+            uid=uid,
+        )
+        raw_uid = parsed.get("uid")
+        raw_parent = parsed.get("parent_uid") or handler_parent
+        title = strip_nul(parsed.get("title")) if parsed.get("title") else None
+        topic = strip_nul(parsed.get("topic")) if parsed.get("topic") else None
+        parsed_name = strip_nul(parsed.get("name")) if parsed.get("name") else None
+        cwd = strip_nul(parsed.get("cwd")) if parsed.get("cwd") else cwd_from_path(str(fp))
+        models = tuple(sorted(str(m) for m in (parsed.get("models") or ()) if m))
+        raw_times = parsed.get("times") or ()
+    else:
+        raw_uid = getattr(SessionHandler, SessionHandler.UID[resolved_harness])(line_tuple, fp) or uid
+        raw_parent = handler_parent
+        title = None
+        topic = typed_topic or None
+        parsed_name = typed_topic or raw_uid
+        cwd = cwd_from_path(str(fp))
+        models = tuple(SessionHandler._models(line_tuple))
+        raw_times = tuple(SessionHandler._timestamps(line_tuple))
+
+    norm_uid, comp_parent, comp_sub, uid_alias = normalize_session_uid(raw_uid)
+    norm_parent, _, parent_sub, _ = normalize_session_uid(raw_parent or comp_parent)
+    if norm_parent and norm_parent == norm_uid:
+        norm_parent = None
+    is_subagent = bool(handler_subagent or comp_sub or parent_sub or norm_parent)
+
+    valid_times = tuple(
+        vt for t in raw_times if (vt := valid_session_time(t)) is not None
+    )
+    span_start = min(valid_times) if valid_times else None
+    span_end = max(valid_times) if valid_times else None
+
+    span_obj = SessionHandler.spanning(valid_times)
+    normalized_name = SessionHandler.normalized_name(fp, norm_uid, turns_seq, span_obj)
+    ignored_prompts = (topic,) if (topic and not typed_topic) else ()
+    display_name = (
+        first_line(title)
+        or first_line(parsed_name)
+        or first_line(topic)
+        or norm_uid
+    )
+
+    return ParsedSessionFile(
+        path=str(fp),
+        harness=resolved_harness,
+        uid=norm_uid,
+        raw_uid=str(raw_uid) if raw_uid is not None else None,
+        uid_alias=uid_alias,
+        parent_uid=norm_parent,
+        subagent=is_subagent,
+        sidechain_only=sidechain_only,
+        turns=len(turns_seq),
+        human_messages=human_msgs,
+        typed_topic=typed_topic,
+        ignored_prompts=ignored_prompts,
+        title=title,
+        topic=topic,
+        name=parsed_name,
+        display_name=display_name,
+        normalized_name=normalized_name,
+        cwd=cwd,
+        models=models,
+        times=valid_times,
+        span_start=span_start,
+        span_end=span_end,
+        line_count=len(new_lines),
+        end_bytes=end_bytes,
+        file_size=file_size,
+        messages=tuple(all_msgs) if keep_messages else (),
+        lines=line_tuple if keep_lines else (),
+        content_hash=evidence_hash(new_lines) if (compute_hash or keep_lines) else None,
+    )
+
+
+def _record_summary(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        return {}
+    payload = record.get("payload") if isinstance(record.get("payload"), Mapping) else {}
+    return {
+        "type": record.get("type") or payload.get("type"),
+        "timestamp": record.get("timestamp") or record.get("ts"),
+        "uuid": record.get("uuid") or payload.get("id"),
+    }
+
+
+def diff_transcript_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compare transcript copies and attach first-divergence details for any conflicting copies."""
+    compared = compare_transcript_copies(copies)
+    if compared["status"] != "conflict" or len(copies) < 2:
+        return compared
+
+    candidate = max(
+        copies,
+        key=lambda item: (
+            len(item["records"]),
+            1 if _is_paginated_codex(item["records"], item.get("harness")) else 0,
+            str(item["source"]),
+        ),
+    )
+    cand_records = list(candidate["records"])
+    by_source = {str(item["source"]): item for item in copies}
+
+    for entry in compared["copies"]:
+        if entry["relation"] != "conflict":
+            continue
+        item = by_source.get(entry["source"])
+        if not item:
+            continue
+        other = list(item["records"])
+        limit = min(len(cand_records), len(other))
+        diff_idx = limit
+        for idx in range(limit):
+            if cand_records[idx] != other[idx]:
+                diff_idx = idx
+                break
+        entry["divergence"] = {
+            "against": str(candidate["source"]),
+            "first_diff_line": diff_idx + 1,
+            "common_prefix_lines": diff_idx,
+            "candidate_record": _record_summary(cand_records[diff_idx] if diff_idx < len(cand_records) else None),
+            "copy_record": _record_summary(other[diff_idx] if diff_idx < len(other) else None),
+        }
+    return compared
+
+
+def _transcript_record_key(harness: str | None, record: Mapping[str, Any]) -> tuple[str, str]:
+    if harness == "cc":
+        rec_uuid = record.get("uuid")
+        if isinstance(rec_uuid, str) and rec_uuid.strip():
+            return ("uuid", rec_uuid.strip())
+        return ("hash", evidence_hash(record))
+    if harness == "cx":
+        return ("hash", evidence_hash(_strip_codex_conversion_fields(record)))
+    return ("hash", evidence_hash(record))
+
+
+def merge_transcript_records(
+    harness: str | None,
+    target_records: Sequence[Mapping[str, Any]],
+    source_records: Sequence[Mapping[str, Any]],
+    *,
+    target_uid: str | None = None,
+    same_session: bool = True,
+) -> list[dict[str, Any]]:
+    """Merge two JSONL transcript record lists without losing unique records.
+
+    - For `same_session=True`: returns the longer sequence verbatim on identical/prefix/Codex-conversion copies;
+      on diverged copies, keeps the exact common prefix + target tail + unseen source records in order.
+    - For `same_session=False` (combining distinct sessions): keeps all target records and appends unseen
+      source records (skipping duplicate Codex `session_meta` headers and aligning Claude Code `sessionId`
+      to `target_uid` on non-subagent records).
+    """
+    norm_harness = normalize_harness(harness)
+    target = [dict(r) for r in target_records]
+    source = [dict(r) for r in source_records]
+
+    if not source:
+        return target
+    if not target:
+        if not same_session and norm_harness == "cc" and target_uid:
+            return [
+                ({**r, "sessionId": target_uid} if ("sessionId" in r and not r.get("agentId")) else r)
+                for r in source
+            ]
+        return source
+
+    if same_session:
+        if len(source) <= len(target) and source == target[: len(source)]:
+            return target
+        if len(target) <= len(source) and target == source[: len(target)]:
+            return source
+        if _is_codex_conversion(source, target, norm_harness) and len(target) >= len(source):
+            return target
+        if _is_codex_conversion(target, source, norm_harness) and len(source) >= len(target):
+            return source
+
+    paginated = _is_paginated_codex(target, norm_harness)
+    has_session_meta = norm_harness == "cx" and any(r.get("type") == "session_meta" for r in target)
+
+    prefix_len = 0
+    if same_session:
+        limit = min(len(target), len(source))
+        while prefix_len < limit and target[prefix_len] == source[prefix_len]:
+            prefix_len += 1
+
+    seen: set[tuple[str, str]] = {_transcript_record_key(norm_harness, r) for r in target}
+    merged = list(target)
+
+    for rec in source[prefix_len:]:
+        if norm_harness == "cx" and has_session_meta and rec.get("type") == "session_meta":
+            continue
+        out = dict(rec)
+        if not same_session and norm_harness == "cc" and target_uid and not out.get("agentId") and "sessionId" in out:
+            out["sessionId"] = target_uid
+        key = _transcript_record_key(norm_harness, out)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(out)
+
+    if paginated:
+        merged = [{**r, "ordinal": idx} for idx, r in enumerate(merged)]
+    return merged
