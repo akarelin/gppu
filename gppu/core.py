@@ -38,6 +38,7 @@ class SchemaShard(IntEnum):
     LD = 0x00
     FS = 0x10
     SESSIONS = 0x20
+    MESSAGES = 0x30
 
 
 class DataShard(IntEnum):
@@ -82,6 +83,12 @@ class Shard:
     SESSIONS_MESSAGES = 0x2002
     SESSIONS_INSTANCES = 0x200A
     SESSIONS_LINKS = 0x2010
+
+    MESSAGES_TYPES = 0x3000
+    MESSAGES_THREADS = 0x3001
+    MESSAGES_MESSAGES = 0x3002
+    MESSAGES_INSTANCES = 0x300A
+    MESSAGES_LINKS = 0x3010
 
     @classmethod
     def make(cls, schema: int, data: int) -> int:
