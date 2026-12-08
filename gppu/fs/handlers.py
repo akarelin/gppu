@@ -687,6 +687,57 @@ class SessionHandler(FileHandler):
         return cls._messages(Path(path).absolute())
 
     @classmethod
+    def sniff(cls, path: str | Path) -> Harness | None:
+        """Identify a JSONL session file's harness from its first SNIFF valid JSON object lines without reading the whole file."""
+        sample: list[Mapping[str, Any]] = []
+        with Path(path).absolute().open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict):
+                    sample.append(value)
+                    if len(sample) >= SNIFF:
+                        break
+        return cls._harness(tuple(sample)) if sample else None
+
+    @classmethod
+    def read_lines(cls, path: str | Path, *, offset_bytes: int = 0) -> tuple[list[dict[str, Any]], int]:
+        """Read valid JSON object lines from a JSONL session file starting at byte offset_bytes.
+
+        Returns (lines, end_byte_offset). Incomplete trailing lines (not ending in newline and not valid JSON)
+        leave end_byte_offset before them so a later incremental pass picks them up once flushed.
+        """
+        if offset_bytes < 0:
+            raise ValueError(f"offset_bytes must be non-negative, got {offset_bytes!r}")
+        lines: list[dict[str, Any]] = []
+        at = int(offset_bytes)
+        with Path(path).absolute().open("rb") as stream:
+            if at:
+                stream.seek(at)
+            for raw in stream:
+                has_nl = raw.endswith(b"\n")
+                stripped = raw.strip()
+                if not stripped:
+                    if has_nl:
+                        at += len(raw)
+                    continue
+                try:
+                    value = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    if has_nl:
+                        at += len(raw)
+                        continue
+                    break
+                at += len(raw)
+                if isinstance(value, dict):
+                    lines.append(value)
+        return lines, at
+
+    @classmethod
     def turns(cls, lines: tuple[Mapping[str, Any], ...]) -> tuple[SessionTurn, ...]:
         """A session's turns from its lines, in file order, as its harness gives them; lines naming no harness raise."""
         harness = cls._harness(lines[:SNIFF])

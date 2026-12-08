@@ -538,3 +538,40 @@ class Activity(Event):
 @dataclass
 class Table(Record):
     """Linked Data 0.4.0 Table reference record."""
+
+
+@dataclass
+class Session(Activity):
+    """Linked Data 0.4.0 Session record (sessions.sessions, shard 0x2001)."""
+
+    @property
+    def harness(self) -> str | None:
+        val = self.meta.get("harness")
+        if val is not None:
+            return str(val)
+        return None if self.kind is None else str(self.kind)
+
+    @property
+    def uid(self) -> str | None:
+        val = self.meta.get("uid")
+        return None if val is None else str(val)
+
+    @property
+    def parent_uid(self) -> str | None:
+        val = self.meta.get("parent_uid")
+        return None if val is None else str(val)
+
+
+@dataclass
+class Message(Record):
+    """Linked Data 0.4.0 Session Message record (sessions.messages, shard 0x2002)."""
+
+    @property
+    def uid(self) -> str | None:
+        val = self.meta.get("uid")
+        return None if val is None else str(val)
+
+    @property
+    def line(self) -> int | None:
+        val = self.meta.get("line")
+        return None if val is None else int(val)

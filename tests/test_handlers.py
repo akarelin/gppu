@@ -962,6 +962,43 @@ def test_parse_messages_reads_only_claude_code_and_codex() -> None:
     SessionHandler.parse_messages('hermes', HERMES)
 
 
+def test_session_handler_sniff_and_incremental_read_lines(tmp_path: Path) -> None:
+    path = _jsonl(tmp_path / 'session.jsonl', CLAUDE)
+    assert SessionHandler.sniff(path) == 'cc'
+
+    lines1, end1 = SessionHandler.read_lines(path)
+    assert len(lines1) == 2
+    assert end1 == path.stat().st_size
+
+    # Simulate an active writer flushing a partial trailing line without newline.
+    partial = json.dumps({
+        'type': 'user',
+        'sessionId': 'claude-one',
+        'uuid': 'three',
+        'timestamp': '2026-08-20T02:02:00Z',
+        'message': {'role': 'user', 'content': 'Follow up'},
+    })
+    with path.open('ab') as f:
+        f.write(partial[:20].encode('utf-8'))
+
+    lines2, end2 = SessionHandler.read_lines(path, offset_bytes=end1)
+    assert lines2 == []
+    assert end2 == end1
+
+    # Complete the line and verify only the newly completed line is read.
+    with path.open('ab') as f:
+        f.write((partial[20:] + '\n').encode('utf-8'))
+
+    lines3, end3 = SessionHandler.read_lines(path, offset_bytes=end2)
+    assert len(lines3) == 1
+    assert lines3[0]['uuid'] == 'three'
+    assert end3 == path.stat().st_size
+
+    # Unrecognized JSONL returns None from sniff.
+    other = _jsonl(tmp_path / 'other.jsonl', [{'foo': 'bar'}])
+    assert SessionHandler.sniff(other) is None
+
+
 def _chatgpt(uid: str, question: str = 'Question') -> dict:
   return {
     'id': uid, 'title': question, 'create_time': 1785585600, 'update_time': 1785585720,

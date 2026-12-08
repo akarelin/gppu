@@ -20,9 +20,11 @@ from gppu import (
     Event,
     Flags,
     Link,
+    Message,
     Node,
     Record,
     SchemaShard,
+    Session,
     Shard,
     ShardUUID,
     Slug,
@@ -238,3 +240,41 @@ class TestFlagsStatusSlugAndRecords:
         act = Activity(id=ShardUUID.create(Shard.LD_EVENTS), type=Slug("activity"), span=Span(date=date(2026, 12, 8)))
         tbl = Table(id=ShardUUID.create(Shard.LD_TABLES), type=Slug("table"), meta={"display_name": "ld.entities"})
         assert isinstance(act, Event) and isinstance(ev, Node) and isinstance(tbl, Record)
+
+    def test_session_and_message_core_records(self):
+        sess_id = ShardUUID.create(Shard.SESSIONS_SESSIONS)
+        msg_id = ShardUUID.create(Shard.SESSIONS_MESSAGES)
+        span = Span("2026-12-08T01:00:00Z", "2026-12-08T01:10:00Z")
+
+        sess = Session(
+            id=sess_id,
+            type=Slug("session"),
+            kind=Slug("cc"),
+            status=Status.COMPLETED,
+            span=span,
+            data={"cwd": "D:/Projects", "turns": 4},
+            meta={"display_name": "Test session", "harness": "cc", "uid": "u-1", "parent_uid": "p-0"},
+        )
+        assert isinstance(sess, Activity)
+        assert sess.harness == "cc"
+        assert sess.uid == "u-1"
+        assert sess.parent_uid == "p-0"
+        assert sess.to_row()["id"] == str(sess_id)
+        assert sess.to_row()["title"] == "Test session"
+        assert ShardUUID.parse(sess.to_row()["id"]).shard == Shard.SESSIONS_SESSIONS
+
+        msg = Message(
+            id=msg_id,
+            type=Slug("message"),
+            kind=Slug("user"),
+            status=Status.ACTIVE,
+            parent_id=sess_id,
+            span=Span(ts="2026-12-08T01:00:00Z"),
+            data={"type": "user", "message": {"role": "user", "content": "Hello"}},
+            meta={"display_name": "Hello", "uid": "m-1", "line": 1},
+        )
+        assert isinstance(msg, Record)
+        assert msg.uid == "m-1"
+        assert msg.line == 1
+        assert msg.to_row()["parent_id"] == str(sess_id)
+        assert ShardUUID.parse(msg.to_row()["id"]).shard == Shard.SESSIONS_MESSAGES
