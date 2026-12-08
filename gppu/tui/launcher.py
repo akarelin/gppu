@@ -248,6 +248,33 @@ def launch_app(
     ).returncode
 
 
+TAG_STYLES: dict[str, str] = {
+    'legacy': 'orange3',
+    'archived': 'dim yellow',
+    'review_me': 'bold magenta',
+}
+
+
+def _normalize_tags(value) -> list[str]:
+    if not value:
+        return []
+    items = [value] if isinstance(value, str) else list(value)
+    out: list[str] = []
+    for item in items:
+        s = str(item).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _format_tags(tags) -> str:
+    parts = []
+    for tag in _normalize_tags(tags):
+        style = TAG_STYLES.get(tag, 'cyan')
+        parts.append(f'[{style}]{{{tag}}}[/{style}]')
+    return (' ' + ' '.join(parts)) if parts else ''
+
+
 def _group_apps(apps: dict[str, dict]) -> dict[str, dict]:
     """The top-level menu rows: every app that declares a ``nav`` collapses into one row for that nav, in the
     position of the first of them, carrying the apps under it and how many there are. Apps without a nav stay
@@ -264,6 +291,11 @@ def _group_apps(apps: dict[str, dict]) -> dict[str, dict]:
         if 'apps' in group:
             count = len(group['apps'])
             group['description'] = f'{count} tool' + ('' if count == 1 else 's')
+            child_tag_sets = [_normalize_tags(a.get('tags')) for a in group['apps'].values()]
+            if child_tag_sets and child_tag_sets[0]:
+                shared = [t for t in child_tag_sets[0] if all(t in ts for ts in child_tag_sets[1:])]
+                if shared:
+                    group['tags'] = shared
     return rows
 
 
@@ -311,10 +343,18 @@ def load_app_registry(app_dir: Path, launcher: App) -> dict[str, dict]:
     under: which submenu an item appears in is the launcher's business, so a manifest never has to know.
     """
     apps: dict[str, dict] = {}
+    launcher_tags = launcher.my('tags') if 'tags' in launcher.data else {}
     for key, entry in launcher.my('apps').items():
         group = entry if isinstance(entry, dict) else {key: entry}
+        group_tags = _normalize_tags(launcher_tags.get(key)) if isinstance(entry, dict) else []
         for item_key, config_file in group.items():
             if manifest := read_manifest(app_dir, config_file, key if isinstance(entry, dict) else None):
+                combined = _normalize_tags(manifest.get('tags') or manifest.get('tag'))
+                for t in group_tags + _normalize_tags(launcher_tags.get(item_key)):
+                    if t not in combined:
+                        combined.append(t)
+                if combined:
+                    manifest['tags'] = combined
                 apps[item_key] = manifest
     return apps
 
@@ -337,16 +377,17 @@ class AppItem(ListItem):
         nav = self.app_def.get('nav', '')
         name = self.app_def.get('name', self.app_key)
         desc = self.app_def.get('description', '')
+        tag_str = _format_tags(self.app_def.get('tags') or self.app_def.get('tag'))
         if 'apps' in self.app_def:
             name = f'{name} [dim]→[/dim]'
         elif nav:
             name = f'[dim]{nav}/[/dim]{name}'
         if self.enabled:
-            yield Static(f' {icon}  [bold]{name}[/bold]   [dim]{desc}[/dim]')
+            yield Static(f' {icon}  [bold]{name}[/bold]{tag_str}   [dim]{desc}[/dim]')
         else:
             plat = _platform_label(self.app_def)
             yield Static(
-                f' [dim]{icon}  {name}[/]   '
+                f' [dim]{icon}  {name}[/]{tag_str}   '
                 f'[dim italic]({plat} only — current: {Env.os.name})[/]'
             )
 
@@ -1541,12 +1582,16 @@ def launcher_main(
             icon = app_def.get('icon', '')
             name = app_def.get('name', key)
             desc = app_def.get('description', '')
+            tag_str = _format_tags(app_def.get('tags') or app_def.get('tag'))
             suffix = ''
             if not _platform_ok(app_def):
                 suffix = f'  [{_platform_label(app_def)} only]'
             line = Text('  ')
             line.append_text(Text.from_markup(icon))
-            line.append(f'  {key:12s}  {name} — {desc}{suffix}')
+            line.append(f'  {key:12s}  {name}')
+            if tag_str:
+                line.append_text(Text.from_markup(tag_str))
+            line.append(f' — {desc}{suffix}')
             console.print(line)
         return
 
@@ -1603,9 +1648,13 @@ def _launcher_cli(apps: dict[str, dict], app_dir: Path) -> None:
             icon = app_def.get('icon', '')
             name = app_def.get('name', key)
             desc = app_def.get('description', '')
+            tag_str = _format_tags(app_def.get('tags') or app_def.get('tag'))
             line = Text(f'  {i}. ')
             line.append_text(Text.from_markup(icon))
-            line.append(f'  {name} — {desc}')
+            line.append(f'  {name}')
+            if tag_str:
+                line.append_text(Text.from_markup(tag_str))
+            line.append(f' — {desc}')
             console.print(line)
         print(f'  q. Quit')
         print('')
