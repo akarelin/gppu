@@ -40,6 +40,90 @@ _UUID_LIKE_HOST_RE = re.compile(
 _ARCHIVE_SUFFIX_RE = re.compile(r"(?:\.tar\.(?:gz|bz2|xz|zst)|\.(?:zip|rar|7z|tar|tgz|tbz2|txz))$", re.I)
 _LOG_FILE_SUFFIX_RE = re.compile(r"\.(?:jsonl|json|db|sqlite|sqlite3|log|txt|md|csv|tsv|yaml|yml|toml|py)$", re.I)
 _PROJECT_ANCESTORS = frozenset({"projects", "dev", "work"})
+_NON_HOST_TOKENS = frozenset(
+    {
+        "agent",
+        "agents",
+        "ai",
+        "api",
+        "app",
+        "archive",
+        "archives",
+        "backup",
+        "backups",
+        "batch",
+        "bot",
+        "cache",
+        "cli",
+        "cloud",
+        "code",
+        "config",
+        "configs",
+        "contacts",
+        "copy",
+        "crap",
+        "d26",
+        "data",
+        "desktop",
+        "dev",
+        "docs",
+        "draft",
+        "export",
+        "exports",
+        "game",
+        "gppu",
+        "history",
+        "home",
+        "inbox",
+        "kit",
+        "local",
+        "log",
+        "logs",
+        "max",
+        "mcp",
+        "mirror",
+        "notes",
+        "outbox",
+        "plans",
+        "pro",
+        "project",
+        "projects",
+        "ran",
+        "raw",
+        "session",
+        "sessions",
+        "studio",
+        "suno",
+        "sync",
+        "temp",
+        "test",
+        "tests",
+        "tmp",
+        "transcripts",
+        "ui",
+        "user",
+        "users",
+        "web",
+        "work",
+    }
+)
+
+
+def _is_non_host_candidate(candidate: str, *, is_dated: bool) -> bool:
+    """Reject tool/archive/project words like `Code`, `sessions`, `suno-batch`, `Game-Studio` when unconfirmed."""
+    low = candidate.lower()
+    if low in _NON_HOST_TOKENS:
+        return True
+    parts = [p for p in low.split("-") if p]
+    if not parts:
+        return True
+    if is_dated:
+        if len(parts) > 2:
+            return True
+        if any(p in _NON_HOST_TOKENS for p in parts):
+            return True
+        return False
+    return all(p in _NON_HOST_TOKENS for p in parts)
 
 HARNESS_ALIASES: dict[str, str] = {
     "cc": "cc",
@@ -260,7 +344,7 @@ def host_from_path(
                 low = candidate.lower()
                 if low in lookup:
                     found = lookup[low]
-            elif not is_dated or candidate.count("-") <= 2:
+            elif not _is_non_host_candidate(candidate, is_dated=is_dated):
                 found = candidate
 
         if seg.lower() in _PROJECT_ANCESTORS:

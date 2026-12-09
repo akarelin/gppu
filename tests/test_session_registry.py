@@ -80,7 +80,18 @@ def test_valid_session_time_and_path_extractors():
     assert host_from_path("dotClaude/projects/D--Projects-12-261201-Game-Studio-Creation-Kit/04cba189-ab71-4f06-99e7-a711244bc069.jsonl") is None
     assert host_from_path("/mnt/S1/Archive/261201-Game-Studio-Creation-Kit/foo.jsonl") is None
     assert host_from_path("/mnt/S1/Archive/261201 Game Studio Creation Kit/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201-Game-Studio/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201-suno-batch/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201-backup/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201-sessions/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/Claude-Code/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/Claude-Desktop/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/Codex-sessions/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/Codex-CLI/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/Claude-backup/foo.jsonl") is None
     assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/foo.jsonl") == "Alex-Mac"
+    assert host_from_path("/mnt/S1/Archive/260729 iot/foo.jsonl") == "iot"
+    assert host_from_path("/mnt/S1/Archive/Codex-alex-pc/foo.jsonl") == "alex-pc"
     assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/projects/D--Dev-RAN/foo.jsonl") == "Alex-Mac"
     assert host_from_path("file://s1/Lake/Archive/260729 Alex-Mac.zip") == "Alex-Mac"
 
