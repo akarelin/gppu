@@ -1,0 +1,100 @@
+"""Tests for `gppu.fs.manager` (FileIndexer shared `d26` API + `D26FileIndexerClient`)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from gppu import glob
+from gppu.fs.catalog import catalog as build_catalog
+from gppu.fs.manager import (
+    D26FileIndexerClient,
+    SpanRange,
+    build_fileindexer_app,
+    hydrate_span,
+)
+
+
+def _d26_dsn() -> str:
+    try:
+        dsn = glob("connections/postgres/pg/databases/d26/uri")
+    except Exception:
+        dsn = None
+    if not dsn:
+        pytest.skip("d26 Postgres URI not configured in this environment")
+    return str(dsn)
+
+
+def test_hydrate_span_handles_none_dict_and_existing_range() -> None:
+    assert hydrate_span(None) is None
+    assert hydrate_span({}) is None
+    r = hydrate_span({"lower": "2026-10-01T00:00:00+00:00", "upper": "2026-12-08T12:00:00+00:00"})
+    assert isinstance(r, SpanRange)
+    assert isinstance(r.lower, datetime) and isinstance(r.upper, datetime)
+    assert hydrate_span(r) is r
+
+
+def test_fileindexer_api_and_client_over_live_d26() -> None:
+    dsn = _d26_dsn()
+    app = build_fileindexer_app(dsn)
+
+    with TestClient(app) as tc:
+        cli = D26FileIndexerClient("http://testserver", host="alex-pc", client=tc)
+
+        # 1. Locations list works directly with gppu.fs.catalog.catalog()
+        locs = cli.locations()
+        assert len(locs) >= 10
+        cat = build_catalog(locs)
+        assert len(cat.locations) >= 10
+
+        # 2. Aggregate stats match FileIndexerApp contract
+        stats = cli.file_indexer_stats()
+        assert stats["locations"] >= 10
+        assert stats["files"] > 0
+        assert stats["folders"] > 0
+        assert stats["bytes"] >= 0
+
+        # 3. Root children for host view & catalog view
+        host_roots = cli.file_indexer_children(view="host")
+        assert len(host_roots) >= 3
+        assert all(row["type"] == "location" for row in host_roots)
+        assert all("summary" in row and "is_indexed" in row["summary"] for row in host_roots)
+
+        cat_roots = cli.file_indexer_children(view="catalog")
+        assert len(cat_roots) >= 3
+
+        # 4. Location details + SpanRange hydration
+        first_loc_id = host_roots[0]["id"]
+        loc_detail = cli.file_indexer_location(first_loc_id)
+        assert loc_detail["id"] == first_loc_id
+        details = loc_detail["details"]
+        assert {"span", "folder_count", "file_count", "total_size", "session_count", "recognized_sets"} <= set(details)
+        if details["span"] is not None:
+            assert isinstance(details["span"], SpanRange)
+
+        # 5. Drill into a location that has indexed children (folders or files)
+        drilled = []
+        for row in host_roots[:10]:
+            kids = cli.file_indexer_children(location=row["id"])
+            if kids:
+                drilled = kids
+                break
+        assert drilled, "expected at least one alex-pc location in d26.fs to have indexed children"
+
+        folder_row = next((k for k in drilled if k["type"] == "folder"), None)
+        if folder_row is not None:
+            fetched_folder = cli.file_indexer_folder(folder_row["id"])
+            assert fetched_folder["id"] == folder_row["id"]
+            assert fetched_folder["type"] == "folder"
+            if folder_row.get("uri"):
+                by_uri = cli.file_indexer_folder(folder_row["uri"])
+                assert by_uri["id"] == folder_row["id"]
+            _ = cli.file_indexer_children(folder=folder_row["id"])
+
+        # 6. Error paths: missing location & missing folder return 404
+        assert tc.get(f"/api/fs/indexer/location/{uuid.uuid4()}").status_code == 404
+        assert tc.get("/api/fs/indexer/folder", params={"id": str(uuid.uuid4())}).status_code == 404
+        assert tc.get("/api/fs/indexer/children", params={"location": str(uuid.uuid4())}).status_code == 404

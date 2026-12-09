@@ -1,13 +1,14 @@
-"""Session transcript primitives: registry, archive inspection/backfill, and JSONL reprocessing.
+"""Session transcript primitives: registry, archive inspection/backfill, JSONL reprocessing, and SessionManager.
 
 Submodules:
 - `gppu.sessions.registry`: canonical identity normalization, multi-copy comparison/merging, and unified JSONL parsing.
 - `gppu.sessions.archives`: LLM log archive discovery, zero-extraction inspection, selective staging, and d26 backfill.
 - `gppu.sessions.repro`: JSONL transcript reprocessing (junk removal, dictation/typo cleanup, 5-way categorization,
   specification extraction, and cross-platform + fuzzy working-folder consolidation).
+- `gppu.sessions.manager`: shared SessionManager domain operations, FastAPI routes, and `d26` HTTP API client.
 """
 
-from . import archives, registry, repro
+from . import archives, manager, registry, repro
 from .archives import (
     ArchiveSessionMember,
     SessionArchiveReport,
@@ -19,6 +20,24 @@ from .archives import (
     is_probable_llm_archive_uri,
     parse_hermes_session_json,
     staged_archive_members,
+)
+from .manager import (
+    DEFAULT_D26_API_URL,
+    D26SessionManagerClient,
+    archive_session,
+    build_session_manager_app,
+    format_work_label,
+    link_session_to_work,
+    list_pending_session_proposals,
+    list_session_messages,
+    list_sessions_with_work,
+    list_work_choices_for_session,
+    load_session_work_links,
+    load_work_by_uid,
+    load_work_map,
+    register_session_manager_routes,
+    rule_session_link,
+    work_ancestry,
 )
 from .registry import (
     ParsedSessionFile,
@@ -77,8 +96,26 @@ from .repro import (
 
 __all__ = [
     "archives",
+    "manager",
     "registry",
     "repro",
+    # manager
+    "DEFAULT_D26_API_URL",
+    "D26SessionManagerClient",
+    "archive_session",
+    "build_session_manager_app",
+    "format_work_label",
+    "link_session_to_work",
+    "list_pending_session_proposals",
+    "list_session_messages",
+    "list_sessions_with_work",
+    "list_work_choices_for_session",
+    "load_session_work_links",
+    "load_work_by_uid",
+    "load_work_map",
+    "register_session_manager_routes",
+    "rule_session_link",
+    "work_ancestry",
     # registry
     "ParsedSessionFile",
     "compare_transcript_copies",
