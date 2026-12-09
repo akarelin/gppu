@@ -168,6 +168,7 @@ def test_parse_hermes_session_json_and_rollback_isolated_d26_backfill(tmp_path: 
     Env.reset()
     d26_url = glob("connections/postgres/pg/databases/d26/uri")
     if not d26_url:
+        import pytest
         pytest.skip("d26 Postgres URI not configured in current environment")
     d26_url = str(d26_url)
     con = psycopg2.connect(d26_url)
