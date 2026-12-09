@@ -27,14 +27,19 @@ _AGENT_COMPOSITE_RE = re.compile(
 _BARE_AGENT_RE = re.compile(r"^agent-(?P<agent>.+)$", re.I)
 _UID_PREFIX_RE = re.compile(r"^(?:cc|cx|mcp)-", re.I)
 _CWD_SLUG_RE = re.compile(r"^(?:[A-Za-z]--|-(?:home|Users)-)")
-_HOST_IN_PATH_RE = re.compile(
-    r"(?:^|[\\/ _-])(?:Codex|Claude Code|Claude|Hermes|OpenClaw|Langfuse)[ _-]([A-Za-z][A-Za-z0-9-]*)"
-    r"|(?:^|[\\/ _-])(?P<yymmdd>\d{6})[ _-]([A-Za-z][A-Za-z0-9-]*)"
+_HARNESS_HOST_SEG_RE = re.compile(
+    r"^(?:Codex|Claude Code|Claude|Hermes|OpenClaw|Langfuse)[ _-]+(?P<host>[A-Za-z][A-Za-z0-9-]*)$"
+)
+_DATED_HOST_SEG_RE = re.compile(
+    r"^(?P<yymmdd>\d{6})[ _-]+(?P<host>[A-Za-z][A-Za-z0-9-]*)$"
 )
 _UUID_LIKE_HOST_RE = re.compile(
     r"^(?:[0-9a-f]{8}-)?[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.I,
 )
+_ARCHIVE_SUFFIX_RE = re.compile(r"(?:\.tar\.(?:gz|bz2|xz|zst)|\.(?:zip|rar|7z|tar|tgz|tbz2|txz))$", re.I)
+_LOG_FILE_SUFFIX_RE = re.compile(r"\.(?:jsonl|json|db|sqlite|sqlite3|log|txt|md|csv|tsv|yaml|yml|toml|py)$", re.I)
+_PROJECT_ANCESTORS = frozenset({"projects", "dev", "work"})
 
 HARNESS_ALIASES: dict[str, str] = {
     "cc": "cc",
@@ -202,6 +207,8 @@ def host_from_path(
     """Extract origin host from path segments (`Codex-alex-mac`, `260729 Alex-Mac`).
 
     Never reads `file://<host>/` storage prefixes (storage location != origin host).
+    Never reads CWD slugs (`D--Projects-12-261201-...`), transcript filenames, or
+    dated project folders (`D:\\Projects\\12\\261201 Game Studio Creation Kit`).
     Only returns hosts confirmed against `known_hosts` when provided.
     """
     if not address:
@@ -215,22 +222,50 @@ def host_from_path(
         lookup = {k.lower(): v for k, v in known_hosts.items()}
     else:
         lookup = {str(h).lower(): str(h) for h in known_hosts if str(h).strip()}
+
+    raw_segments = [seg for seg in re.split(r"[\\/]+", text) if seg]
     found: str | None = None
-    for match in _HOST_IN_PATH_RE.finditer(text):
-        yymmdd = match.group("yymmdd")
-        if yymmdd:
-            mm, dd = int(yymmdd[2:4]), int(yymmdd[4:6])
-            if not (1 <= mm <= 12 and 1 <= dd <= 31):
-                continue
-        candidate = match.group(1) or match.group(3)
-        if not candidate or _UUID_LIKE_HOST_RE.match(candidate):
+    seen_project_ancestor = False
+
+    for idx, raw_seg in enumerate(raw_segments):
+        seg = raw_seg.strip()
+        if not seg or (len(seg) == 2 and seg[1] == ":" and seg[0].isalpha()):
             continue
-        low = candidate.lower()
-        if lookup:
-            if low in lookup:
-                found = lookup[low]
-        else:
-            found = candidate
+        is_last = idx == len(raw_segments) - 1
+        if is_last:
+            if _LOG_FILE_SUFFIX_RE.search(seg):
+                continue
+            seg = _ARCHIVE_SUFFIX_RE.sub("", seg).strip()
+            if not seg:
+                continue
+        if _CWD_SLUG_RE.match(seg):
+            seen_project_ancestor = True
+            continue
+
+        candidate: str | None = None
+        is_dated = False
+        if m := _HARNESS_HOST_SEG_RE.match(seg):
+            candidate = m.group("host")
+        elif m := _DATED_HOST_SEG_RE.match(seg):
+            yymmdd = m.group("yymmdd")
+            yy, mm, dd = int(yymmdd[:2]), int(yymmdd[2:4]), int(yymmdd[4:6])
+            if 20 <= yy <= 39 and 1 <= mm <= 12 and 1 <= dd <= 31:
+                candidate = m.group("host")
+                is_dated = True
+
+        if candidate and not _UUID_LIKE_HOST_RE.match(candidate):
+            if is_dated and seen_project_ancestor:
+                pass
+            elif lookup:
+                low = candidate.lower()
+                if low in lookup:
+                    found = lookup[low]
+            elif not is_dated or candidate.count("-") <= 2:
+                found = candidate
+
+        if seg.lower() in _PROJECT_ANCESTORS:
+            seen_project_ancestor = True
+
     return found
 
 

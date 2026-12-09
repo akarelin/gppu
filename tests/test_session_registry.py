@@ -70,11 +70,19 @@ def test_valid_session_time_and_path_extractors():
     assert host_from_path("file://Alex-PC/D:/Lake/Codex-alex-mac/sessions/r.jsonl", known) == "alex-mac"
     assert host_from_path("file://Alex-PC/D:/Lake/unknown/r.jsonl", known) is None
     assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/foo.jsonl", known) == "alex-mac"
-    # Regression: UUID filenames must never be misparsed as YYMMDD-hostname even without known_hosts
+    # Regression: UUID filenames and dated project folders must never be misparsed as hostnames
     assert host_from_path("C:/.cache/gsck/34429416-ab0d-4569-8618-aa08147c669c.jsonl") is None
     assert host_from_path("/tmp/260729-ab0d-4569-8618-aa08147c669c.jsonl") is None
     assert host_from_path("/tmp/991399-badhost/foo.jsonl") is None
+    assert host_from_path(r"D:\Projects\12\261201 Game Studio Creation Kit\game-dev-kit\foo.jsonl") is None
+    assert host_from_path(r"D:\Projects\12\261201-Game-Studio-Creation-Kit\foo.jsonl") is None
+    assert host_from_path(r"D:\Projects\12\261201-alex-mac\foo.jsonl", known) is None
+    assert host_from_path("dotClaude/projects/D--Projects-12-261201-Game-Studio-Creation-Kit/04cba189-ab71-4f06-99e7-a711244bc069.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201-Game-Studio-Creation-Kit/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/261201 Game Studio Creation Kit/foo.jsonl") is None
     assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/foo.jsonl") == "Alex-Mac"
+    assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/projects/D--Dev-RAN/foo.jsonl") == "Alex-Mac"
+    assert host_from_path("file://s1/Lake/Archive/260729 Alex-Mac.zip") == "Alex-Mac"
 
 
 def test_reconstruct_session_merges_multi_store_evidence_and_preserves_human_name():

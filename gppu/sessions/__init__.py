@@ -6,9 +6,26 @@ Submodules:
 - `gppu.sessions.repro`: JSONL transcript reprocessing (junk removal, dictation/typo cleanup, 5-way categorization,
   specification extraction, and cross-platform + fuzzy working-folder consolidation).
 - `gppu.sessions.manager`: shared SessionManager domain operations, FastAPI routes, and `d26` HTTP API client.
+- `gppu.sessions.clean`: pure offline local session scanner, classifier, duplicate merger, and mover (zero API/DB deps).
 """
 
-from . import archives, manager, registry, repro
+from . import archives, clean, manager, registry, repro
+from .clean import (
+    CleanConfig,
+    ScanCache,
+    SessionCleaner,
+    age,
+    age_hours,
+    agy_groups,
+    claude_groups,
+    classify_group,
+    codex_groups,
+    find_session_by_uid,
+    plan_file_transfer,
+    prune_empty,
+    scan,
+    typed_line,
+)
 from .archives import (
     ArchiveSessionMember,
     SessionArchiveReport,
@@ -96,9 +113,25 @@ from .repro import (
 
 __all__ = [
     "archives",
+    "clean",
     "manager",
     "registry",
     "repro",
+    # clean
+    "CleanConfig",
+    "ScanCache",
+    "SessionCleaner",
+    "age",
+    "age_hours",
+    "agy_groups",
+    "claude_groups",
+    "classify_group",
+    "codex_groups",
+    "find_session_by_uid",
+    "plan_file_transfer",
+    "prune_empty",
+    "scan",
+    "typed_line",
     # manager
     "DEFAULT_D26_API_URL",
     "D26SessionManagerClient",
