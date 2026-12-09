@@ -157,9 +157,23 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert item["proposed_links"] == 1
             assert item["approved_links"] == 0
 
-            # Search by work item title matches session via SQL EXISTS
+            # Search by work item title matches direct task AND ancestor project / epic titles
             by_work = cli.list_sessions_with_work(q=f"{token}-Task1", linked_only=True, limit=10)
             assert by_work["total"] == 1 and by_work["items"][0]["id"] == sid
+            by_proj = cli.list_sessions_with_work(q=f"{token}-Proj", linked_only=True, limit=10)
+            assert by_proj["total"] == 1 and by_proj["items"][0]["id"] == sid
+            by_epic = cli.list_sessions_with_work(q=f"{token}-Epic", linked_only=True, limit=10)
+            assert by_epic["total"] == 1 and by_epic["items"][0]["id"] == sid
+
+            # Harness alias normalization ('claude' -> 'cc') and 'unknown' filter + case-deduplicated hosts
+            by_alias = cli.list_sessions_with_work(q=token, harness="claude", limit=10)
+            assert by_alias["total"] == 1 and by_alias["items"][0]["id"] == sid
+            all_facets = cli.list_sessions_with_work(limit=1)
+            hosts_lower = [h.casefold() for h in all_facets["hosts"]]
+            assert len(hosts_lower) == len(set(hosts_lower)), f"duplicate host casings: {all_facets['hosts']}"
+            if "unknown" in all_facets["harnesses"]:
+                unk = cli.list_sessions_with_work(harness="unknown", limit=1)
+                assert unk["total"] > 0
 
             # 2. Session messages pagination + kind filter
             msgs = cli.session_messages(sid, kind="user")
@@ -172,7 +186,14 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert uid_sess.lower() in wbu
             assert wbu[uid_sess.lower()]["work_label"] == f"{token}-Proj / {token}-Task1"
 
-            # 4. Pending proposals list & approve ruling
+            # 4. Pending proposals list (true total > limit + offset pagination) & approve ruling
+            props_small = cli.list_proposals(limit=2, offset=0)
+            props_next = cli.list_proposals(limit=2, offset=1)
+            assert props_small["total"] >= len(props_small["items"])
+            if props_small["total"] > 2:
+                assert len(props_small["items"]) == 2
+                assert props_small["total"] == props_next["total"]
+                assert props_small["items"][1]["link_id"] == props_next["items"][0]["link_id"]
             props = cli.list_proposals(limit=200)
             ours = [p for p in props["items"] if p["link_id"] == prop_link_id]
             assert len(ours) == 1
@@ -219,7 +240,7 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert len(page0["items"]) == 2 and len(page1["items"]) == 2
             assert page0["items"][1]["id"] == page1["items"][0]["id"]
 
-            # 6. Archive & unarchive session
+            # 6. Archive & unarchive session (restores prior non-archived status: 'active' and 'completed')
             arc = cli.archive_session(sid, archived=True, why="done")
             assert arc["status"] == "archived"
             assert (int(arc["flags"]) & int(Flags.ARCHIVED)) != 0
@@ -230,6 +251,13 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert unarc["status"] == "active"
             assert (int(unarc["flags"]) & int(Flags.ARCHIVED)) == 0
             assert cli.list_sessions_with_work(q=token, status="active")["total"] == 1
+
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute("UPDATE ONLY sessions.sessions SET status = 'completed' WHERE id = %s::uuid", (sid,))
+            arc2 = cli.archive_session(sid, archived=True, why="archive completed")
+            assert arc2["status"] == "archived"
+            unarc2 = cli.archive_session(sid, archived=False, why="restore completed")
+            assert unarc2["status"] == "completed"
 
             # 7. Error paths: malformed UUID -> 422, nonexistent ID -> 404, bad decision -> 422
             assert tc.get("/api/sessions/manager/sessions/not-a-uuid/messages").status_code == 422

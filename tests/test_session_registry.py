@@ -70,6 +70,11 @@ def test_valid_session_time_and_path_extractors():
     assert host_from_path("file://Alex-PC/D:/Lake/Codex-alex-mac/sessions/r.jsonl", known) == "alex-mac"
     assert host_from_path("file://Alex-PC/D:/Lake/unknown/r.jsonl", known) is None
     assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/foo.jsonl", known) == "alex-mac"
+    # Regression: UUID filenames must never be misparsed as YYMMDD-hostname even without known_hosts
+    assert host_from_path("C:/.cache/gsck/34429416-ab0d-4569-8618-aa08147c669c.jsonl") is None
+    assert host_from_path("/tmp/260729-ab0d-4569-8618-aa08147c669c.jsonl") is None
+    assert host_from_path("/tmp/991399-badhost/foo.jsonl") is None
+    assert host_from_path("/mnt/S1/Archive/260729 Alex-Mac/foo.jsonl") == "Alex-Mac"
 
 
 def test_reconstruct_session_merges_multi_store_evidence_and_preserves_human_name():

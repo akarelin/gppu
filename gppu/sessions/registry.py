@@ -28,8 +28,12 @@ _BARE_AGENT_RE = re.compile(r"^agent-(?P<agent>.+)$", re.I)
 _UID_PREFIX_RE = re.compile(r"^(?:cc|cx|mcp)-", re.I)
 _CWD_SLUG_RE = re.compile(r"^(?:[A-Za-z]--|-(?:home|Users)-)")
 _HOST_IN_PATH_RE = re.compile(
-    r"(?:Codex|Claude Code|Claude|Hermes|OpenClaw|Langfuse)[ _-]([A-Za-z][A-Za-z0-9-]*)"
-    r"|\d{6}[ _-]([A-Za-z][A-Za-z0-9-]*)"
+    r"(?:^|[\\/ _-])(?:Codex|Claude Code|Claude|Hermes|OpenClaw|Langfuse)[ _-]([A-Za-z][A-Za-z0-9-]*)"
+    r"|(?:^|[\\/ _-])(?P<yymmdd>\d{6})[ _-]([A-Za-z][A-Za-z0-9-]*)"
+)
+_UUID_LIKE_HOST_RE = re.compile(
+    r"^(?:[0-9a-f]{8}-)?[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.I,
 )
 
 HARNESS_ALIASES: dict[str, str] = {
@@ -213,8 +217,13 @@ def host_from_path(
         lookup = {str(h).lower(): str(h) for h in known_hosts if str(h).strip()}
     found: str | None = None
     for match in _HOST_IN_PATH_RE.finditer(text):
-        candidate = match.group(1) or match.group(2)
-        if not candidate:
+        yymmdd = match.group("yymmdd")
+        if yymmdd:
+            mm, dd = int(yymmdd[2:4]), int(yymmdd[4:6])
+            if not (1 <= mm <= 12 and 1 <= dd <= 31):
+                continue
+        candidate = match.group(1) or match.group(3)
+        if not candidate or _UUID_LIKE_HOST_RE.match(candidate):
             continue
         low = candidate.lower()
         if lookup:

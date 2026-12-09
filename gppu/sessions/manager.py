@@ -20,7 +20,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import Flags, ShardUUID
-from .registry import normalize_harness
+from .registry import HARNESS_ALIASES, normalize_harness
 
 DEFAULT_D26_API_URL = "https://d26.karel.in"
 DEFAULT_ROUTE_PREFIX = "/api/sessions/manager"
@@ -279,6 +279,33 @@ def load_work_by_uid(con: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _harness_filter_values(harness: str) -> tuple[bool, list[str]]:
+    """Return `(is_unknown, raw_lower_spellings)` matching a harness filter against raw DB values."""
+    raw = str(harness or "").strip().lower()
+    if raw == "unknown":
+        return True, ["unknown"]
+    norm = normalize_harness(raw) or raw
+    spellings = {raw, norm}
+    for alias, target in HARNESS_ALIASES.items():
+        if target == norm:
+            spellings.add(alias.lower())
+    return False, sorted(spellings)
+
+
+def _matching_work_ids(work_by_id: Mapping[str, Mapping[str, Any]], query: str) -> list[str]:
+    """Return every `ld.work.id` whose own name or ancestor Epic/Project/Task chain matches `query`."""
+    needle = query.strip().casefold()
+    if not needle:
+        return []
+    matched: list[str] = []
+    for wid, w in work_by_id.items():
+        anc = work_ancestry(work_by_id, wid)
+        hay = f"{w.get('name') or ''} {anc['work_chain']}".casefold()
+        if needle in hay:
+            matched.append(wid)
+    return matched
+
+
 def list_sessions_with_work(
     con: Any,
     *,
@@ -294,7 +321,7 @@ def list_sessions_with_work(
     """List sessions from `d26` enriched with Epic / Project / Task ancestry and link counts."""
     work_by_id = load_work_map(con)
 
-    conds: list[str] = ["s.meta->>'uid' IS NOT NULL"]
+    conds: list[str] = ["NULLIF(trim(s.meta->>'uid'), '') IS NOT NULL"]
     params: list[Any] = []
     if not include_subagents:
         conds.append("s.parent_id IS NULL")
@@ -314,8 +341,15 @@ def list_sessions_with_work(
         params.extend([norm_status, FLAG_DELETED])
 
     if harness and harness != "all":
-        conds.append("lower(coalesce(s.meta->>'harness', s.kind, '')) = lower(%s)")
-        params.append(harness)
+        is_unknown, spellings = _harness_filter_values(harness)
+        if is_unknown:
+            conds.append(
+                "(coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), '')) IS NULL "
+                "OR lower(coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''))) = 'unknown')"
+            )
+        else:
+            conds.append("lower(coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''), '')) = ANY(%s::text[])")
+            params.append(spellings)
     if host and host != "all":
         conds.append("lower(coalesce(s.data->>'host', s.meta->>'host', '')) = lower(%s)")
         params.append(host)
@@ -328,20 +362,28 @@ def list_sessions_with_work(
         params.append(FLAG_DELETED)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        conds.append(
-            "(coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', '') ILIKE %s "
-            "OR coalesce(s.meta->>'uid', '') ILIKE %s "
-            "OR coalesce(s.data->>'cwd', '') ILIKE %s "
-            "OR coalesce(s.data->>'host', s.meta->>'host', '') ILIKE %s "
-            "OR EXISTS ("
-            "SELECT 1 FROM ONLY sessions.links l "
-            "JOIN ONLY ld.work w ON w.id = l.to_id "
-            "WHERE l.from_id = s.id AND l.type = 'link' "
-            "AND (coalesce(l.flags, 0) & %s) = 0 AND coalesce(l.status, '') <> 'rejected' "
-            "AND (coalesce(w.flags, 0) & %s) = 0 "
-            "AND coalesce(w.meta->>'display_name', w.data->>'title', w.title, '') ILIKE %s))"
-        )
-        params.extend([like, like, like, like, FLAG_DELETED, FLAG_DELETED, like])
+        work_hits = _matching_work_ids(work_by_id, q)
+        if work_hits:
+            conds.append(
+                "(coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', '') ILIKE %s "
+                "OR coalesce(s.meta->>'uid', '') ILIKE %s "
+                "OR coalesce(s.data->>'cwd', '') ILIKE %s "
+                "OR coalesce(s.data->>'host', s.meta->>'host', '') ILIKE %s "
+                "OR EXISTS ("
+                "SELECT 1 FROM ONLY sessions.links l "
+                "WHERE l.from_id = s.id AND l.type = 'link' "
+                "AND (coalesce(l.flags, 0) & %s) = 0 AND coalesce(l.status, '') <> 'rejected' "
+                "AND l.to_id = ANY(%s::uuid[])))"
+            )
+            params.extend([like, like, like, like, FLAG_DELETED, work_hits])
+        else:
+            conds.append(
+                "(coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', '') ILIKE %s "
+                "OR coalesce(s.meta->>'uid', '') ILIKE %s "
+                "OR coalesce(s.data->>'cwd', '') ILIKE %s "
+                "OR coalesce(s.data->>'host', s.meta->>'host', '') ILIKE %s)"
+            )
+            params.extend([like, like, like, like])
 
     where_sql = " AND ".join(conds)
 
@@ -352,8 +394,8 @@ def list_sessions_with_work(
         con,
         f"""
         SELECT DISTINCT
-               coalesce(s.meta->>'harness', s.kind, 'unknown') AS harness,
-               coalesce(s.data->>'host', s.meta->>'host', '') AS host
+               coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''), 'unknown') AS harness,
+               lower(coalesce(NULLIF(trim(s.data->>'host'), ''), NULLIF(trim(s.meta->>'host'), ''), '')) AS host
         FROM ONLY sessions.sessions s
         WHERE {where_sql}
         """,
@@ -362,7 +404,7 @@ def list_sessions_with_work(
     hosts_seen: set[str] = set()
     harnesses_seen: set[str] = set()
     for fr in facet_rows:
-        h_val = str(fr.get("host") or "").strip()
+        h_val = str(fr.get("host") or "").strip().lower()
         if h_val:
             hosts_seen.add(h_val)
         nh = normalize_harness(str(fr.get("harness") or "")) or str(fr.get("harness") or "unknown")
@@ -377,14 +419,18 @@ def list_sessions_with_work(
         con,
         f"""
         SELECT s.id::text AS id,
-               coalesce(s.meta->>'harness', s.kind, 'unknown') AS harness,
+               coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''), 'unknown') AS harness,
                s.meta->>'uid' AS uid,
                coalesce(s.data->>'host', s.meta->>'host') AS host,
                s.data->>'cwd' AS cwd,
                coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', s.meta->>'uid') AS title,
                s.data->>'topic' AS topic,
-               coalesce((s.data->>'turns')::int, 0) AS turns,
-               coalesce((s.data->>'messages')::int, (s.data->>'stored_messages')::int, 0) AS messages,
+               CASE WHEN (s.data->>'turns') ~ '^[0-9]+$' THEN (s.data->>'turns')::int ELSE 0 END AS turns,
+               CASE
+                   WHEN (s.data->>'messages') ~ '^[0-9]+$' THEN (s.data->>'messages')::int
+                   WHEN (s.data->>'stored_messages') ~ '^[0-9]+$' THEN (s.data->>'stored_messages')::int
+                   ELSE 0
+               END AS messages,
                coalesce(s.status, '') AS status,
                coalesce(s.flags, 0) AS flags,
                lower(s.span) AS span_start,
@@ -541,7 +587,8 @@ def list_session_messages(
                m.meta
         FROM ONLY sessions.messages m
         WHERE {where_sql}
-        ORDER BY coalesce((m.meta->>'line')::int, 0) ASC, m.ts ASC NULLS LAST, m.id ASC
+        ORDER BY CASE WHEN (m.meta->>'line') ~ '^[0-9]+$' THEN (m.meta->>'line')::int ELSE 0 END ASC,
+                 m.ts ASC NULLS LAST, m.id ASC
         LIMIT %s OFFSET %s
         """,
         [*params, safe_limit, safe_offset],
@@ -687,9 +734,25 @@ def link_session_to_work(
     return dict(row)
 
 
-def list_pending_session_proposals(con: Any, *, limit: int = 200) -> dict[str, Any]:
+def list_pending_session_proposals(con: Any, *, limit: int = 200, offset: int = 0) -> dict[str, Any]:
     """List pending (`status IN ('new', 'proposed')`) session-to-work link proposals in `d26`."""
     work_by_id = load_work_map(con)
+    safe_limit = max(1, min(1000, int(limit)))
+    safe_offset = max(0, int(offset))
+    total_row = _exec_one(
+        con,
+        """
+        SELECT count(*)::int AS c
+        FROM ONLY sessions.links l
+        JOIN ONLY sessions.sessions s ON s.id = l.from_id
+        WHERE l.type = 'link'
+          AND l.status IN ('new', 'proposed')
+          AND (coalesce(l.flags, 0) & %s) = 0
+          AND (coalesce(s.flags, 0) & %s) = 0
+        """,
+        (FLAG_DELETED, FLAG_DELETED),
+    )
+    total = int((total_row or {}).get("c") or 0)
     rows = _exec_rows(
         con,
         """
@@ -700,7 +763,7 @@ def list_pending_session_proposals(con: Any, *, limit: int = 200) -> dict[str, A
                l.meta AS link_meta,
                l.data AS link_data,
                coalesce(l.updated, l.created) AS updated,
-               coalesce(s.meta->>'harness', s.kind, 'unknown') AS harness,
+               coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''), 'unknown') AS harness,
                s.meta->>'uid' AS uid,
                coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', s.meta->>'uid') AS session_title,
                coalesce(s.data->>'host', s.meta->>'host', '') AS host,
@@ -712,9 +775,9 @@ def list_pending_session_proposals(con: Any, *, limit: int = 200) -> dict[str, A
           AND (coalesce(l.flags, 0) & %s) = 0
           AND (coalesce(s.flags, 0) & %s) = 0
         ORDER BY coalesce(l.updated, l.created) DESC NULLS LAST, l.id ASC
-        LIMIT %s
+        LIMIT %s OFFSET %s
         """,
-        (FLAG_DELETED, FLAG_DELETED, max(1, min(1000, int(limit)))),
+        (FLAG_DELETED, FLAG_DELETED, safe_limit, safe_offset),
     )
     items: list[dict[str, Any]] = []
     for r in rows:
@@ -746,7 +809,7 @@ def list_pending_session_proposals(con: Any, *, limit: int = 200) -> dict[str, A
             "evidence": str(meta.get("evidence") or data.get("conclusion") or ""),
             "updated": _iso_or_none(r.get("updated")),
         })
-    return {"total": len(items), "items": items}
+    return {"total": total, "limit": safe_limit, "offset": safe_offset, "items": items}
 
 
 def rule_session_link(
@@ -805,8 +868,25 @@ def archive_session(
 ) -> dict[str, Any]:
     """Archive or unarchive a session record in `sessions.sessions` with `meta.verified` audit trail."""
     sid = _validate_uuid(session_id, "session_id")
-    new_status = "archived" if archived else "active"
-    entry: dict[str, str] = {"by": by, "state": new_status, "at": _now_la_iso()}
+    cur_row = _exec_one(
+        con,
+        "SELECT id::text AS id, coalesce(status, '') AS status, meta->>'archived_prev_status' AS prev_status "
+        "FROM ONLY sessions.sessions WHERE id = %s::uuid",
+        (sid,),
+    )
+    if cur_row is None:
+        raise LookupError(f"session {sid} not found")
+
+    if archived:
+        new_status = "archived"
+        prev_status = str(cur_row.get("status") or "").strip()
+        save_prev = prev_status if prev_status and prev_status != "archived" else (cur_row.get("prev_status") or "active")
+    else:
+        restored = str(cur_row.get("prev_status") or "").strip()
+        new_status = restored if restored and restored != "archived" else "active"
+        save_prev = None
+
+    entry: dict[str, str] = {"by": by, "state": "archived" if archived else "unarchived", "at": _now_la_iso()}
     if why.strip():
         entry["why"] = why.strip()
     append_json = json.dumps([entry], ensure_ascii=False)
@@ -814,18 +894,25 @@ def archive_session(
     flags_sql = "(coalesce(flags, 0)::int | %s)::smallint" if archived else "(coalesce(flags, 0)::int & %s)::smallint"
     flag_val = FLAG_ARCHIVED if archived else ~FLAG_ARCHIVED
 
+    if archived:
+        meta_sql = f"jsonb_set({verified_sql}, '{{archived_prev_status}}', %s::jsonb, true)"
+        meta_params: tuple[Any, ...] = (append_json, append_json, append_json, json.dumps(save_prev))
+    else:
+        meta_sql = f"({verified_sql}) - 'archived_prev_status'"
+        meta_params = (append_json, append_json, append_json)
+
     row = _exec_one(
         con,
         f"""
         UPDATE ONLY sessions.sessions
         SET status = %s,
             flags = {flags_sql},
-            meta = {verified_sql},
+            meta = {meta_sql},
             updated = now()
         WHERE id = %s::uuid
         RETURNING id::text AS id, status, flags
         """,
-        (new_status, flag_val, append_json, append_json, append_json, sid),
+        (new_status, flag_val, *meta_params, sid),
     )
     if row is None:
         raise LookupError(f"session {sid} not found")
@@ -910,9 +997,12 @@ def register_session_manager_routes(
             raise HTTPException(404, str(exc)) from exc
 
     @app.get(f"{base}/proposals")
-    def sm_list_proposals(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+    def sm_list_proposals(
+        limit: int = Query(200, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
         with connect() as con:
-            return list_pending_session_proposals(con, limit=limit)
+            return list_pending_session_proposals(con, limit=limit, offset=offset)
 
     @app.post(f"{base}/proposals/{{link_id}}/rule")
     def sm_rule_proposal(link_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -1053,8 +1143,8 @@ class D26SessionManagerClient:
             body={"session_id": session_id, "work_id": work_id, "why": why},
         )
 
-    def list_proposals(self, *, limit: int = 200) -> dict[str, Any]:
-        return self._request("GET", f"{self.prefix}/proposals", params={"limit": limit})
+    def list_proposals(self, *, limit: int = 200, offset: int = 0) -> dict[str, Any]:
+        return self._request("GET", f"{self.prefix}/proposals", params={"limit": limit, "offset": offset})
 
     def rule_proposal(self, link_id: str, decision: str, *, why: str = "") -> dict[str, Any]:
         return self._request(

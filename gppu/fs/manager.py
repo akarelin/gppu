@@ -243,6 +243,144 @@ def _descendant_location_ids(loc_by_id: Mapping[str, Mapping[str, Any]], root_id
     return seen
 
 
+def _resolve_location_id(loc_by_id: Mapping[str, Mapping[str, Any]], location_ref: str) -> str:
+    needle = str(location_ref or "").strip()
+    if not needle:
+        raise ValueError("location_id must be non-empty")
+    if needle in loc_by_id:
+        return needle
+    norm = needle.rstrip("/").casefold()
+    for lid, row in loc_by_id.items():
+        if str(row.get("uri") or "").rstrip("/").casefold() == norm:
+            return lid
+    raise LookupError(f"location {needle!r} not found in d26.fs.locations")
+
+
+def _owner_location_id(
+    con: Any,
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    parent_id: str | None,
+) -> str:
+    """Walk up `fs.files.parent_id` until hitting an owning `fs.locations.id`."""
+    cur_pid = str(parent_id or "").strip()
+    seen: set[str] = set()
+    hops = 0
+    while cur_pid and cur_pid not in seen and hops < 32:
+        if cur_pid in loc_by_id:
+            return cur_pid
+        seen.add(cur_pid)
+        prow = _exec_one(
+            con,
+            "SELECT parent_id::text AS parent_id FROM ONLY fs.files WHERE id = %s::uuid",
+            (cur_pid,),
+        )
+        cur_pid = str(prow["parent_id"]) if prow and prow.get("parent_id") else ""
+        hops += 1
+    return ""
+
+
+def _subtree_location_aggs(
+    con: Any,
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    target_loc_ids: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate folders, files, bytes, sessions, span, and direct-child presence across each location's full subtree."""
+    if not target_loc_ids:
+        return {}
+    desc_by_target: dict[str, set[str]] = {
+        tid: _descendant_location_ids(loc_by_id, tid)
+        for tid in target_loc_ids
+        if tid in loc_by_id
+    }
+    all_loc_ids = sorted({lid for dset in desc_by_target.values() for lid in dset})
+    if not all_loc_ids:
+        return {}
+
+    rows = _exec_rows(
+        con,
+        """
+        WITH RECURSIVE folder_map AS (
+            SELECT id AS node_id, id AS loc_id, 0 AS depth
+            FROM ONLY fs.locations
+            WHERE id = ANY(%s::uuid[])
+              AND status IS DISTINCT FROM 'rejected'
+              AND (coalesce(flags, 0) & %s) = 0
+            UNION ALL
+            SELECT f.id AS node_id, fm.loc_id, fm.depth + 1
+            FROM ONLY fs.files f
+            JOIN folder_map fm ON f.parent_id = fm.node_id
+            WHERE fm.depth < 32
+              AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+        )
+        SELECT fm.loc_id::text AS loc_id,
+               count(*) FILTER (WHERE f.parent_id = fm.loc_id)::int AS direct_count,
+               count(*) FILTER (
+                   WHERE f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false)
+               )::int AS folders,
+               count(*) FILTER (
+                   WHERE NOT (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+               )::int AS files,
+               coalesce(sum(
+                   CASE
+                       WHEN NOT (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+                        AND (f.data->>'size') ~ '^[0-9]+$'
+                       THEN (f.data->>'size')::bigint
+                       ELSE 0
+                   END
+               ), 0)::bigint AS bytes,
+               count(*) FILTER (WHERE f.type = 'session')::int AS sessions,
+               min(lower(f.span)) AS span_start,
+               max(coalesce(upper(f.span), lower(f.span))) AS span_end
+        FROM folder_map fm
+        JOIN ONLY fs.files f ON f.parent_id = fm.node_id
+        WHERE f.status IS DISTINCT FROM 'rejected'
+          AND (coalesce(f.flags, 0) & %s) = 0
+        GROUP BY fm.loc_id
+        """,
+        (
+            all_loc_ids,
+            OUT_OF_SIGHT_MASK,
+            list(FOLDER_TYPES),
+            OUT_OF_SIGHT_MASK,
+            list(FOLDER_TYPES),
+            list(FOLDER_TYPES),
+            list(FOLDER_TYPES),
+            OUT_OF_SIGHT_MASK,
+        ),
+    )
+    per_loc: dict[str, dict[str, Any]] = {
+        str(r["loc_id"]): {
+            "direct_count": int(r.get("direct_count") or 0),
+            "folders": int(r.get("folders") or 0),
+            "files": int(r.get("files") or 0),
+            "bytes": int(r.get("bytes") or 0),
+            "sessions": int(r.get("sessions") or 0),
+            "span_start": r.get("span_start"),
+            "span_end": r.get("span_end"),
+        }
+        for r in rows
+    }
+
+    rolled: dict[str, dict[str, Any]] = {}
+    for tid, dset in desc_by_target.items():
+        parts = [per_loc[lid] for lid in dset if lid in per_loc]
+        own = per_loc.get(tid)
+        starts = [p["span_start"] for p in parts if p.get("span_start") is not None]
+        ends = [p["span_end"] for p in parts if p.get("span_end") is not None]
+        rolled[tid] = {
+            "has_direct_children": bool(own and own["direct_count"] > 0),
+            "folders": sum(p["folders"] for p in parts),
+            "files": sum(p["files"] for p in parts),
+            "bytes": sum(p["bytes"] for p in parts),
+            "sessions": sum(p["sessions"] for p in parts),
+            "span_start": min(starts) if starts else None,
+            "span_end": max(ends) if ends else None,
+        }
+    return rolled
+
+
 def _direct_children_agg(con: Any, parent_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
     if not parent_ids:
         return {}
@@ -303,8 +441,10 @@ def _location_entry_dict(
     file_count = int((agg or {}).get("files") or data.get("files") or 0)
     folder_count = int((agg or {}).get("folders") or data.get("folders") or 0)
     total_size = int((agg or {}).get("bytes") or data.get("bytes") or data.get("quota_used") or 0)
-    has_files = bool(agg and (agg.get("files", 0) > 0 or agg.get("folders", 0) > 0))
-    is_indexed = bool(has_files or file_count > 0 or folder_count > 0)
+    has_direct = bool((agg or {}).get("has_direct_children")) if agg and "has_direct_children" in agg else bool(
+        agg and (agg.get("files", 0) > 0 or agg.get("folders", 0) > 0)
+    )
+    is_indexed = bool(has_direct or file_count > 0 or folder_count > 0)
     root_folder = (
         {
             "id": lid,
@@ -322,7 +462,7 @@ def _location_entry_dict(
             "span": _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end")),
             "metadata": {"type": str(row.get("type") or "location")},
         }
-        if has_files
+        if has_direct
         else None
     )
     return {
@@ -338,7 +478,7 @@ def _location_entry_dict(
         "root_path": canonical or str(row.get("title") or lid),
         "server_type_id": "local" if is_local else (parsed.scheme or str(row.get("kind") or "remote")),
         "has_child_locations": has_children,
-        "has_root_folder": has_files,
+        "has_root_folder": has_direct,
         "indexable": parsed.scheme == "file" and bool(parsed.path),
         "summary": {
             "location_id": lid,
@@ -474,18 +614,7 @@ def fileindexer_children(
     if folder:
         frow = _resolve_folder_row(con, folder)
         fid = str(frow["id"])
-        parent_loc = str(frow.get("parent_id") or "")
-        # Walk up to owning location_id if available
-        cur_pid = parent_loc
-        owner_loc = ""
-        hops = 0
-        while cur_pid and hops < 16:
-            if cur_pid in loc_by_id:
-                owner_loc = cur_pid
-                break
-            prow = _exec_one(con, "SELECT parent_id::text AS parent_id FROM ONLY fs.files WHERE id = %s::uuid", (cur_pid,))
-            cur_pid = str(prow["parent_id"]) if prow and prow.get("parent_id") else ""
-            hops += 1
+        owner_loc = _owner_location_id(con, loc_by_id, frow.get("parent_id"))
 
         frows = _exec_rows(
             con,
@@ -515,11 +644,9 @@ def fileindexer_children(
         ]
 
     if location:
-        loc_id = str(location).strip()
-        if loc_id not in loc_by_id:
-            raise LookupError(f"location {loc_id!r} not found in d26.fs.locations")
+        loc_id = _resolve_location_id(loc_by_id, location)
         child_locs = children_of.get(loc_id, [])
-        loc_aggs = _direct_children_agg(con, [str(r["id"]) for r in child_locs])
+        loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs])
         entries: list[dict[str, Any]] = [
             _location_entry_dict(
                 r,
@@ -568,7 +695,7 @@ def fileindexer_children(
     else:
         selected = tops
 
-    sel_aggs = _direct_children_agg(con, [str(r["id"]) for r in selected])
+    sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected])
     return [
         _location_entry_dict(
             r,
@@ -581,65 +708,75 @@ def fileindexer_children(
 
 
 def fileindexer_location(con: Any, location_id: str, *, host: str | None = None) -> dict[str, Any]:
-    """Return one Location row + `details` panel aggregates from `d26.fs.*`."""
+    """Return one Location row + `details` panel aggregates across its full subtree from `d26.fs.*`."""
     host_name = _local_host(host)
     locs = _load_locations_rows(con)
     loc_by_id = {str(r["id"]): r for r in locs}
-    lid = str(location_id or "").strip()
-    if lid not in loc_by_id:
-        raise LookupError(f"location {lid!r} not found in d26.fs.locations")
+    lid = _resolve_location_id(loc_by_id, location_id)
     row = loc_by_id[lid]
     has_children = any(r.get("parent_id") == lid for r in locs)
     desc_ids = sorted(_descendant_location_ids(loc_by_id, lid))
-    aggs = _direct_children_agg(con, desc_ids)
-    total_folders = sum(a["folders"] for a in aggs.values())
-    total_files = sum(a["files"] for a in aggs.values())
-    total_bytes = sum(a["bytes"] for a in aggs.values())
-    total_sessions = sum(a["sessions"] for a in aggs.values())
-    starts = [a["span_start"] for a in aggs.values() if a.get("span_start") is not None]
-    ends = [a["span_end"] for a in aggs.values() if a.get("span_end") is not None]
-    agg_summary = {
-        "folders": total_folders,
-        "files": total_files,
-        "bytes": total_bytes,
-        "sessions": total_sessions,
-        "span_start": min(starts) if starts else None,
-        "span_end": max(ends) if ends else None,
+    agg_summary = _subtree_location_aggs(con, loc_by_id, [lid]).get(lid) or {
+        "has_direct_children": False,
+        "folders": 0,
+        "files": 0,
+        "bytes": 0,
+        "sessions": 0,
+        "span_start": None,
+        "span_end": None,
     }
     type_rows = _exec_rows(
         con,
         """
-        SELECT coalesce(type, 'file') AS kind, count(*)::int AS cnt
-        FROM ONLY fs.files
-        WHERE parent_id = ANY(%s::uuid[])
-          AND status IS DISTINCT FROM 'rejected'
-          AND (coalesce(flags, 0) & %s) = 0
+        WITH RECURSIVE folder_map AS (
+            SELECT id AS node_id, 0 AS depth
+            FROM ONLY fs.locations
+            WHERE id = ANY(%s::uuid[])
+              AND status IS DISTINCT FROM 'rejected'
+              AND (coalesce(flags, 0) & %s) = 0
+            UNION ALL
+            SELECT f.id AS node_id, fm.depth + 1
+            FROM ONLY fs.files f
+            JOIN folder_map fm ON f.parent_id = fm.node_id
+            WHERE fm.depth < 32
+              AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+        )
+        SELECT coalesce(f.type, 'file') AS kind, count(*)::int AS cnt
+        FROM folder_map fm
+        JOIN ONLY fs.files f ON f.parent_id = fm.node_id
+        WHERE f.status IS DISTINCT FROM 'rejected'
+          AND (coalesce(f.flags, 0) & %s) = 0
         GROUP BY 1
         ORDER BY 2 DESC, 1 ASC
         LIMIT 12
         """,
-        (desc_ids, OUT_OF_SIGHT_MASK),
+        (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), OUT_OF_SIGHT_MASK, OUT_OF_SIGHT_MASK),
     )
     entry = _location_entry_dict(row, has_children=has_children, agg=agg_summary, host_name=host_name)
     entry["details"] = {
         "span": _serialize_span(agg_summary["span_start"], agg_summary["span_end"]),
-        "folder_count": total_folders,
-        "file_count": total_files,
-        "total_size": total_bytes,
-        "session_count": total_sessions,
+        "folder_count": agg_summary["folders"],
+        "file_count": agg_summary["files"],
+        "total_size": agg_summary["bytes"],
+        "session_count": agg_summary["sessions"],
         "recognized_sets": [f"{r['kind']}  {int(r['cnt']):,}" for r in type_rows],
     }
     return entry
 
 
 def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
-    """Return one folder entry with direct child counts from `d26.fs.files`."""
+    """Return one folder entry with direct child counts and resolved owning `file_location_id` from `d26.fs.files`."""
+    locs = _load_locations_rows(con)
+    loc_by_id = {str(r["id"]): r for r in locs}
     frow = _resolve_folder_row(con, folder_id)
     fid = str(frow["id"])
+    owner_loc = _owner_location_id(con, loc_by_id, frow.get("parent_id"))
     aggs = _direct_children_agg(con, [fid])
     return _file_row_to_entry(
         frow,
-        location_id=str(frow.get("parent_id") or fid),
+        location_id=owner_loc or str(frow.get("parent_id") or fid),
         child_agg=aggs.get(fid),
     )
 

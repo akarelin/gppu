@@ -65,8 +65,14 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
 
         cat_roots = cli.file_indexer_children(view="catalog")
         assert len(cat_roots) >= 3
+        # Catalog root rolls up descendant locations' indexed file totals without inventing a fake root_folder
+        alex_pc_root = next((r for r in cat_roots if r.get("canonical") == "file://alex-pc"), None)
+        if alex_pc_root is not None:
+            assert alex_pc_root["summary"]["is_indexed"] is True
+            assert alex_pc_root["summary"]["file_count"] > 100
+            assert alex_pc_root["has_root_folder"] is False
 
-        # 4. Location details + SpanRange hydration
+        # 4. Location details + SpanRange hydration + subtree aggregation
         first_loc_id = host_roots[0]["id"]
         loc_detail = cli.file_indexer_location(first_loc_id)
         assert loc_detail["id"] == first_loc_id
@@ -75,24 +81,38 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
         if details["span"] is not None:
             assert isinstance(details["span"], SpanRange)
 
-        # 5. Drill into a location that has indexed children (folders or files)
-        drilled = []
-        for row in host_roots[:10]:
-            kids = cli.file_indexer_children(location=row["id"])
-            if kids:
-                drilled = kids
-                break
-        assert drilled, "expected at least one alex-pc location in d26.fs to have indexed children"
+        dev_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/D:/Dev"), None)
+        if dev_loc is not None:
+            assert dev_loc["summary"]["file_count"] > 100
+            dev_detail = cli.file_indexer_location(dev_loc["id"])
+            assert dev_detail["details"]["folder_count"] > 10
+            assert dev_detail["details"]["file_count"] > 100
 
-        folder_row = next((k for k in drilled if k["type"] == "folder"), None)
-        if folder_row is not None:
-            fetched_folder = cli.file_indexer_folder(folder_row["id"])
-            assert fetched_folder["id"] == folder_row["id"]
-            assert fetched_folder["type"] == "folder"
-            if folder_row.get("uri"):
-                by_uri = cli.file_indexer_folder(folder_row["uri"])
-                assert by_uri["id"] == folder_row["id"]
-            _ = cli.file_indexer_children(folder=folder_row["id"])
+        # 5. Drill into a location -> folder -> nested subfolder and verify file_indexer_folder preserves owning location_id
+        nested_checked = False
+        for row in host_roots:
+            if row.get("canonical") != "file://alex-pc/D:/Dev":
+                continue
+            kids = cli.file_indexer_children(location=row["id"])
+            for fld in (k for k in kids if k["type"] == "folder" and k.get("child_folder_count", 0) > 0):
+                sub_kids = cli.file_indexer_children(folder=fld["id"])
+                sub_fld = next((s for s in sub_kids if s["type"] == "folder"), None)
+                if sub_fld is not None:
+                    assert sub_fld["file_location_id"] == row["id"]
+                    fetched = cli.file_indexer_folder(sub_fld["id"])
+                    assert fetched["id"] == sub_fld["id"]
+                    assert fetched["file_location_id"] == row["id"], "nested folder lost owning location_id on refresh"
+                    if sub_fld.get("uri"):
+                        by_uri = cli.file_indexer_folder(sub_fld["uri"])
+                        assert by_uri["file_location_id"] == row["id"]
+                    # Must be resolvable via file_indexer_location without 404
+                    owner = cli.file_indexer_location(fetched["file_location_id"])
+                    assert owner["id"] == row["id"]
+                    nested_checked = True
+                    break
+            if nested_checked:
+                break
+        assert nested_checked, "expected a nested folder under file://alex-pc/D:/Dev in d26.fs"
 
         # 6. Error paths: missing location & missing folder return 404
         assert tc.get(f"/api/fs/indexer/location/{uuid.uuid4()}").status_code == 404
