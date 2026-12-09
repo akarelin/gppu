@@ -17,12 +17,13 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .. import Flags, ShardUUID
 from .registry import HARNESS_ALIASES, normalize_harness
 
-DEFAULT_D26_API_URL = "https://d26.karel.in"
+DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/sessions/manager"
 
 SHARD_SESSIONS_LINKS = 0x2010
@@ -1050,8 +1051,34 @@ def build_session_manager_app(dsn: str, *, prefix: str = DEFAULT_ROUTE_PREFIX) -
     return app
 
 
+def _normalize_client_url(base_url: str, prefix: str) -> tuple[str, str]:
+    """Split `base_url` into `(origin, full_prefix)` so `https://api.karel.in/ld/v1` routes to
+    `/ld/v1/sessions/manager` and `https://d26.karel.in` routes to `/api/sessions/manager`."""
+    raw = str(base_url).strip().rstrip("/")
+    parsed = urlsplit(raw)
+    base_path = parsed.path.rstrip("/")
+    clean_prefix = "/" + prefix.strip("/")
+    if base_path.casefold().endswith("/ld/v1"):
+        if clean_prefix.casefold().startswith("/api/"):
+            clean_prefix = clean_prefix[len("/api"):]
+        full_prefix = f"{base_path}{clean_prefix}"
+    elif not base_path and (parsed.hostname or "").casefold() == "api.karel.in":
+        if clean_prefix.casefold().startswith("/api/"):
+            clean_prefix = clean_prefix[len("/api"):]
+        full_prefix = f"/ld/v1{clean_prefix}"
+    elif base_path and (
+        clean_prefix.casefold() == base_path.casefold()
+        or clean_prefix.casefold().startswith(base_path.casefold() + "/")
+    ):
+        full_prefix = clean_prefix
+    else:
+        full_prefix = f"{base_path}{clean_prefix}"
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else raw
+    return origin, full_prefix
+
+
 class D26SessionManagerClient:
-    """HTTP client for the shared `d26` SessionManager API (`/api/sessions/manager/*`)."""
+    """HTTP client for the shared `d26` SessionManager API (`/ld/v1/sessions/manager/*` or `/api/sessions/manager/*`)."""
 
     def __init__(
         self,
@@ -1062,7 +1089,7 @@ class D26SessionManagerClient:
         client: Any = None,
     ) -> None:
         self.base_url = str(base_url).rstrip("/")
-        self.prefix = "/" + prefix.strip("/")
+        self._origin, self.prefix = _normalize_client_url(self.base_url, prefix)
         self._timeout = timeout
         self._injected = client
 
@@ -1080,10 +1107,10 @@ class D26SessionManagerClient:
         else:
             import httpx
 
-            with httpx.Client(base_url=self.base_url, timeout=self._timeout) as cli:
+            with httpx.Client(base_url=self._origin, timeout=self._timeout) as cli:
                 resp = cli.request(method, path, params=clean_params, json=body)
         if resp.status_code >= 400:
-            raise RuntimeError(f"{method} {self.base_url}{path}: {resp.status_code} {resp.text[:500]}")
+            raise RuntimeError(f"{method} {self._origin}{path}: {resp.status_code} {resp.text[:500]}")
         return resp.json()
 
     def list_sessions_with_work(

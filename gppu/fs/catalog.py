@@ -6,12 +6,15 @@ r"""The catalog: where every location is and what is in each.
   CatalogFileSystem(url)  what is in the locations through that API as an fsspec filesystem, read-only"""
 import asyncio
 import functools
+import hashlib
 import importlib
 import json
 import os
 import posixpath
 import re
 import socket
+import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
@@ -19,11 +22,12 @@ from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from threading import RLock
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 import yaml
+from fsspec import register_implementation
 from fsspec.asyn import AsyncFileSystem
 from fsspec.core import split_protocol
 from fsspec.spec import AbstractFileSystem
@@ -31,7 +35,8 @@ from fsspec.spec import AbstractFileSystem
 from ..gppu import glob
 from ..gppu import TimeSpan, apply_template, full_path, jinja_template, render_template, y2path
 from .uri import y2uri
-from . import FileSystem, Location, Provider, _address, _below
+from . import CACHE, FileSystem, Location, Provider, _address, _below
+from .archives import _win_long_path, is_offline_placeholder
 from .gppufs import GppuFileSystem, uuid_create
 
 
@@ -831,7 +836,7 @@ class Catalog:
                 self._put(table, found['id'], found['type'], found['parent_id'], above, found['data'], span=found['span'],
                           kind=found['meta'].get('kind'), name=found['meta']['display_name'])
             return found['id']
-        made = str(uuid_create(0x1002 if table == 'files' else 0x1003))
+        made = str(uuid_create(0x1002 if table == 'files' else 0x100A))
         self._put(table, made, 'folder' if table == 'files' else 'instance', self._inside_of(table, above), above,
                   {'kind': 'folder'} if table == 'files' else {})
         return made
@@ -931,7 +936,7 @@ class Catalog:
         file, instance = self._at('files', uri, flagged=True), self._at('instances', uri, flagged=True)
         id = file['id'] if file else str(uuid_create(0x1002))
         self._put('files', id, type, file['parent_id'] if file else self._parent(uri), uri, data)
-        self._put('instances', instance['id'] if instance else str(uuid_create(0x1003)), 'instance',
+        self._put('instances', instance['id'] if instance else str(uuid_create(0x100A)), 'instance',
                   instance['parent_id'] if instance else self._inside_of('instances', uri), uri,
                   {'size': data.get('size'), 'modified': data.get('modified')})
         return self.info(uri)
@@ -1139,106 +1144,943 @@ def api(catalog: Catalog):
     return app
 
 
-def _seconds(value: str) -> float:
-    return datetime.fromisoformat(value).timestamp()
+DEFAULT_CATALOG_URL = 'https://api.karel.in/ld/v1/fs'
+
+
+def _seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.timestamp()
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def _normalize_fs_api_url(url: str) -> tuple[str, str]:
+    """Normalize a catalog/LD API URL into `(origin, fs_prefix)`.
+
+    Examples:
+        - `https://api.karel.in/ld/v1/fs` -> `('https://api.karel.in', '/ld/v1/fs')`
+        - `https://api.karel.in/ld/v1`    -> `('https://api.karel.in', '/ld/v1/fs')`
+        - `https://api.karel.in`          -> `('https://api.karel.in', '/ld/v1/fs')`
+        - `https://d26.karel.in`          -> `('https://d26.karel.in', '/api/fs')`
+        - `http://testserver/api/fs`      -> `('http://testserver', '/api/fs')`
+        - `http://testserver/ld/v1/fs`    -> `('http://testserver', '/ld/v1/fs')`
+        - `http://testserver`             -> `('http://testserver', '/api/fs')`
+    """
+    raw = str(url or '').strip().rstrip('/')
+    if not raw:
+        return '', '/api/fs'
+    parsed = urlsplit(raw)
+    origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme and parsed.netloc else ''
+    path = parsed.path.rstrip('/')
+    path_ci = path.casefold()
+    host_ci = (parsed.hostname or '').casefold()
+    if path_ci.endswith('/ld/v1/fs') or path_ci.endswith('/api/fs'):
+        return origin, path
+    if path_ci.endswith('/ld/v1'):
+        return origin, f'{path}/fs'
+    if path_ci.endswith('/api'):
+        return origin, f'{path}/fs'
+    if not path and host_ci == 'api.karel.in':
+        return origin, '/ld/v1/fs'
+    if path:
+        return origin, f'{path}/fs' if not path_ci.endswith('/fs') else path
+    return origin, '/api/fs'
+
+
+def _norm_local_posix(path: str | Path) -> str:
+    text = str(path).replace('\\', '/')
+    if re.fullmatch(r'[A-Za-z]:/?', text):
+        return text[:2] + '/'
+    return text.rstrip('/') or '/'
+
+
+def _path_key(path: str) -> str:
+    return path.casefold() if os.name == 'nt' else path
+
+
+def _local_root_for_location(loc: Mapping[str, Any], host: str) -> str | None:
+    """Resolve the local POSIX folder path on `host` for a `fs.locations` item, or None."""
+    loc_host = str(loc.get('host') or (loc.get('meta') or {}).get('host') or (loc.get('data') or {}).get('host') or '').split('.')[0].casefold()
+    local_path = loc.get('local_path') or (loc.get('data') or {}).get('local_path')
+    if local_path:
+        if not loc_host or loc_host == host:
+            return _norm_local_posix(str(local_path))
+    uri = str(loc.get('uri') or (loc.get('meta') or {}).get('uri') or '').strip()
+    if uri.casefold().startswith('file://'):
+        parsed = urlsplit(uri)
+        netloc = parsed.netloc.split('.')[0].casefold()
+        if netloc and netloc != host:
+            return None
+        path = unquote(parsed.path)
+        if len(path) >= 3 and path[0] == '/' and path[2] == ':':
+            path = path[1:]
+        if path and path != '/':
+            return _norm_local_posix(path)
+    return None
 
 
 class CatalogFileSystem(AbstractFileSystem):
-    """The catalog through its API, an fsspec filesystem: Linked Data's locations are folders, each under the one above it, and in
-    each is what the catalog holds at its root. ls reads a folder a line at a time, by its path, and keeps what it read, which info
-    answers from; an entry is shown modified when its source last changed it and created when its source says it was.
-    A path is the catalog's own, or the address of what a location holds, `m365://karelin/sharepoint/...`, read as its location's
-    path and the path below it. Read-only: the catalog holds what an entry is, and its bytes are what the Lake gives at the entry's
-    address. client is the API's, made from url, or one a caller gives, such as a test's."""
+    """Read-only fsspec catalog filesystem backed by LD 0.4.0 `/ld/v1/fs` (`d26.fs.*`).
+
+    Replaces both dead `/lake/catalog` and `d26fs.py` with one unified catalog backend for `gppufs`:
+    - Browses locations, folders, files, and indexed archive contents (including SharePoint/OneDrive
+      archives) over `GET /ld/v1/fs/{locations,browse,search,archives,links}` with zero live Graph calls
+      and zero archive extraction.
+    - Supports virtual hierarchy paths (`/karelin/SharePoint/.../map.zip/layers/grid.shp`),
+      `catalog://...` paths, and canonical URIs (`m365://...`, `file://...`), following `synced_to`
+      links transparently.
+    - Enriches local `gppufs` entries for synced folders (e.g. `D:\\Karelin`, `D:\\OneDrive - Karelin`)
+      in memory and ephemeral `C:\\.cache\\gppufs\\catalog` without ever modifying `.gppufs.sqlite`
+      sidecars on disk.
+    """
 
     protocol = 'catalog'
     cachable = False
 
-    def __init__(self, url: str = '', client: Any = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        url: str = DEFAULT_CATALOG_URL,
+        *,
+        client: Any = None,
+        include_hidden: bool = False,
+        show_archives_as_dirs: bool = True,
+        offline_only: bool = False,
+        host: str | None = None,
+        cache_dir: Path | None = None,
+        cache_ttl: float = 300.0,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
-        import httpx
-        self.client = client or httpx.Client(base_url=url.rstrip('/'), timeout=300)
-        self._tree: dict[str, dict[str, Any]] | None = None   # .. Linked Data's locations by path, read once
-        self._listed: dict[str, dict[str, dict[str, Any]]] = {}   # .. each folder listed -> its entries by name
+        self.url = str(url or '').strip()
+        self._origin, self.fs_prefix = _normalize_fs_api_url(self.url)
+        if client is not None:
+            self.client = client
+        else:
+            import httpx
+            self.client = httpx.Client(base_url=self._origin, timeout=120.0)
+        self.include_hidden = bool(include_hidden)
+        self.show_archives_as_dirs = bool(show_archives_as_dirs)
+        self.offline_only = bool(offline_only)
+        self.host = (str(host).strip() if host else socket.gethostname()).split('.')[0].casefold()
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else (CACHE / 'gppufs' / 'catalog')
+        self.cache_ttl = float(cache_ttl)
+        self._lock = RLock()
+        self._loc_by_id: dict[str, dict[str, Any]] | None = None
+        self._loc_by_path: dict[str, dict[str, Any]] | None = None
+        self._loc_by_path_ci: dict[str, str] | None = None
+        self._loc_by_uri: dict[str, dict[str, Any]] | None = None
+        self._loc_by_uri_ci: dict[str, dict[str, Any]] | None = None
+        self._loc_path_by_id: dict[str, str] | None = None
+        self._loc_children: dict[str | None, list[dict[str, Any]]] | None = None
+        self._local_roots: list[tuple[str, str, dict[str, Any]]] | None = None
+        self._synced_cache: dict[str, tuple[str | None, str | None]] = {}
+        self._folder_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 
-    def _get(self, route: str, **params: str):
-        r = self.client.get(f"/lake/catalog{route}", params=params)
-        if r.status_code == 404:
-            raise FileNotFoundError(f'{route}: {r.text}')
-        r.raise_for_status()
-        return r
+    def refresh_locations(self) -> None:
+        """Clear cached locations, synced_to mappings, and in-memory folder enrichment cache."""
+        with self._lock:
+            self._loc_by_id = None
+            self._loc_by_path = None
+            self._loc_by_path_ci = None
+            self._loc_by_uri = None
+            self._loc_by_uri_ci = None
+            self._loc_path_by_id = None
+            self._loc_children = None
+            self._local_roots = None
+            self._synced_cache.clear()
+            self._folder_cache.clear()
 
-    def _locations(self) -> dict[str, dict[str, Any]]:
-        """Linked Data's locations by path, read once."""
-        if self._tree is None:
-            self._tree = paths(self._get('/locations').json())
-        return self._tree
+    @classmethod
+    def _strip_protocol(cls, path: str | list[str]) -> Any:
+        if isinstance(path, list):
+            return [cls._strip_protocol(p) for p in path]
+        text = str(path or '').strip()
+        if text.startswith('catalog://'):
+            text = text[len('catalog://'):]
+        return text
 
-    def _where(self, path: str) -> tuple[dict[str, Any] | None, str]:
-        return where(self._locations(), path)
-
-    def _named(self, path: str) -> str:
-        """A path as the catalog shows it: an address as the path of the location whose canonical address holds it, the deepest,
-        and the path below that; the catalog's own path as it is."""
-        path = self._strip_protocol(path)
-        if split_protocol(path)[0] is None:
-            return path.strip('/')
-        for key, location in sorted(self._locations().items(), key=lambda item: len(item[1].get('canonical') or ''), reverse=True):
-            if location.get('canonical') and (below := _below(location['canonical'], path)) is not None:
-                return f'{key}/{below}' if below else key
-        raise FileNotFoundError(f'{path}: no location of the catalog holds it')
+    def unstrip_protocol(self, name: str) -> str:
+        text = str(name or '')
+        if '://' in text:
+            return text
+        return f'catalog://{text.lstrip("/")}' if text else 'catalog://'
 
     @staticmethod
-    def _entry(row: dict[str, Any], name: str) -> dict[str, Any]:
-        """A catalog row as fsspec has an entry; its gppufs id is `id`, since a FUSE bridge reads `uid` as the owner's."""
-        folder = row['kind'] == 'folder'
-        entry = {'name': name, 'type': 'directory' if folder else 'file', 'size': 0 if folder else row['size'] or 0,
-                 'id': row['id'], 'content_type': row['content_type'], 'columns': row['columns']}
-        for key, value in (('mtime', row['modified']), ('ctime', row['created'])):
-            if value:
-                entry[key] = _seconds(value)
+    def _is_canonical_uri(path: str) -> bool:
+        return '://' in path and not path.startswith('catalog://')
+
+    def _get_json(self, route: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None and v != ''}
+        resp = self.client.get(f'{self.fs_prefix}{route}', params=clean_params)
+        if resp.status_code == 404:
+            raise FileNotFoundError(f'{self.fs_prefix}{route}: {resp.text[:300]}')
+        resp.raise_for_status()
+        return resp.json()
+
+    def _browse_all(self, *, node_id: str | None = None, uri: str | None = None, limit: int = 1000) -> dict[str, Any]:
+        """Fetch a complete `/browse` response, paging through all items when `total > limit`."""
+        params: dict[str, Any] = {'limit': limit, 'offset': 0}
+        if node_id:
+            params['node_id'] = node_id
+        elif uri:
+            params['uri'] = uri
+        if self.include_hidden:
+            params['show_hidden'] = 'true'
+        first = self._get_json('/browse', params)
+        items = list(first.get('items') or [])
+        total = int(first.get('total') or len(items))
+        offset = len(items)
+        while offset < total and items:
+            page = self._get_json('/browse', {**params, 'offset': offset})
+            batch = list(page.get('items') or [])
+            if not batch:
+                break
+            items.extend(batch)
+            offset += len(batch)
+        return {**first, 'items': items, 'total': total}
+
+    def _ensure_locations(self) -> None:
+        with self._lock:
+            if self._loc_by_id is not None:
+                return
+            payload = self._get_json('/locations')
+            raw_items = payload.get('items') if isinstance(payload, Mapping) else payload
+            rows = [dict(r) for r in (raw_items or ())]
+            by_id: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                lid = str(r['id'])
+                meta = dict(r.get('meta') or {})
+                data = dict(r.get('data') or {})
+                uri = r.get('uri') or meta.get('uri')
+                display_name = str(
+                    r.get('display_name') or r.get('title') or meta.get('display_name') or uri or lid
+                )
+                norm = {
+                    **r,
+                    'id': lid,
+                    'parent_id': str(r['parent_id']) if r.get('parent_id') else None,
+                    'display_name': display_name,
+                    'uri': str(uri).rstrip('/') if uri else None,
+                    'data': data,
+                    'meta': meta,
+                }
+                by_id[lid] = norm
+                if norm.get('synced_to_id') or norm.get('synced_to_uri'):
+                    self._synced_cache[lid] = (
+                        str(norm['synced_to_id']) if norm.get('synced_to_id') else None,
+                        str(norm['synced_to_uri']).rstrip('/') if norm.get('synced_to_uri') else None,
+                    )
+
+            children: dict[str | None, list[dict[str, Any]]] = {}
+            for r in by_id.values():
+                pid = r['parent_id'] if r['parent_id'] in by_id else None
+                children.setdefault(pid, []).append(r)
+            for kids in children.values():
+                kids.sort(key=lambda x: (x['display_name'].casefold(), x['id']))
+
+            name_counts = Counter(
+                (r['parent_id'] if r['parent_id'] in by_id else None, r['display_name'].replace('/', '_').casefold())
+                for r in by_id.values()
+            )
+            suffix_counts = Counter(
+                (r['parent_id'] if r['parent_id'] in by_id else None, r['display_name'].replace('/', '_').casefold(), r['id'][-8:].casefold())
+                for r in by_id.values()
+            )
+            path_by_id: dict[str, str] = {}
+            by_path: dict[str, dict[str, Any]] = {}
+            by_path_ci: dict[str, str] = {}
+            by_uri: dict[str, dict[str, Any]] = {}
+            by_uri_ci: dict[str, dict[str, Any]] = {}
+
+            def _build_path(lid: str, seen: set[str]) -> str:
+                if lid in path_by_id:
+                    return path_by_id[lid]
+                if lid in seen:
+                    return lid
+                seen.add(lid)
+                rec = by_id[lid]
+                pid = rec['parent_id'] if rec['parent_id'] in by_id else None
+                raw_name = rec['display_name'].replace('/', '_')
+                name_key = (pid, raw_name.casefold())
+                if name_counts[name_key] == 1:
+                    seg = raw_name
+                elif suffix_counts[(pid, raw_name.casefold(), lid[-8:].casefold())] == 1:
+                    # ShardUUIDv8 prefixes share shard+version+high-timestamp (e.g. `10010101`);
+                    # disambiguate colliding siblings with the random trailing 8 chars.
+                    seg = f'{raw_name} ({lid[-8:]})'
+                else:
+                    seg = f'{raw_name} ({lid})'
+                full = f'{_build_path(pid, seen)}/{seg}' if pid else seg
+                path_by_id[lid] = full
+                by_path[full] = rec
+                by_path_ci[full.casefold()] = full
+                if rec['uri']:
+                    by_uri[rec['uri']] = rec
+                    by_uri_ci[rec['uri'].casefold()] = rec
+                return full
+
+            for lid in by_id:
+                _build_path(lid, set())
+
+            local_roots: list[tuple[str, str, dict[str, Any]]] = []
+            for rec in by_id.values():
+                lroot = _local_root_for_location(rec, self.host)
+                if lroot:
+                    local_roots.append((lroot, _path_key(lroot), rec))
+            local_roots.sort(
+                key=lambda item: (
+                    len(item[0]),
+                    1 if str(item[2].get('uri') or '').casefold().startswith('file://') else 0,
+                ),
+                reverse=True,
+            )
+
+            self._loc_by_id = by_id
+            self._loc_by_path = by_path
+            self._loc_by_path_ci = by_path_ci
+            self._loc_by_uri = by_uri
+            self._loc_by_uri_ci = by_uri_ci
+            self._loc_path_by_id = path_by_id
+            self._loc_children = children
+            self._local_roots = local_roots
+
+    def _synced_for_location(self, loc_id: str) -> tuple[str | None, str | None]:
+        """Return `(synced_to_id, synced_to_uri)` for a location, querying `/browse?node_id=...&limit=1` once if needed."""
+        with self._lock:
+            if loc_id in self._synced_cache:
+                return self._synced_cache[loc_id]
+        try:
+            payload = self._get_json('/browse', {'node_id': loc_id, 'limit': 1})
+        except FileNotFoundError:
+            res = (None, None)
+        else:
+            node = payload.get('node') or {}
+            sid = str(node['synced_to_id']) if node.get('synced_to_id') else None
+            suri = str(node['synced_to_uri']).rstrip('/') if node.get('synced_to_uri') else None
+            if sid and not suri and self._loc_by_id and sid in self._loc_by_id:
+                suri = self._loc_by_id[sid].get('uri')
+            res = (sid, suri)
+        with self._lock:
+            self._synced_cache[loc_id] = res
+        return res
+
+    def _entry_from_location(self, loc: Mapping[str, Any], vpath: str) -> dict[str, Any]:
+        sid, suri = self._synced_cache.get(str(loc['id']), (loc.get('synced_to_id'), loc.get('synced_to_uri')))
+        entry: dict[str, Any] = {
+            'name': vpath,
+            'type': 'directory',
+            'size': 0,
+            'id': str(loc['id']),
+            'parent_id': loc.get('parent_id'),
+            'ld_type': loc.get('type') or 'location',
+            'kind': loc.get('kind'),
+            'status': loc.get('status'),
+            'flags': int(loc.get('flags') or 0),
+            'uri': loc.get('uri'),
+            'is_location': True,
+            'is_folder': False,
+            'is_archive': False,
+            'is_container': True,
+            'in_archive': False,
+            'web_url': loc.get('web_url') or (loc.get('data') or {}).get('web_url'),
+            'synced_to_id': sid,
+            'synced_to_uri': suri,
+            'm365_tenant': loc.get('tenant') or (loc.get('data') or {}).get('m365_tenant'),
+            'm365_drive_id': loc.get('drive_id') or (loc.get('data') or {}).get('m365_drive_id'),
+        }
+        if (mtime := _seconds(loc.get('updated'))) is not None:
+            entry['mtime'] = mtime
+        if (ctime := _seconds(loc.get('created'))) is not None:
+            entry['ctime'] = ctime
         return entry
 
-    def ls(self, path: str = '', detail: bool = True, **kwargs: Any) -> list[dict[str, Any]] | list[str]:
-        path = self._named(path)
-        location, below = self._where(path)
-        rows = [{'name': key, 'type': 'directory', 'size': 0} for key in self._locations()
-                if key.rpartition('/')[0] == path and key != path]
-        if location is not None and (below or location['indexed']):
-            listed = {}
-            with self.client.stream("GET", "/lake/catalog/entries", params={'path': path}) as r:
-                if r.status_code == 404:
-                    raise FileNotFoundError(f'{path}: {r.read().decode()}')
-                r.raise_for_status()
-                for line in r.iter_lines():
-                    row = json.loads(line)
-                    listed[row['name']] = self._entry(row, f"{path}/{row['name']}")
-            self._listed[path] = listed
-            rows += listed.values()
-        elif location is None and path:
+    def _entry_from_browse_item(self, item: Mapping[str, Any], vpath: str) -> dict[str, Any]:
+        is_location = bool(item.get('is_location'))
+        is_archive = bool(item.get('is_archive')) or item.get('type') == 'archive'
+        is_folder = bool(item.get('is_folder')) or (
+            not is_location and not is_archive and item.get('type') in (
+                'folder', 'repo', 'project_folder', 'projects', 'work', 'sessionfolder',
+            )
+        )
+        is_dir = is_location or is_folder or (is_archive and self.show_archives_as_dirs)
+        raw_size = item.get('size')
+        size = 0 if (is_location or is_folder) else int(raw_size or 0)
+        entry: dict[str, Any] = {
+            'name': vpath,
+            'type': 'directory' if is_dir else 'file',
+            'size': 0 if is_dir else size,
+            'archive_size': size if is_archive else None,
+            'id': str(item['id']),
+            'parent_id': item.get('parent_id'),
+            'display_name': item.get('display_name'),
+            'ld_type': item.get('type') or ('location' if is_location else 'file'),
+            'kind': item.get('kind'),
+            'status': item.get('status'),
+            'flags': int(item.get('flags') or 0),
+            'uri': item.get('uri'),
+            'is_location': is_location,
+            'is_folder': is_folder,
+            'is_archive': is_archive,
+            'is_container': is_location or is_folder or is_archive,
+            'in_archive': bool(item.get('in_archive') or item.get('is_archive_member')),
+            'is_archive_member': bool(item.get('is_archive_member') or item.get('in_archive')),
+            'archive_uri': item.get('archive_uri'),
+            'member_path': item.get('member_path'),
+            'archive_format': item.get('archive_format'),
+            'archive_indexed': item.get('archive_indexed'),
+            'compressed_size': item.get('compressed_size'),
+            'members_files': item.get('members_files'),
+            'members_folders': item.get('members_folders'),
+            'members_bytes': item.get('members_bytes'),
+            'web_url': item.get('web_url'),
+            'm365_tenant': item.get('m365_tenant'),
+            'm365_drive_id': item.get('m365_drive_id'),
+            'synced_to_id': item.get('synced_to_id'),
+            'synced_to_uri': item.get('synced_to_uri'),
+            'doc_title': item.get('doc_title'),
+            'doc_source': item.get('doc_source'),
+            'file_class': item.get('file_class'),
+            'tags': item.get('tags'),
+            'ov_abstract': item.get('ov_abstract'),
+            'obsidian_open_url': item.get('obsidian_open_url'),
+        }
+        mtime = _seconds(item.get('modified_at')) or _seconds(item.get('updated'))
+        if mtime is not None:
+            entry['mtime'] = mtime
+        if (ctime := _seconds(item.get('created'))) is not None:
+            entry['ctime'] = ctime
+        return entry
+
+    def _resolve_target(self, path: str) -> tuple[str, dict[str, Any] | None, str, list[dict[str, Any]] | None]:
+        """Resolve virtual path or canonical URI to `(kind, row, display_path, prefetched_items)`.
+
+        `kind` is `'root'`, `'location'`, or `'file'`. Raises `FileNotFoundError` if missing.
+        """
+        self._ensure_locations()
+        assert self._loc_by_id is not None
+        assert self._loc_by_path is not None
+        assert self._loc_by_path_ci is not None
+        assert self._loc_by_uri is not None
+        assert self._loc_by_uri_ci is not None
+
+        raw = self._strip_protocol(path)
+
+        # 1. Direct canonical URI (`m365://...`, `file://...`, `smb://...`), accepting raw or percent-encoded forms
+        if self._is_canonical_uri(raw):
+            clean_uri = raw.rstrip('/')
+            unquoted_uri = unquote(clean_uri).rstrip('/')
+            uri_candidates = [clean_uri] + ([unquoted_uri] if unquoted_uri != clean_uri else [])
+            for cand in uri_candidates:
+                if cand in self._loc_by_uri:
+                    return 'location', self._loc_by_uri[cand], cand, None
+                if cand.casefold().startswith('file://') and cand.casefold() in self._loc_by_uri_ci:
+                    matched = self._loc_by_uri_ci[cand.casefold()]
+                    return 'location', matched, matched.get('uri') or cand, None
+            for cand in uri_candidates:
+                try:
+                    resp = self._browse_all(uri=cand)
+                    node = resp.get('node')
+                    if node is not None:
+                        kind = 'location' if node.get('is_location') else 'file'
+                        return kind, node, node.get('uri') or cand, list(resp.get('items') or [])
+                except FileNotFoundError:
+                    pass
+            # Check if a local synced URI maps onto a canonical remote URI
+            for cand in uri_candidates:
+                cand_ci = cand.casefold()
+                is_file_uri = cand_ci.startswith('file://')
+                for loc in sorted(self._loc_by_id.values(), key=lambda r: len(r.get('uri') or ''), reverse=True):
+                    luri = loc.get('uri')
+                    if not luri:
+                        continue
+                    matched_prefix = (
+                        cand.startswith(luri + '/')
+                        or (is_file_uri and cand_ci.startswith(luri.casefold() + '/'))
+                    )
+                    if matched_prefix:
+                        _, suri = self._synced_for_location(loc['id'])
+                        if suri:
+                            mapped = suri + cand[len(luri):]
+                            try:
+                                resp = self._browse_all(uri=mapped)
+                                node = resp.get('node')
+                                if node is not None:
+                                    kind = 'location' if node.get('is_location') else 'file'
+                                    return kind, node, cand, list(resp.get('items') or [])
+                            except FileNotFoundError:
+                                continue
+            raise FileNotFoundError(raw)
+
+        # 2. Virtual hierarchy path
+        clean = raw.strip('/')
+        if not clean:
+            return 'root', None, '', None
+
+        if clean.casefold() in self._loc_by_path_ci:
+            exact = self._loc_by_path_ci[clean.casefold()]
+            return 'location', self._loc_by_path[exact], exact, None
+
+        parts = [p for p in clean.split('/') if p]
+        matched_loc: dict[str, Any] | None = None
+        matched_prefix = ''
+        rest_parts: list[str] = []
+        for idx in range(len(parts), 0, -1):
+            candidate = '/'.join(parts[:idx]).casefold()
+            if candidate in self._loc_by_path_ci:
+                matched_prefix = self._loc_by_path_ci[candidate]
+                matched_loc = self._loc_by_path[matched_prefix]
+                rest_parts = parts[idx:]
+                break
+
+        if matched_loc is None:
             raise FileNotFoundError(path)
-        return rows if detail else [row['name'] for row in rows]
+
+        # Fast path: try direct URI lookup on synced_to target URI then location URI
+        candidate_uris: list[str] = []
+        _, suri = self._synced_for_location(matched_loc['id'])
+        if suri:
+            candidate_uris.append(f"{suri}/{'/'.join(rest_parts)}")
+        if matched_loc.get('uri'):
+            candidate_uris.append(f"{matched_loc['uri']}/{'/'.join(rest_parts)}")
+        for cand_uri in candidate_uris:
+            try:
+                resp = self._browse_all(uri=cand_uri)
+                node = resp.get('node')
+                if node is not None:
+                    return 'file', node, f"{matched_prefix}/{'/'.join(rest_parts)}", list(resp.get('items') or [])
+            except FileNotFoundError:
+                continue
+
+        # Fallback: segment walk by display_name via `/browse?node_id=...`
+        cur_node_id = matched_loc['id']
+        cur_node: dict[str, Any] | None = None
+        resolved_parts = [matched_prefix]
+        for seg in rest_parts:
+            resp = self._browse_all(node_id=cur_node_id)
+            kids = list(resp.get('items') or [])
+            hit = next((k for k in kids if str(k.get('display_name') or '') == seg), None)
+            if hit is None:
+                hit = next((k for k in kids if str(k.get('display_name') or '').casefold() == seg.casefold()), None)
+            if hit is None:
+                raise FileNotFoundError(path)
+            cur_node = hit
+            cur_node_id = str(hit['id'])
+            resolved_parts.append(str(hit.get('display_name') or seg))
+
+        if cur_node is None:
+            raise FileNotFoundError(path)
+        return 'file', cur_node, '/'.join(resolved_parts), None
 
     def info(self, path: str = '', **kwargs: Any) -> dict[str, Any]:
-        path = self._named(path)
-        if not path or path in self._locations():
-            return {'name': path, 'type': 'directory', 'size': 0}
-        folder, _, name = path.rpartition('/')
-        if folder not in self._listed:
-            self.ls(folder)
-        if name not in self._listed[folder]:
-            raise FileNotFoundError(path)
-        return self._listed[folder][name]
+        """Return metadata for a root, location, folder, archive, or archive member from `/ld/v1/fs`."""
+        kind, row, display_path, _ = self._resolve_target(path)
+        if kind == 'root':
+            return {'name': '', 'type': 'directory', 'size': 0, 'ld_type': 'root', 'is_location': True}
+        assert row is not None
+        if kind == 'location':
+            self._synced_for_location(str(row['id']))
+            return self._entry_from_location(row, display_path)
+        return self._entry_from_browse_item(row, display_path)
 
-    def _open(self, path: str, mode: str = 'rb', **kwargs: Any):
-        """The bytes of an entry, as the Lake gives them at its address: its location's canonical address and its path there."""
+    def ls(self, path: str = '', detail: bool = True, **kwargs: Any) -> list[dict[str, Any]] | list[str]:
+        """List immediate children of a location, folder, or archive strictly from `/ld/v1/fs`."""
+        kind, row, display_path, prefetched = self._resolve_target(path)
+        use_uri_names = self._is_canonical_uri(display_path)
+        rows: list[dict[str, Any]] = []
+
+        if kind == 'root':
+            assert self._loc_children is not None and self._loc_path_by_id is not None
+            for child in self._loc_children.get(None, []):
+                rows.append(self._entry_from_location(child, self._loc_path_by_id[child['id']]))
+        elif kind == 'location':
+            assert row is not None and self._loc_path_by_id is not None
+            items = prefetched if prefetched is not None else list(self._browse_all(node_id=row['id']).get('items') or [])
+            for item in items:
+                if item.get('is_location'):
+                    iid = str(item['id'])
+                    cname = str(item.get('uri') or '') if use_uri_names else self._loc_path_by_id.get(iid, f"{display_path}/{item.get('display_name') or iid}")
+                    rows.append(self._entry_from_browse_item(item, cname))
+                else:
+                    title = str(item.get('display_name') or item['id'])
+                    cname = str(item.get('uri') or f'{display_path}/{title}') if use_uri_names else f'{display_path}/{title}'
+                    rows.append(self._entry_from_browse_item(item, cname))
+        else:
+            assert row is not None
+            entry = self._entry_from_browse_item(row, display_path)
+            if entry['type'] != 'directory':
+                return [entry] if detail else [entry['name']]
+            items = prefetched if prefetched is not None else list(self._browse_all(node_id=row['id']).get('items') or [])
+            for item in items:
+                title = str(item.get('display_name') or item['id'])
+                cname = str(item.get('uri') or f'{display_path}/{title}') if use_uri_names else f'{display_path}/{title}'
+                rows.append(self._entry_from_browse_item(item, cname))
+
+        return rows if detail else [r['name'] for r in rows]
+
+    def find(
+        self,
+        path: str = '',
+        maxdepth: int | None = None,
+        withdirs: bool = False,
+        detail: bool = False,
+        **kwargs: Any,
+    ) -> list[str] | dict[str, dict[str, Any]]:
+        """Recursively find entries under a location, folder, or archive."""
+        kind, row, display_path, prefetched = self._resolve_target(path)
+        use_uri_names = self._is_canonical_uri(display_path)
+        if kind == 'root':
+            top = {'name': '', 'type': 'directory', 'size': 0, 'ld_type': 'root', 'is_location': True}
+        else:
+            assert row is not None
+            if kind == 'location':
+                self._synced_for_location(str(row['id']))
+                top = self._entry_from_location(row, display_path)
+            else:
+                top = self._entry_from_browse_item(row, display_path)
+
+        results: dict[str, dict[str, Any]] = {}
+        if top['type'] != 'directory':
+            return {top['name']: top} if detail else [top['name']]
+        if withdirs:
+            results[top['name']] = top
+
+        visited_ids: set[str] = set()
+        if row is not None:
+            visited_ids.add(str(row['id']))
+
+        def _format_children(parent_kind: str, parent_display: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            assert self._loc_path_by_id is not None
+            out: list[dict[str, Any]] = []
+            for item in items:
+                if parent_kind == 'location' and item.get('is_location'):
+                    iid = str(item['id'])
+                    cname = (
+                        str(item.get('uri') or '')
+                        if use_uri_names
+                        else self._loc_path_by_id.get(iid, f"{parent_display}/{item.get('display_name') or iid}")
+                    )
+                else:
+                    title = str(item.get('display_name') or item['id'])
+                    cname = str(item.get('uri') or f'{parent_display}/{title}') if use_uri_names else f'{parent_display}/{title}'
+                out.append(self._entry_from_browse_item(item, cname))
+            return out
+
+        def _walk(cur_kind: str, cur_id: str | None, cur_display: str, remaining: int | None, cur_prefetched: list[dict[str, Any]] | None = None) -> None:
+            if remaining is not None and remaining <= 0:
+                return
+            next_rem = None if remaining is None else remaining - 1
+            if cur_kind == 'root':
+                assert self._loc_children is not None and self._loc_path_by_id is not None
+                children = [
+                    self._entry_from_location(child, self._loc_path_by_id[child['id']])
+                    for child in self._loc_children.get(None, [])
+                ]
+            else:
+                assert cur_id is not None
+                raw_items = (
+                    cur_prefetched
+                    if cur_prefetched is not None
+                    else list(self._browse_all(node_id=cur_id).get('items') or [])
+                )
+                children = _format_children(cur_kind, cur_display, raw_items)
+            for item in children:
+                if item['type'] == 'directory':
+                    if withdirs:
+                        results[item['name']] = item
+                    cid = str(item['id'])
+                    if cid not in visited_ids:
+                        visited_ids.add(cid)
+                        _walk('location' if item.get('is_location') else 'file', cid, item['name'], next_rem)
+                else:
+                    results[item['name']] = item
+
+        _walk(kind, str(row['id']) if row is not None else None, display_path, maxdepth, prefetched)
+        return results if detail else list(results.keys())
+
+    def search(
+        self,
+        query: str,
+        *,
+        under: str | None = None,
+        in_archive: bool | None = None,
+        scheme: str | None = None,
+        ld_type: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Search files, folders, and archive members through `GET /ld/v1/fs/search`."""
+        under_uri: str | None = None
+        if under:
+            kind, row, _, _ = self._resolve_target(under)
+            if kind == 'location' and row is not None:
+                _, suri = self._synced_for_location(row['id'])
+                under_uri = suri or row.get('uri')
+            elif kind == 'file' and row is not None:
+                under_uri = row.get('uri')
+        params: dict[str, Any] = {'q': query, 'limit': limit}
+        if in_archive is not None:
+            params['in_archive'] = str(bool(in_archive)).lower()
+        if scheme:
+            params['scheme'] = scheme
+        if ld_type:
+            params['type'] = ld_type
+        payload = self._get_json('/search', params)
+        rows = [self._entry_from_browse_item(item, str(item.get('uri') or item['id'])) for item in (payload.get('items') or ())]
+        if under_uri:
+            prefix = under_uri.rstrip('/')
+            rows = [r for r in rows if (r.get('uri') or '') == prefix or (r.get('uri') or '').startswith(prefix + '/')]
+        return rows
+
+    def archives(
+        self,
+        under: str | None = None,
+        *,
+        scheme: str | None = None,
+        archive_format: str | None = None,
+        indexed_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List archives stored in `d26.fs.files` through `GET /ld/v1/fs/archives`."""
+        under_uri: str | None = None
+        if under:
+            kind, row, _, _ = self._resolve_target(under)
+            if kind == 'location' and row is not None:
+                _, suri = self._synced_for_location(row['id'])
+                under_uri = suri or row.get('uri')
+            elif kind == 'file' and row is not None:
+                under_uri = row.get('uri')
+        params: dict[str, Any] = {'limit': limit}
+        if scheme == 'm365':
+            params['source'] = 'm365'
+        elif scheme == 'file':
+            params['source'] = 'local'
+        if archive_format:
+            params['archive_format'] = archive_format
+        if indexed_only:
+            params['indexed'] = 'yes'
+        payload = self._get_json('/archives', params)
+        rows = [self._entry_from_browse_item(item, str(item.get('uri') or item['id'])) for item in (payload.get('items') or ())]
+        if under_uri:
+            prefix = under_uri.rstrip('/')
+            rows = [r for r in rows if (r.get('uri') or '') == prefix or (r.get('uri') or '').startswith(prefix + '/')]
+        return rows
+
+    def links(self, path: str) -> list[dict[str, Any]]:
+        """Return active LD links touching the location or file at `path` via `GET /ld/v1/fs/links`."""
+        kind, row, _, _ = self._resolve_target(path)
+        if kind == 'root' or row is None:
+            return []
+        payload = self._get_json('/links', {'id': str(row['id'])})
+        return list(payload.get('items') or ())
+
+    def _local_copy_path(self, entry: Mapping[str, Any]) -> Path | None:
+        """Resolve a hydrated local filesystem path on `self.host` for a catalog entry, or None."""
+        self._ensure_locations()
+        uri = str(entry.get('uri') or '').strip().rstrip('/')
+        if not uri:
+            return None
+        if uri.casefold().startswith('file://'):
+            parsed = urlsplit(uri)
+            netloc = parsed.netloc.split('.')[0].casefold()
+            if not netloc or netloc == self.host:
+                p = unquote(parsed.path)
+                if len(p) >= 3 and p[0] == '/' and p[2] == ':':
+                    p = p[1:]
+                return Path(p)
+        for local_root, _, loc in (self._local_roots or ()):
+            _, suri = self._synced_for_location(loc['id'])
+            if suri and (uri == suri or uri.startswith(suri + '/')):
+                rel = uri[len(suri):].lstrip('/')
+                return Path(local_root) / rel if rel else Path(local_root)
+        return None
+
+    def _open(self, path: str, mode: str = 'rb', **kwargs: Any) -> BinaryIO:
+        """Read-only open against a hydrated local copy only. Never calls Graph, Lake, or extracts archives."""
         if mode != 'rb':
-            raise PermissionError(f'{path}: the catalog is read-only')
-        path = self._named(path)
-        location, below = self._where(path)
-        if location is None or not below or not location.get('canonical'):
-            raise FileNotFoundError(f'{path}: the catalog holds no entry with an address there')
-        from .lake import LakeFileSystem   # .. the Lake's module imports the catalog's
-        return LakeFileSystem(root=_address(location['canonical'], below), client=self.client)._open('', mode)
+            raise PermissionError(f'{path}: CatalogFileSystem is read-only')
+        if self.offline_only:
+            raise PermissionError(
+                f'{path}: CatalogFileSystem is in offline_only mode (metadata browsing only; no file read or extraction)'
+            )
+        entry = self.info(path)
+        if entry['type'] == 'directory':
+            raise IsADirectoryError(path)
+        if entry.get('in_archive') or entry.get('is_archive_member'):
+            raise PermissionError(
+                f'{path}: archive member browsing uses catalog metadata only (live extraction is disabled)'
+            )
+        local = self._local_copy_path(entry)
+        if local is not None and not is_offline_placeholder(local) and os.path.isfile(_win_long_path(local)):
+            return open(_win_long_path(local), 'rb')
+        raise FileNotFoundError(
+            f'{path}: no hydrated local copy on host {self.host!r} (CatalogFileSystem makes no live cloud service calls)'
+        )
+
+    # region - local synced-folder enrichment (memory + ephemeral C:\.cache, NEVER written to .gppufs.sqlite)
+
+    def resolve_synced_uri(self, local_path: str | Path) -> tuple[str, str, str] | None:
+        """Map a local path under a synced location (e.g. `D:/OneDrive - Karelin/AKIBA/Creekview`) to
+        `(local_root, relative_path, canonical_remote_uri)`, or None if not under a synced location."""
+        self._ensure_locations()
+        norm = _norm_local_posix(local_path)
+        norm_key = _path_key(norm)
+        for local_root, root_key, loc in (self._local_roots or ()):
+            prefix = root_key.rstrip('/') + '/'
+            if norm_key == root_key or norm_key.startswith(prefix):
+                _, suri = self._synced_for_location(loc['id'])
+                if not suri:
+                    continue
+                rel = '' if norm_key == root_key else norm[len(local_root.rstrip('/')) + 1:]
+                remote_uri = f'{suri}/{rel}' if rel else suri
+                return local_root, rel, remote_uri
+        return None
+
+    def _cache_file_for_uri(self, remote_uri: str) -> Path:
+        digest = hashlib.sha256(remote_uri.encode('utf-8')).hexdigest()
+        return self.cache_dir / f'{digest}.json'
+
+    @staticmethod
+    def _enrichment_payload(item: Mapping[str, Any]) -> dict[str, Any]:
+        keys = (
+            'id', 'uri', 'display_name', 'type', 'kind', 'web_url', 'm365_tenant', 'm365_drive_id',
+            'synced_to_id', 'synced_to_uri', 'is_archive', 'archive_format', 'archive_indexed',
+            'members_files', 'members_folders', 'members_bytes', 'doc_title', 'doc_source',
+            'file_class', 'tags', 'ov_abstract', 'obsidian_open_url', 'modified_at',
+        )
+        return {k: item[k] for k in keys if item.get(k) is not None}
+
+    def enrich_local_folder(self, local_folder: str | Path) -> dict[str, dict[str, Any]]:
+        """Fetch catalog metadata for a synced local folder, cached in memory and `C:\\.cache\\gppufs\\catalog`.
+
+        Returns `{'' : folder_meta, child_name_casefold: child_meta, ...}`. Never touches `.gppufs.sqlite`.
+        """
+        mapped = self.resolve_synced_uri(local_folder)
+        if mapped is None:
+            return {}
+        _, _, remote_uri = mapped
+        now = time.time()
+        with self._lock:
+            cached = self._folder_cache.get(remote_uri)
+            if cached is not None and (now - cached[0]) <= self.cache_ttl:
+                return cached[1]
+
+        cache_path = self._cache_file_for_uri(remote_uri)
+        if cache_path.is_file() and (now - cache_path.stat().st_mtime) <= self.cache_ttl:
+            try:
+                loaded = json.loads(cache_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    with self._lock:
+                        self._folder_cache[remote_uri] = (now, loaded)
+                    return loaded
+            except (OSError, ValueError):
+                pass
+
+        mapping: dict[str, dict[str, Any]] = {}
+        try:
+            resp = self._browse_all(uri=remote_uri)
+        except FileNotFoundError:
+            mapping = {}
+        else:
+            node = resp.get('node')
+            if isinstance(node, Mapping):
+                mapping[''] = self._enrichment_payload(node)
+            for item in (resp.get('items') or ()):
+                dname = str(item.get('display_name') or '').strip()
+                if dname:
+                    mapping[dname.casefold()] = self._enrichment_payload(item)
+
+        with self._lock:
+            self._folder_cache[remote_uri] = (now, mapping)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f'.{cache_path.stem}.', suffix='.tmp', dir=cache_path.parent)
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                    json.dump(mapping, fh, ensure_ascii=False)
+                os.replace(tmp, cache_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        except OSError:
+            pass
+        return mapping
+
+    def enrich_local_row(self, row: dict[str, Any], *, folder_map: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Return a shallow-copied `gppufs` row enriched with online catalog metadata in memory only."""
+        name = row.get('name')
+        if not name or not isinstance(row.get('gppu'), Mapping):
+            return row
+        norm = _norm_local_posix(str(name))
+        if folder_map is None:
+            mapped = self.resolve_synced_uri(norm)
+            if mapped is None:
+                return row
+            _, rel, _ = mapped
+            if not rel:
+                folder_map = self.enrich_local_folder(norm)
+                match = folder_map.get('')
+            else:
+                parent, _, base = norm.rpartition('/')
+                folder_map = self.enrich_local_folder(parent)
+                match = folder_map.get(base.casefold())
+        else:
+            _, _, base = norm.rpartition('/')
+            match = folder_map.get(base.casefold()) if base else folder_map.get('')
+        if not match:
+            return row
+        enriched = {**row, 'gppu': {**row['gppu'], 'catalog': dict(match)}}
+        if match.get('web_url') and 'web_url' not in enriched:
+            enriched['web_url'] = match['web_url']
+        return enriched
+
+    def enrich_local_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Batch-enrich local `gppufs` rows grouped by parent folder (at most one `/browse` per folder)."""
+        if not rows:
+            return rows
+        folder_maps: dict[str, dict[str, dict[str, Any]]] = {}
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            name = row.get('name')
+            if not name or not isinstance(row.get('gppu'), Mapping):
+                out.append(row)
+                continue
+            norm = _norm_local_posix(str(name))
+            mapped = self.resolve_synced_uri(norm)
+            if mapped is None:
+                out.append(row)
+                continue
+            _, rel, _ = mapped
+            if not rel:
+                if norm not in folder_maps:
+                    folder_maps[norm] = self.enrich_local_folder(norm)
+                fmap = folder_maps[norm]
+                match = fmap.get('')
+                if match:
+                    enriched = {**row, 'gppu': {**row['gppu'], 'catalog': dict(match)}}
+                    if match.get('web_url') and 'web_url' not in enriched:
+                        enriched['web_url'] = match['web_url']
+                    out.append(enriched)
+                else:
+                    out.append(row)
+            else:
+                parent = norm.rpartition('/')[0]
+                if parent not in folder_maps:
+                    folder_maps[parent] = self.enrich_local_folder(parent)
+                out.append(self.enrich_local_row(row, folder_map=folder_maps[parent]))
+        return out
+
+    # endregion
+
+
+register_implementation('catalog', CatalogFileSystem, clobber=True)
 
 # endregion

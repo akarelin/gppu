@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 
 from gppu import Flags, ShardUUID, glob
 from gppu.sessions.manager import (
+    DEFAULT_D26_API_URL,
     D26SessionManagerClient,
     archive_session,
     build_session_manager_app,
@@ -26,6 +27,37 @@ from gppu.sessions.manager import (
     rule_session_link,
     work_ancestry,
 )
+
+
+def test_session_client_prefix_normalization_for_ld_v1_and_d26() -> None:
+    assert DEFAULT_D26_API_URL == "https://api.karel.in/ld/v1"
+
+    cli_ld = D26SessionManagerClient("https://api.karel.in/ld/v1")
+    assert cli_ld._origin == "https://api.karel.in"
+    assert cli_ld.prefix == "/ld/v1/sessions/manager"
+
+    cli_bare_api = D26SessionManagerClient("https://api.karel.in")
+    assert cli_bare_api._origin == "https://api.karel.in"
+    assert cli_bare_api.prefix == "/ld/v1/sessions/manager"
+
+    cli_d26 = D26SessionManagerClient("https://d26.karel.in")
+    assert cli_d26._origin == "https://d26.karel.in"
+    assert cli_d26.prefix == "/api/sessions/manager"
+
+    from fastapi import FastAPI
+    app = FastAPI()
+
+    @app.get("/ld/v1/sessions/manager/work-by-uid")
+    def ld_wbu():
+        return {"items": {"u1": {"route": "ld_v1"}}}
+
+    @app.get("/api/sessions/manager/work-by-uid")
+    def api_wbu():
+        return {"items": {"u1": {"route": "api"}}}
+
+    with TestClient(app) as tc:
+        assert D26SessionManagerClient("https://api.karel.in/ld/v1", client=tc).work_by_uid()["u1"]["route"] == "ld_v1"
+        assert D26SessionManagerClient("https://d26.karel.in", client=tc).work_by_uid()["u1"]["route"] == "api"
 
 
 def _d26_dsn() -> str:

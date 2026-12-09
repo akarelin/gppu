@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 from .. import Flags
 
-DEFAULT_D26_API_URL = "https://d26.karel.in"
+DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 
 FLAG_DELETED = int(Flags.DELETED)
@@ -869,8 +869,34 @@ def _hydrate_entry_spans(obj: Any) -> Any:
     return obj
 
 
+def _normalize_client_url(base_url: str, prefix: str) -> tuple[str, str]:
+    """Split `base_url` into `(origin, full_prefix)` so `https://api.karel.in/ld/v1` routes to
+    `/ld/v1/fs/indexer` and `https://d26.karel.in` routes to `/api/fs/indexer`."""
+    raw = str(base_url).strip().rstrip("/")
+    parsed = urlsplit(raw)
+    base_path = parsed.path.rstrip("/")
+    clean_prefix = "/" + prefix.strip("/")
+    if base_path.casefold().endswith("/ld/v1"):
+        if clean_prefix.casefold().startswith("/api/"):
+            clean_prefix = clean_prefix[len("/api"):]
+        full_prefix = f"{base_path}{clean_prefix}"
+    elif not base_path and (parsed.hostname or "").casefold() == "api.karel.in":
+        if clean_prefix.casefold().startswith("/api/"):
+            clean_prefix = clean_prefix[len("/api"):]
+        full_prefix = f"/ld/v1{clean_prefix}"
+    elif base_path and (
+        clean_prefix.casefold() == base_path.casefold()
+        or clean_prefix.casefold().startswith(base_path.casefold() + "/")
+    ):
+        full_prefix = clean_prefix
+    else:
+        full_prefix = f"{base_path}{clean_prefix}"
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else raw
+    return origin, full_prefix
+
+
 class D26FileIndexerClient:
-    """HTTP client matching `FileIndexerApp`'s API contract over `d26` (`/api/fs/indexer/*`)."""
+    """HTTP client matching `FileIndexerApp`'s API contract over `d26` (`/ld/v1/fs/indexer/*` or `/api/fs/indexer/*`)."""
 
     def __init__(
         self,
@@ -882,7 +908,7 @@ class D26FileIndexerClient:
         client: Any = None,
     ) -> None:
         self.base_url = str(base_url).rstrip("/")
-        self.prefix = "/" + prefix.strip("/")
+        self._origin, self.prefix = _normalize_client_url(self.base_url, prefix)
         self.host = _local_host(host)
         self._timeout = timeout
         self._injected = client
@@ -894,10 +920,10 @@ class D26FileIndexerClient:
         else:
             import httpx
 
-            with httpx.Client(base_url=self.base_url, timeout=self._timeout) as cli:
+            with httpx.Client(base_url=self._origin, timeout=self._timeout) as cli:
                 resp = cli.request("GET", path, params=clean_params)
         if resp.status_code >= 400:
-            raise RuntimeError(f"GET {self.base_url}{path}: {resp.status_code} {resp.text[:500]}")
+            raise RuntimeError(f"GET {self._origin}{path}: {resp.status_code} {resp.text[:500]}")
         return resp.json()
 
     def locations(self) -> list[dict[str, Any]]:

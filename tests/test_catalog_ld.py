@@ -63,7 +63,7 @@ def test_an_index_is_loaded_as_its_folders_latest_copy_and_read_back(ld, tmp_pat
     assert (found.entry(sub)['uri'], found.entry(sub)['type']) == ('file://alex-pc/D:/Dev/sub', 'folder')   # .. a folder is a file
     assert found.info('file://alex-pc/D:/Dev')['parent'] == ld.made['dev']   # .. a location's folder is inside the location
     note = found.instances('file://alex-pc/D:/Dev/note.md')   # .. its one copy, by its gppufs id
-    assert [(row['uri'], row['id'][:4]) for row in note] == [('file://alex-pc/D:/Dev/note.md', '1003')]
+    assert [(row['uri'], row['id'][:4]) for row in note] == [('file://alex-pc/D:/Dev/note.md', '100a')]
     copy = ld.get(f"/fs/instances/{note[0]['id']}").json()   # .. inside its folder's instance, which is inside the location
     assert (copy['type'], copy['meta']['display_name'], ld.get(f"/fs/instances/{copy['parent_id']}").json()['parent_id']) == (
         'instance', 'note.md', ld.made['dev'])
@@ -114,7 +114,7 @@ def test_a_librarys_content_type_and_columns_come_from_its_index(ld, tmp_path):
     index = tmp_path / '.Statements.gppufs.sqlite'
 
     def row(path, kind, columns=None, content_type=None):
-        own = {'id': str(__import__('gppu').uuid_create(0x1003)), 'type': kind, 'size': 0 if kind == 'folder' else 100,
+        own = {'id': str(__import__('gppu').uuid_create(0x100A)), 'type': kind, 'size': 0 if kind == 'folder' else 100,
                'modified_at': '2026-05-30 00:00:00+00:00', 'files': None, 'folders': None, 'handlers': [kind]}
         return path, json.dumps({'name': path, 'created_at': '2026-05-04T00:00:00Z', 'content_type': content_type,
                                  'columns': columns or {}, 'gppu': own})
@@ -196,7 +196,7 @@ def test_every_hosts_synced_copy_is_an_instance_of_the_cloud_folders_file(ld, tm
 def test_a_folders_index_leaves_alone_what_a_deeper_index_holds(ld, tmp_path):
     """The deepest index at or above a file owns it (gppufs.md # Index): a reload of the folder's index flags only what it put
     there and no longer holds; what the index of a folder inside it put there stays, and a name with a # in it is kept whole."""
-    uid = lambda: str(__import__('gppu').uuid_create(0x1003))
+    uid = lambda: str(__import__('gppu').uuid_create(0x100A))
 
     def index(at, rows):
         with closing(sqlite3.connect(at)) as db:
@@ -226,8 +226,8 @@ def test_an_index_holding_a_row_with_no_handler_is_refused_naming_it(ld, tmp_pat
     with closing(sqlite3.connect(index)) as db:
         db.execute('CREATE TABLE gppufs_entries (path TEXT PRIMARY KEY, metadata TEXT NOT NULL, children TEXT)')
         db.executemany('INSERT INTO gppufs_entries (path, metadata) VALUES (?, ?)', [
-            ('.', json.dumps({'gppu': {'id': str(__import__('gppu').uuid_create(0x1003)), 'type': 'folder', 'handlers': ['folder']}})),
-            ('gone.md', json.dumps({'gppu': {'id': str(__import__('gppu').uuid_create(0x1003)), 'type': 'file', 'handlers': []}}))])
+            ('.', json.dumps({'gppu': {'id': str(__import__('gppu').uuid_create(0x100A)), 'type': 'folder', 'handlers': ['folder']}})),
+            ('gone.md', json.dumps({'gppu': {'id': str(__import__('gppu').uuid_create(0x100A)), 'type': 'file', 'handlers': []}}))])
         db.commit()
     with pytest.raises(ValueError, match='gone.md has no handler'):
         catalog_of(ld).load('file://alex-pc/D:/Work/.Stale.gppufs.sqlite', index)
@@ -236,7 +236,7 @@ def test_an_index_holding_a_row_with_no_handler_is_refused_naming_it(ld, tmp_pat
 def test_a_row_whose_folder_the_index_holds_no_row_for_is_put_inside_that_folders_file(ld, tmp_path):
     """As D:\Work's index holds .claude/settings.json and no .claude: the row is loaded inside the file of its folder, found or made."""
     index = tmp_path / '.Loose.gppufs.sqlite'
-    uid = lambda: str(__import__('gppu').uuid_create(0x1003))
+    uid = lambda: str(__import__('gppu').uuid_create(0x100A))
     with closing(sqlite3.connect(index)) as db:
         db.execute('CREATE TABLE gppufs_entries (path TEXT PRIMARY KEY, metadata TEXT NOT NULL, children TEXT)')
         db.executemany('INSERT INTO gppufs_entries (path, metadata) VALUES (?, ?)', [

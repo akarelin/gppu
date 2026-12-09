@@ -11,11 +11,44 @@ from fastapi.testclient import TestClient
 from gppu import glob
 from gppu.fs.catalog import catalog as build_catalog
 from gppu.fs.manager import (
+    DEFAULT_D26_API_URL,
     D26FileIndexerClient,
     SpanRange,
     build_fileindexer_app,
     hydrate_span,
 )
+
+
+def test_client_prefix_normalization_for_ld_v1_and_d26() -> None:
+    assert DEFAULT_D26_API_URL == "https://api.karel.in/ld/v1"
+
+    cli_ld = D26FileIndexerClient("https://api.karel.in/ld/v1")
+    assert cli_ld._origin == "https://api.karel.in"
+    assert cli_ld.prefix == "/ld/v1/fs/indexer"
+
+    cli_bare_api = D26FileIndexerClient("https://api.karel.in")
+    assert cli_bare_api._origin == "https://api.karel.in"
+    assert cli_bare_api.prefix == "/ld/v1/fs/indexer"
+
+    cli_d26 = D26FileIndexerClient("https://d26.karel.in")
+    assert cli_d26._origin == "https://d26.karel.in"
+    assert cli_d26.prefix == "/api/fs/indexer"
+
+    # End-to-end check against a FastAPI app mirroring /api/fs/indexer onto /ld/v1/fs/indexer
+    from fastapi import FastAPI
+    app = FastAPI()
+
+    @app.get("/ld/v1/fs/indexer/stats")
+    def ld_stats():
+        return {"locations": 1, "folders": 2, "files": 3, "bytes": 4, "route": "ld_v1"}
+
+    @app.get("/api/fs/indexer/stats")
+    def api_stats():
+        return {"locations": 1, "folders": 2, "files": 3, "bytes": 4, "route": "api"}
+
+    with TestClient(app) as tc:
+        assert D26FileIndexerClient("https://api.karel.in/ld/v1", client=tc).file_indexer_stats()["route"] == "ld_v1"
+        assert D26FileIndexerClient("https://d26.karel.in", client=tc).file_indexer_stats()["route"] == "api"
 
 
 def _d26_dsn() -> str:

@@ -217,8 +217,8 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       return cls._cache[key]
 
   def __init__(self, target_protocol: str | None = None, target_options: Mapping[str, Any] | None = None,
-               fs: AbstractFileSystem | None = None, cache: Sequence[str] | None = None, catalog: str | None = None,
-               **kwargs: Any) -> None:
+               fs: AbstractFileSystem | None = None, cache: Sequence[str] | None = None,
+               catalog: str | AbstractFileSystem | None = None, **kwargs: Any) -> None:
     """cache: folders whose index is kept in the cache, not beside them. A folder is kept there whoever names it: the one gppufs
     keeps every folder any of its users names, its index found anew under the cache. catalog: the address of the catalog's API,
     set by whoever names it first; another address for the one gppufs raises."""
@@ -249,8 +249,16 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     self.catalog: AbstractFileSystem | None = None   # .. the catalog's file system, with its address
     self._reach(catalog)
 
-  def _reach(self, catalog: str | None) -> None:
+  def _reach(self, catalog: str | AbstractFileSystem | None) -> None:
     if catalog is None:
+      return
+    if isinstance(catalog, AbstractFileSystem):
+      target_url = getattr(catalog, 'url', '')
+      if self.catalog is None:
+        self.catalog = catalog
+        self._catalog = target_url
+      elif catalog is not self.catalog and target_url != self._catalog:
+        raise ValueError(f'{target_url}: gppufs reaches the catalog at {self._catalog}')
       return
     if self.catalog is None:
       from .catalog import CatalogFileSystem   # .. the catalog's module imports gppufs
@@ -258,6 +266,18 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       self._catalog = catalog
     elif catalog != self._catalog:
       raise ValueError(f'{catalog}: gppufs reaches the catalog at {self._catalog}')
+
+  def _enrich_local_row(self, row: dict) -> dict:
+    """Enrich a local entry copy in memory from the catalog (never modifying .gppufs.sqlite)."""
+    if self.catalog is not None and isinstance(self.fs, LocalFileSystem) and hasattr(self.catalog, 'enrich_local_row'):
+      return self.catalog.enrich_local_row(row)
+    return row
+
+  def _enrich_local_rows(self, rows: list[dict]) -> list[dict]:
+    """Batch-enrich local entry copies in memory from the catalog (never modifying .gppufs.sqlite)."""
+    if self.catalog is not None and isinstance(self.fs, LocalFileSystem) and hasattr(self.catalog, 'enrich_local_rows'):
+      return self.catalog.enrich_local_rows(rows)
+    return rows
 
   def _catalogued(self, path: str | Path) -> str | None:
     """path, when it is the catalog's to answer: with a catalog, a path naming a store gppufs does not wrap."""
@@ -454,16 +474,18 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     return posixpath.normpath(str(PurePosixPath(owner) / key))
 
   def _prepare(self, database: sqlite3.Connection, owner: str, exists: bool) -> None:
-    """The two tables an index holds: which folder owns it, and one row per entry."""
+    """The two tables an index holds: which folder owns it, and one row per entry.
+
+    Existing sidecar databases (including `user_version = 0` with NULL IDs and `user_version = 2`
+    with legacy `0x1003` IDs) are never rewritten or migrated in place; newly created indexes stamp
+    `user_version = 2` and mint `0x100A` instance IDs for newly added rows.
+    """
     if not exists:
       database.execute('CREATE TABLE IF NOT EXISTS gppufs_index (ino INTEGER)')
       database.execute('INSERT INTO gppufs_index VALUES (?)', (self.fs.info(self._path(owner)).get('ino'),))
+      database.execute('PRAGMA user_version = 2')
     database.execute('CREATE TABLE IF NOT EXISTS gppufs_entries ('
       'path TEXT PRIMARY KEY, metadata TEXT NOT NULL, children TEXT)')
-    if database.execute('PRAGMA user_version').fetchone()[0] < 2:   # .. a row is an instance: one without its id, or with a file's, is given an instance's
-      database.create_function('instance_id', 0, lambda: str(uuid_create(0x1003)))
-      database.execute("UPDATE gppufs_entries SET metadata=json_set(metadata, '$.gppu.id', instance_id()) WHERE coalesce(metadata->>'$.gppu.id', '') NOT LIKE '1003%'")
-      database.execute('PRAGMA user_version = 2')
 
   def _held(self, owner: str) -> sqlite3.Connection:
     """The index held in memory for this instance, read once from the store when the store has one.
@@ -1178,13 +1200,13 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
            unread: str | None = None, children: list[dict] | None = None, id: str | None = None) -> dict:
     """One entry as gppufs holds it: its native attributes, and under `gppu` its instance's id, the handlers that read it, its
     handler's record and its totals. The id is the one its row was given when first written, a new one for an entry the
-    index never held, `uuid_create(0x1003)` as fs.instances makes it. An entry only identified, not parsed, is `probed`
+    index never held, `uuid_create(0x100A)` as fs.instances makes it. An entry only identified, not parsed, is `probed`
     false, and a folder's totals are then unknown."""
     folder = self._folder(record)
     names = [record.type]
     if path.name.casefold().endswith(handlers.ARCHIVES):
       names.append('archive')
-    gppu = {'id': id or str(uuid_create(0x1003)), 'path': str(path), 'type': 'folder' if folder else 'file',
+    gppu = {'id': id or str(uuid_create(0x100A)), 'path': str(path), 'type': 'folder' if folder else 'file',
             'size': 0 if folder else int(record.meta.get('size', 0)), 'modified_at': _modified(item),
             'handlers': names, 'record': vars(record)}
     if unread is not None:
@@ -1434,7 +1456,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
           value is not None for value in (held[i], below[i])) else None
     return held
 
-  def _entry(self, path: str | Path, refresh: bool = False) -> dict:
+  def _entry(self, path: str | Path, refresh: bool = False, *, _enrich: bool = True) -> dict:
     """``info`` on the calling thread: what ``_info`` runs off the event loop, and what gppufs calls inside itself, never
     ``info``, whose wrapper waits on fsspec's loop."""
     if (address := self._catalogued(path)) is not None:
@@ -1447,7 +1469,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         if row['type'] != 'directory' and row['gppu']['probed'] and os.path.isfile(self._path(key)):
           stat = os.stat(self._path(key), follow_symlinks=False)
           if (row.get('mtime'), row.get('size')) == (stat.st_mtime, stat.st_size):
-            return row   # .. its handler read it as it is now
+            return self._enrich_local_row(row) if _enrich else row   # .. its handler read it as it is now
       if cached is None and (owner := self._owner(key)) is not None:
         above, parent_key = [], key   # .. the folders from the index's own down to the entry's, where a rename is found
         while (parent_key := self._parent_key(parent_key)) is not None and self._within(parent_key, owner):
@@ -1470,7 +1492,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
           cached = self._identify_entry(key)   # .. an ignored file: nothing is parsed or indexed of it, it is what probe says
       if cached is None:
         raise FileNotFoundError(key)
-      return cached[0]
+      return self._enrich_local_row(cached[0]) if _enrich else cached[0]
 
   async def _ls(self, path: str | Path, detail: bool = True,
                 recurse: bool = False, refresh: bool = False, live: bool = True, **kwargs) -> list:
@@ -1487,7 +1509,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     return await asyncio.to_thread(self._listing, path, detail, recurse, refresh, live)
 
   def _listing(self, path: str | Path, detail: bool = True,
-               recurse: bool = False, refresh: bool = False, live: bool = True) -> list:
+               recurse: bool = False, refresh: bool = False, live: bool = True, *, _enrich: bool = True) -> list:
     """``ls`` on the calling thread: what ``_ls`` runs off the event loop, and what gppufs calls inside itself, never ``ls``.
 
     ``live`` reads the folder and reconciles the index with it. ``live=False`` answers from the
@@ -1495,8 +1517,15 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     a folder the index has never seen lists nothing.
     """
     if (address := self._catalogued(path)) is not None:
-      rows = (self.catalog.find(address, withdirs=True, detail=True).values() if recurse
-              else self.catalog.ls(address, detail=True))
+      if recurse:
+        found = list(self.catalog.find(address, withdirs=True, detail=True).values())
+        if found and found[0]['type'] == 'directory':
+          top_name = self._from_catalog(found[0])['name'].rstrip('/')
+          if found[0]['name'] == '' or top_name.casefold() == address.rstrip('/').casefold():
+            found = found[1:]
+        rows = found
+      else:
+        rows = self.catalog.ls(address, detail=True)
       return [self._from_catalog(row) if detail else self._from_catalog(row)['name'] for row in rows]
     with self._lock:
       key = self._key(path)
@@ -1507,9 +1536,12 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
             yield row
             if row['name'] in below:
               yield from flat(row['name'])
-        return [row if detail else row['name'] for row in flat(key)]
+        rows = list(flat(key))
+        if detail and _enrich:
+          rows = self._enrich_local_rows(rows)
+        return rows if detail else [row['name'] for row in rows]
       if live:
-        metadata = self._entry(path, refresh=refresh)
+        metadata = self._entry(path, refresh=refresh, _enrich=False)
         if 'archive' in metadata['gppu']['handlers']:
           if refresh:
             self._live(key, container=True)
@@ -1523,7 +1555,9 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       current, children = cached
       archive = 'archive' in current['gppu']['handlers']
       if current['type'] != 'directory' and not archive:
-        return [current] if detail else [current['name']]
+        if detail:
+          return [self._enrich_local_row(current) if _enrich else current]
+        return [current['name']]
       if not live:
         children = children or []                   # .. the index alone; the folder is not read
       elif not archive and self._identifiable(key):
@@ -1547,11 +1581,13 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
           # .. a recursion enters folders, and an archive only when the index holds its listing: it never opens one
           # .. a refresh here read everything below already: the folders below are listed from what it wrote, not read again
           # endregion
-          below = self._listing(row['name'], recurse=True, live=live and not refresh)
+          below = self._listing(row['name'], recurse=True, live=live and not refresh, _enrich=False)
           result.append(self._stored(child['path'])[0])   # .. the folder as reading it left it
           result.extend(below)
         else:
           result.append(row)
+      if detail and _enrich:
+        result = self._enrich_local_rows(result)
       return result if detail else [row['name'] for row in result]
 
   def _walkable(self, key: str) -> bool:
@@ -1613,7 +1649,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     given empty, passed to on_error or raised, as on_error says. A folder holding an index of its own is walked with that
     index. What changed is written when the walk ends, however it ends."""
     with self._lock:
-      self._entry(key)   # .. the folder itself, identified once
+      self._entry(key, _enrich=False)   # .. the folder itself, identified once
       owner = self._owner(key)
       here = self._relative(key, owner)
       relative = lambda child: self._relative(child, owner)

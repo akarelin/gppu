@@ -1076,7 +1076,7 @@ def test_every_row_carries_its_instances_id_through_a_refresh_a_change_and_a_mov
   fs = GppuFileSystem()
   ids = {row['name']: row['gppu']['id'] for row in fs.ls(tmp_path / 'a')}
   note = ids[(tmp_path / 'a' / 'note.md').as_posix()]
-  assert UUID(note).bytes[:3] == bytes([0x10, 0x03, 1])
+  assert UUID(note).bytes[:3] == bytes([0x10, 0x0A, 1])
   fs.ls(tmp_path, refresh=True)
   (tmp_path / 'a' / 'note.md').write_text('# note, changed')
   fs.ls(tmp_path / 'a', refresh=True)
@@ -1085,17 +1085,42 @@ def test_every_row_carries_its_instances_id_through_a_refresh_a_change_and_a_mov
   assert fs.info(tmp_path / 'b' / 'note.md')['gppu']['id'] == note
 
 
-def test_an_index_written_before_rows_carried_ids_gives_each_one_at_its_next_write(tmp_path):
-  (tmp_path / 'note.md').write_text('# note')
+def test_legacy_sidecars_are_never_mutated_in_place_and_new_rows_get_0x100a_ids(tmp_path):
+  """Sidecars on disk (`user_version=0` NULL IDs and `user_version=2` legacy pre-RFC9562 `0x1003` IDs)
+  must stay readable without ever being rewritten on open/read, and adding a new file must leave existing
+  legacy IDs untouched while minting `0x100A` for newly added rows."""
+  legacy_0x1003 = '10030100-0000-0000-01a1-8b291f9af6c9'
+  (tmp_path / 'null_id.md').write_text('# null id')
+  (tmp_path / 'legacy_1003.md').write_text('# legacy 1003')
   fs = GppuFileSystem()
   fs.ls(tmp_path)
-  with closing(sqlite3.connect(index(tmp_path))) as database, database:
-    database.execute("UPDATE gppufs_entries SET metadata=json_remove(metadata, '$.gppu.id')")
+  db_path = index(tmp_path)
+  with closing(sqlite3.connect(db_path)) as database, database:
+    database.execute("UPDATE gppufs_entries SET metadata=json_remove(metadata, '$.gppu.id') WHERE path='null_id.md'")
+    database.execute(
+      "UPDATE gppufs_entries SET metadata=json_set(metadata, '$.gppu.id', ?) WHERE path='legacy_1003.md'",
+      (legacy_0x1003,),
+    )
     database.execute('PRAGMA user_version = 0')
+  before_bytes = db_path.read_bytes()
+  before_mtime_ns = db_path.stat().st_mtime_ns
+
   GppuFileSystem.clear_instance_cache()
   gppu.fs.gppufs._INDEXES.clear()
+
+  # Reading/listing existing folder must NEVER mutate the sidecar bytes or mtime
+  listed = {Path(row['name']).name: row for row in GppuFileSystem().ls(tmp_path)}
+  assert listed['null_id.md']['gppu'].get('id') is None
+  assert listed['legacy_1003.md']['gppu']['id'] == legacy_0x1003
+  assert db_path.read_bytes() == before_bytes
+  assert db_path.stat().st_mtime_ns == before_mtime_ns
+
+  # Adding a brand-new file mints 0x100A for the new file while leaving existing legacy rows untouched
   (tmp_path / 'later.md').write_text('# later')
-  assert all(UUID(row['gppu']['id']) for row in GppuFileSystem().ls(tmp_path))
+  after = {Path(row['name']).name: row for row in GppuFileSystem().ls(tmp_path)}
+  assert after['null_id.md']['gppu'].get('id') is None
+  assert after['legacy_1003.md']['gppu']['id'] == legacy_0x1003
+  assert UUID(after['later.md']['gppu']['id']).bytes[:3] == bytes([0x10, 0x0A, 1])
 
 
 def test_a_folder_moved_between_two_locations_keeps_its_index(tmp_path, monkeypatch):

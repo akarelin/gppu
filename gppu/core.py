@@ -595,11 +595,6 @@ class FsLocation(Node):
         return None if val is None else str(val)
 
     @property
-    def host(self) -> str | None:
-        val = self.meta.get("host") or self.data.get("host")
-        return None if val is None else str(val)
-
-    @property
     def scheme(self) -> str | None:
         val = self.data.get("scheme")
         if val is not None:

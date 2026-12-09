@@ -35,7 +35,7 @@ class Instance(_Record, table=True):
     found it gone. `kind` `symlink`, `junction` or `offline` for a copy no handler reads; `data.target` a symlink's or a junction's
     target. `data.source` the source that read it; `data.size`, `data.files`, `data.folders` its size, and for a folder what
     it holds; `data.changed_at` when the source last changed it; `data.metadata` what the handlers read of it."""
-    __tablename__, __table_args__, __shard__ = 'instances', {'schema': 'fs'}, 0x1003
+    __tablename__, __table_args__, __shard__ = 'instances', {'schema': 'fs'}, 0x100A
 
 
 class Link(_Link, table=True):
