@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
@@ -46,6 +47,7 @@ from .registry import (
 
 REPRO_VERSION = 2
 DEFAULT_MODEL = "haiku"
+DEFAULT_MIN_AGE_MINUTES = 15.0
 
 MAX_LLM_CLEAN_CHARS = 4000
 MAX_CHUNK_MESSAGES = 25
@@ -103,6 +105,17 @@ EXCLUDED_SCAN_DIRS = frozenset({
 
 _TEXT_BLOCK_TYPES = frozenset({"text", "input_text", "output_text"})
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+_ELECTRON_SKIP_FLAGS = frozenset({
+    "--type=gpu-process",
+    "--type=renderer",
+    "--type=utility",
+    "--type=crashpad-handler",
+    "--type=zygote",
+})
+_ACTIVE_ENV_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "AGY_CONVERSATION_ID", "GEMINI_SESSION_ID")
+_SESSION_CLI_FLAGS = frozenset({"--conversation", "--resume", "-r", "--session-id", "--thread-id"})
+_SESSION_CLI_SUBCMDS = frozenset({"resume", "fork"})
 
 _SESSION_CONTEXT_RE = re.compile(r"<session_context>.*?</session_context>\s*", re.S | re.I)
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>\s*", re.S | re.I)
@@ -2060,11 +2073,583 @@ def write_jsonl_atomic(
         raise
 
 
+def _is_file_locked(path: Path) -> bool:
+    """Non-destructively probe whether another process holds an OS lock on `path`."""
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            fd = os.open(str(path), os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            return True
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (32, 33):
+                return True
+            raise
+        try:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return False
+            except OSError:
+                return True
+        finally:
+            os.close(fd)
+
+    import fcntl
+
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+        rw_opened = True
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        rw_opened = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            return True
+        if rw_opened:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+            except OSError:
+                return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _pid_exists(pid: int) -> bool:
+    """Return True iff `pid` is a currently alive, non-zombie process."""
+    if pid <= 0:
+        return False
+    import psutil
+
+    if not psutil.pid_exists(pid):
+        return False
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return psutil.pid_exists(pid)
+
+
+def _is_harness_cli_process(name: str, cmdline: Sequence[str]) -> str | None:
+    """Return canonical harness name for an interactive/server harness process, or None to ignore."""
+    low_name = (name or "").strip().lower()
+    stem = low_name[:-4] if low_name.endswith(".exe") else low_name
+    args = [str(a) for a in (cmdline or ())]
+    args_low = [a.lower() for a in args]
+    if any(flag in args_low for flag in _ELECTRON_SKIP_FLAGS):
+        return None
+    joined = " ".join(args_low)
+    exe_low = args_low[0] if args_low else low_name
+    if any(
+        skip in exe_low or skip in low_name
+        for skip in (
+            "windowsapps\\claude_",
+            "chatgpt",
+            "crashpad",
+            "chrome-native-host",
+            "codex-windows-sandbox",
+            "codex-computer-use",
+        )
+    ):
+        return None
+    if "mcp-proxy" in joined:
+        return None
+
+    if stem in ("agy", "antigravity"):
+        return "agy"
+    if stem.startswith("language_server") and "antigravity" in joined:
+        return "agy"
+    if stem == "claude":
+        # Exclude short-lived non-interactive `claude -p --no-session-persistence` subprocesses (e.g. session-repro Haiku)
+        if "--no-session-persistence" in args_low and ("-p" in args_low or "--print" in args_low):
+            return None
+        return "cc"
+    if stem == "codex" or stem.startswith("codex-"):
+        return "cx"
+    if stem == "hermes":
+        return "hermes"
+    if stem == "openclaw":
+        return "openclaw"
+    if stem == "gemini":
+        return "gemini"
+
+    if stem in ("node", "nodejs", "bun", "deno"):
+        if "@anthropic-ai/claude-code" in joined or "\\claude-code\\" in joined or "/claude-code/" in joined:
+            if "--no-session-persistence" in args_low and ("-p" in args_low or "--print" in args_low):
+                return None
+            return "cc"
+        if "@openai/codex" in joined or "\\codex\\" in joined or "/codex/" in joined:
+            if "host-daemon" not in joined:
+                return "cx"
+        if "openclaw" in joined:
+            return "openclaw"
+        if "@google/gemini-cli" in joined:
+            return "gemini"
+    if stem.startswith("python") and ("hermes" in joined and "session_repro" not in joined and "pytest" not in joined):
+        if any(a.endswith("hermes") or a.endswith("hermes.py") or a == "hermes_agent" for a in args_low[1:4]):
+            return "hermes"
+    return None
+
+
+def _extract_uuids_from_cmdline(cmdline: Sequence[str]) -> list[str]:
+    """Extract session UUIDs passed via explicit CLI session flags/subcommands."""
+    found: list[str] = []
+    args = [str(a) for a in (cmdline or ())]
+    for idx, arg in enumerate(args):
+        low = arg.lower()
+        if "=" in arg:
+            flag, val = arg.split("=", 1)
+            if flag.lower() in _SESSION_CLI_FLAGS:
+                for m in _UUID_RE.findall(val):
+                    found.append(m.lower())
+        elif low in _SESSION_CLI_FLAGS or low in _SESSION_CLI_SUBCMDS:
+            if idx + 1 < len(args):
+                for m in _UUID_RE.findall(args[idx + 1]):
+                    found.append(m.lower())
+    return list(dict.fromkeys(found))
+
+
+def _extract_uuids_from_open_path(path_str: str) -> list[str]:
+    """Extract session UUIDs from open-file handles pointing to harness session state or transcripts."""
+    norm = str(path_str or "").replace("\\", "/")
+    low = norm.lower()
+    is_session_file = (
+        low.endswith(".jsonl")
+        or ("/presence/" in low and low.endswith(".lock"))
+        or ("/conversations/" in low and (low.endswith(".db") or low.endswith(".db-wal") or low.endswith(".db-shm")))
+        or "/brain/" in low
+        or "/thread-writer-locks/" in low
+    )
+    if not is_session_file:
+        return []
+    return list(dict.fromkeys(m.lower() for m in _UUID_RE.findall(norm)))
+
+
+def _infer_harness_roots_from_path(fp: Path) -> dict[str, Path | None]:
+    """Infer sibling Antigravity, Claude, and Codex root directories directly from a transcript path."""
+    parts_low = [p.lower() for p in fp.parts]
+    agy_root: Path | None = None
+    claude_root: Path | None = None
+    codex_root: Path | None = None
+    for idx, part in enumerate(parts_low):
+        if part == "brain" and idx > 0 and idx + 1 < len(parts_low) and _UUID_RE.fullmatch(fp.parts[idx + 1]):
+            agy_root = Path(*fp.parts[:idx])
+        elif part == "projects" and idx > 0:
+            claude_root = Path(*fp.parts[:idx])
+        elif part == "sessions" and idx > 0:
+            cand = Path(*fp.parts[:idx])
+            if (cand / "thread-writer-locks").is_dir() or cand.name.lower() == ".codex":
+                codex_root = cand
+    return {"agy": agy_root, "cc": claude_root, "cx": codex_root}
+
+
+def _candidate_uids_from_path(fp: Path, uid: str | None = None) -> list[str]:
+    """Return lowercased session UUID candidates derived from explicit `uid` and path segments."""
+    out: list[str] = []
+    if uid:
+        norm, _, _, _ = normalize_session_uid(uid)
+        if norm:
+            out.append(norm.lower())
+    for segment in (fp.name, fp.parent.name):
+        for m in _UUID_RE.findall(segment):
+            out.append(m.lower())
+    parts = fp.parts
+    for idx, part in enumerate(parts):
+        if part.lower() == "brain" and idx + 1 < len(parts) and _UUID_RE.fullmatch(parts[idx + 1]):
+            out.append(parts[idx + 1].lower())
+    return list(dict.fromkeys(out))
+
+
+def _scan_agy_root_active(agy_root: Path) -> dict[str, str]:
+    """Detect active Antigravity sessions under `agy_root` via OS presence locks and `conversation_summaries.db`."""
+    active: dict[str, str] = {}
+    presence_dir = agy_root / "presence"
+    if presence_dir.is_dir():
+        for lock_file in presence_dir.glob("*.lock"):
+            m = _UUID_RE.fullmatch(lock_file.stem)
+            if m and _is_file_locked(lock_file):
+                active[m.group(0).lower()] = f"agy_presence_lock:{lock_file.name}"
+
+    summary_db = agy_root / "conversation_summaries.db"
+    if summary_db.is_file():
+        con = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = con.execute(
+                "SELECT conversation_id, status, not_fully_idle "
+                "FROM conversation_summaries "
+                "WHERE status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle != 0"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            con.close()
+        for cid, status, not_idle in rows:
+            uid = str(cid or "").strip().lower()
+            if uid and uid not in active:
+                lbl = str(status or "").strip() or ("not_fully_idle" if not_idle else "running")
+                active[uid] = f"agy_summary:{lbl}"
+    return active
+
+
+def _scan_claude_root_active(claude_root: Path) -> dict[str, str]:
+    """Detect active Claude Code CLI sessions via `<claude_root>/sessions/<pid>.json` with live PID verification."""
+    active: dict[str, str] = {}
+    sessions_dir = claude_root / "sessions"
+    if not sessions_dir.is_dir():
+        return active
+    for meta_file in sessions_dir.glob("*.json"):
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        raw_pid = data.get("pid")
+        if raw_pid is None and meta_file.stem.isdigit():
+            raw_pid = int(meta_file.stem)
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if not _pid_exists(pid):
+            continue
+        sid = str(data.get("sessionId") or data.get("session_id") or "").strip().lower()
+        if sid and _UUID_RE.fullmatch(sid):
+            active[sid] = f"claude_session_pid:{pid}"
+    return active
+
+
+def _scan_codex_root_active(codex_root: Path) -> dict[str, str]:
+    """Detect active Codex writers via OS locks in `<codex_root>/thread-writer-locks/`."""
+    active: dict[str, str] = {}
+    locks_dir = codex_root / "thread-writer-locks"
+    if not locks_dir.is_dir():
+        return active
+    for lock_file in locks_dir.iterdir():
+        if not lock_file.is_file():
+            continue
+        m = _UUID_RE.search(lock_file.name)
+        if m and _is_file_locked(lock_file):
+            active[m.group(0).lower()] = f"codex_writer_lock:{lock_file.name}"
+    return active
+
+
+def _scan_agy_uid_summary_active(agy_root: Path, uids: Sequence[str]) -> str | None:
+    """Point-lookup whether any `uid` in `uids` is marked running or not-fully-idle in `conversation_summaries.db`."""
+    if not uids:
+        return None
+    summary_db = agy_root / "conversation_summaries.db"
+    if not summary_db.is_file():
+        return None
+    placeholders = ",".join("?" for _ in uids)
+    con = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=1.0)
+    try:
+        rows = con.execute(
+            f"SELECT conversation_id, status, not_fully_idle "
+            f"FROM conversation_summaries "
+            f"WHERE lower(conversation_id) IN ({placeholders}) "
+            f"AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle != 0)",
+            [u.lower() for u in uids],
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    for _, status, not_idle in rows:
+        lbl = str(status or "").strip() or ("not_fully_idle" if not_idle else "running")
+        return f"agy_summary:{lbl}"
+    return None
+
+
+_HARNESS_CANDIDATE_STEMS = frozenset({
+    "agy",
+    "antigravity",
+    "claude",
+    "codex",
+    "hermes",
+    "openclaw",
+    "gemini",
+    "node",
+    "nodejs",
+    "bun",
+    "deno",
+})
+
+
+def _is_candidate_proc_name(name: str) -> bool:
+    """Fast name-only prefilter before touching `proc.cmdline()` / `proc.open_files()` on Windows."""
+    low = (name or "").strip().lower()
+    stem = low[:-4] if low.endswith(".exe") else low
+    if stem in _HARNESS_CANDIDATE_STEMS:
+        return True
+    if stem.startswith(("codex-windows-sandbox", "codex-computer-use", "codex-chrome-native-host")):
+        return False
+    return stem.startswith(("codex-", "language_server", "python"))
+
+
+def _scan_running_harness_processes() -> dict[str, str]:
+    """Detect active session UUIDs from running harness CLI processes (cmdline flags + open session files)."""
+    import psutil
+
+    active: dict[str, str] = {}
+    my_pid = os.getpid()
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = proc.info["pid"]
+            if pid == my_pid:
+                continue
+            name = proc.info["name"] or ""
+            if not _is_candidate_proc_name(name):
+                continue
+            cmdline = proc.cmdline()
+            harness = _is_harness_cli_process(name, cmdline)
+            if not harness:
+                continue
+            for uid in _extract_uuids_from_cmdline(cmdline):
+                if uid not in active:
+                    active[uid] = f"proc_cmd:{harness}:{pid}"
+            try:
+                open_files = proc.open_files()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                open_files = ()
+            for of in open_files:
+                for uid in _extract_uuids_from_open_path(of.path):
+                    if uid not in active:
+                        active[uid] = f"proc_open:{harness}:{pid}"
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return active
+
+
+def discover_active_session_ids(
+    *,
+    home: Path | None = None,
+    agy_roots: Sequence[str | Path] | None = None,
+    claude_roots: Sequence[str | Path] | None = None,
+    codex_roots: Sequence[str | Path] | None = None,
+    check_processes: bool = True,
+    check_env: bool = True,
+) -> dict[str, str]:
+    """Discover currently active session UUIDs on this host across Antigravity, Claude Code, Codex, and sibling CLIs.
+
+    Returns `{uid_lower: reason}` combining:
+    - Antigravity OS-locked `presence/<uid>.lock` files and non-idle `conversation_summaries.db` rows
+    - Claude Code `<claude_root>/sessions/<pid>.json` entries whose PID is alive
+    - Codex OS-locked `thread-writer-locks/<uid>*` files
+    - Running harness CLI processes (`psutil` cmdline session flags and open transcript/lock/DB handles)
+    - Active harness environment variables (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `AGY_CONVERSATION_ID`, `GEMINI_SESSION_ID`)
+    """
+    base_home = Path(home) if home is not None else Path.home()
+    active: dict[str, str] = {}
+
+    a_roots: list[Path] = [
+        base_home / ".gemini" / "antigravity",
+        base_home / ".gemini" / "antigravity-cli",
+        *(Path(p) for p in (agy_roots or ())),
+    ]
+    seen_roots: set[str] = set()
+    for root in a_roots:
+        if not root.is_dir():
+            continue
+        rk = _real_norm(root)
+        if rk in seen_roots:
+            continue
+        seen_roots.add(rk)
+        for uid, why in _scan_agy_root_active(root).items():
+            if uid not in active:
+                active[uid] = why
+
+    c_roots: list[Path] = [base_home / ".claude", *(Path(p) for p in (claude_roots or ()))]
+    seen_c: set[str] = set()
+    for root in c_roots:
+        if not root.is_dir():
+            continue
+        rk = _real_norm(root)
+        if rk in seen_c:
+            continue
+        seen_c.add(rk)
+        for uid, why in _scan_claude_root_active(root).items():
+            if uid not in active:
+                active[uid] = why
+
+    x_roots: list[Path] = [base_home / ".codex", *(Path(p) for p in (codex_roots or ()))]
+    seen_x: set[str] = set()
+    for root in x_roots:
+        if not root.is_dir():
+            continue
+        rk = _real_norm(root)
+        if rk in seen_x:
+            continue
+        seen_x.add(rk)
+        for uid, why in _scan_codex_root_active(root).items():
+            if uid not in active:
+                active[uid] = why
+
+    if check_processes:
+        for uid, why in _scan_running_harness_processes().items():
+            if uid not in active:
+                active[uid] = why
+
+    if check_env:
+        for env_var in _ACTIVE_ENV_VARS:
+            if env_var not in os.environ:
+                continue
+            raw = os.environ[env_var]
+            if not raw:
+                continue
+            for m in _UUID_RE.findall(raw):
+                uid = m.lower()
+                if uid not in active:
+                    active[uid] = f"env:{env_var}"
+
+    return active
+
+
+def _companion_stats(fp: Path) -> tuple[tuple[str, int, int], ...]:
+    """Snapshot `(name, mtime_ns, size)` for live companion DB/WAL files alongside `fp` (e.g. Antigravity)."""
+    roots = _infer_harness_roots_from_path(fp)
+    agy_root = roots["agy"]
+    if agy_root is None:
+        return ()
+    uids = _candidate_uids_from_path(fp)
+    if not uids:
+        return ()
+    uid = uids[0]
+    conv_dir = agy_root / "conversations"
+    if not conv_dir.is_dir():
+        return ()
+    snap: list[tuple[str, int, int]] = []
+    for suffix in (".db", ".db-wal"):
+        cand = conv_dir / f"{uid}{suffix}"
+        if cand.is_file():
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            snap.append((cand.name, st.st_mtime_ns, st.st_size))
+    return tuple(snap)
+
+
+def _sniff_content_uids(lines: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Quickly pull session UUID candidates from the opening JSONL lines."""
+    found: list[str] = []
+    for rec in lines[:SNIFF]:
+        for key in ("sessionId", "session_id", "conversation_id"):
+            val = rec.get(key)
+            if isinstance(val, str) and _UUID_RE.fullmatch(val.strip()):
+                found.append(val.strip().lower())
+        payload = rec.get("payload")
+        if isinstance(payload, Mapping):
+            for key in ("id", "session_id", "thread_id"):
+                val = payload.get(key)
+                if isinstance(val, str) and _UUID_RE.fullmatch(val.strip()):
+                    found.append(val.strip().lower())
+    return list(dict.fromkeys(found))
+
+
+def is_session_file_active(
+    path: str | Path,
+    *,
+    uid: str | None = None,
+    active_ids: Mapping[str, str] | None = None,
+    min_age_minutes: float = 0.0,
+    check_processes: bool = True,
+    check_env: bool = True,
+) -> str | None:
+    """Return a reason string if `path` belongs to a currently active session, or None if safe to reprocess."""
+    fp = Path(path)
+    uids = _candidate_uids_from_path(fp, uid=uid)
+    inferred = _infer_harness_roots_from_path(fp)
+
+    # 1. Fast O(1) direct sibling lock / DB / session-PID checks for `fp`'s own root
+    agy_root = inferred["agy"]
+    if agy_root is not None and uids:
+        for cand_uid in uids:
+            lock_file = agy_root / "presence" / f"{cand_uid}.lock"
+            if _is_file_locked(lock_file):
+                return f"agy_presence_lock:{lock_file.name}"
+        summary_why = _scan_agy_uid_summary_active(agy_root, uids)
+        if summary_why:
+            return summary_why
+
+    claude_root = inferred["cc"]
+    if claude_root is not None and (claude_root / "sessions").is_dir():
+        cc_active = _scan_claude_root_active(claude_root)
+        for cand_uid in uids:
+            if cand_uid in cc_active:
+                return cc_active[cand_uid]
+
+    codex_root = inferred["cx"]
+    if codex_root is not None and (codex_root / "thread-writer-locks").is_dir():
+        cx_active = _scan_codex_root_active(codex_root)
+        for cand_uid in uids:
+            if cand_uid in cx_active:
+                return cx_active[cand_uid]
+
+    # 2. Match against precomputed or freshly discovered host-wide active IDs (processes, locks, DBs, env)
+    resolved_active = (
+        active_ids
+        if active_ids is not None
+        else discover_active_session_ids(
+            agy_roots=[agy_root] if agy_root is not None else None,
+            claude_roots=[claude_root] if claude_root is not None else None,
+            codex_roots=[codex_root] if codex_root is not None else None,
+            check_processes=check_processes,
+            check_env=check_env,
+        )
+    )
+    for cand_uid in uids:
+        if cand_uid in resolved_active:
+            return resolved_active[cand_uid]
+
+    # 3. Recency guard on transcript and companion Antigravity DB/WAL files
+    min_age_sec = max(0.0, float(min_age_minutes)) * 60.0
+    if min_age_sec > 0.0 and fp.is_file():
+        now_ts = datetime.now(UTC).timestamp()
+        try:
+            age_sec = now_ts - fp.stat().st_mtime
+        except OSError:
+            age_sec = min_age_sec
+        if age_sec < min_age_sec:
+            return f"recent_mtime:{max(0, int(age_sec))}s"
+        if agy_root is not None and uids:
+            conv_dir = agy_root / "conversations"
+            for suffix in (".db", ".db-wal"):
+                cand = conv_dir / f"{uids[0]}{suffix}"
+                if cand.is_file():
+                    try:
+                        db_age = now_ts - cand.stat().st_mtime
+                    except OSError:
+                        continue
+                    if db_age < min_age_sec:
+                        return f"recent_agy_db:{max(0, int(db_age))}s"
+    return None
+
+
 def backup_jsonl_file(path: str | Path, backup_dir: str | Path) -> Path:
-    """Copy `path` verbatim into `backup_dir/<parent>/<name>`, disambiguating by content hash on differing collisions."""
+    """Copy `path` verbatim into `backup_dir/<parent>/<name>`, disambiguating Antigravity transcripts by UUID."""
     src = Path(path)
     root = Path(backup_dir)
-    rel = Path(src.parent.name) / src.name if src.parent.name else Path(src.name)
+    inferred_agy = _infer_harness_roots_from_path(src)["agy"]
+    if inferred_agy is not None and src.name.casefold() in ("transcript.jsonl", "transcript_full.jsonl"):
+        uids = _candidate_uids_from_path(src)
+        rel = Path("agy") / uids[0] / src.name if uids else (Path(src.parent.name) / src.name)
+    else:
+        rel = Path(src.parent.name) / src.name if src.parent.name else Path(src.name)
     dst = root / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -2092,10 +2677,49 @@ def reprocess_jsonl_file(
     dry_run: bool = False,
     model: str = DEFAULT_MODEL,
     preserve_mtime: bool = True,
+    skip_active: bool = True,
+    active_ids: Mapping[str, str] | None = None,
+    min_age_minutes: float = 0.0,
     llm_fn=None,
 ) -> dict[str, Any]:
     """Reprocess one `.jsonl` session file on disk (with optional verbatim backup and atomic rewrite)."""
     fp = Path(path)
+    orig_stat = fp.stat()
+    orig_comp = _companion_stats(fp)
+
+    def _active_skip(why: str, *, harness: str | None = None, uid: str | None = None) -> dict[str, Any]:
+        uids = _candidate_uids_from_path(fp, uid=uid)
+        return {
+            "status": "skipped_active",
+            "active_reason": why,
+            "path": str(fp),
+            "harness": harness,
+            "uid": uids[0] if uids else fp.stem,
+            "session_repro": None,
+            "messages": [],
+            "counts": {},
+            "removed_junk": 0,
+            "backup_path": None,
+            "dry_run": dry_run,
+        }
+
+    resolved_active = active_ids
+    if skip_active:
+        if resolved_active is None:
+            inferred = _infer_harness_roots_from_path(fp)
+            resolved_active = discover_active_session_ids(
+                agy_roots=[inferred["agy"]] if inferred["agy"] is not None else None,
+                claude_roots=[inferred["cc"]] if inferred["cc"] is not None else None,
+                codex_roots=[inferred["cx"]] if inferred["cx"] is not None else None,
+            )
+        active_why = is_session_file_active(
+            fp,
+            active_ids=resolved_active,
+            min_age_minutes=min_age_minutes,
+        )
+        if active_why:
+            return _active_skip(active_why)
+
     prev_repro, is_tail = _read_jsonl_repro_tail(fp)
     if prev_repro and is_tail and not force:
         prev_ver = int(prev_repro.get("version") or 0)
@@ -2116,6 +2740,14 @@ def reprocess_jsonl_file(
                     updated_repro["source_hashes"] = source_hashes
                     lines[-1] = {**lines[-1], "repro": updated_repro}
                     if not dry_run:
+                        if skip_active:
+                            cur_stat = fp.stat()
+                            if (cur_stat.st_mtime_ns, cur_stat.st_size) != (orig_stat.st_mtime_ns, orig_stat.st_size):
+                                return _active_skip(
+                                    "modified_during_repro",
+                                    harness=updated_repro.get("harness"),
+                                    uid=updated_repro.get("uid"),
+                                )
                         write_jsonl_atomic(fp, lines, preserve_mtime=preserve_mtime)
                     return {
                         "status": "ok",
@@ -2143,6 +2775,17 @@ def reprocess_jsonl_file(
             }
 
     lines, _ = SessionHandler.read_lines(fp)
+    if skip_active and lines:
+        for content_uid in _sniff_content_uids(lines):
+            active_why = is_session_file_active(
+                fp,
+                uid=content_uid,
+                active_ids=resolved_active,
+                min_age_minutes=min_age_minutes,
+            )
+            if active_why:
+                return _active_skip(active_why, uid=content_uid)
+
     existing_backup = str(prev_repro.get("backup_path") or "") if prev_repro else ""
     if not existing_backup:
         for rec in reversed(lines):
@@ -2184,6 +2827,26 @@ def reprocess_jsonl_file(
     srepro = res["session_repro"]
     used_backup = existing_backup or None
     if not dry_run:
+        if skip_active:
+            cur_stat = fp.stat()
+            if (cur_stat.st_mtime_ns, cur_stat.st_size) != (orig_stat.st_mtime_ns, orig_stat.st_size) or _companion_stats(fp) != orig_comp:
+                return _active_skip(
+                    "modified_during_repro",
+                    harness=srepro["harness"],
+                    uid=srepro["uid"],
+                )
+            recheck_why = is_session_file_active(
+                fp,
+                uid=srepro["uid"],
+                active_ids=resolved_active,
+                min_age_minutes=min_age_minutes,
+            )
+            if recheck_why:
+                return _active_skip(
+                    recheck_why,
+                    harness=srepro["harness"],
+                    uid=srepro["uid"],
+                )
         if backup_dir is not None and not used_backup:
             used_backup = str(backup_jsonl_file(fp, backup_dir))
             srepro["backup_path"] = used_backup
@@ -2372,6 +3035,8 @@ def relocate_claude_session_file(
     sd_agents_root: Path | None = None,
     dry_run: bool = False,
     preserve_mtime: bool = True,
+    skip_active: bool = True,
+    active_ids: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Relocate a Claude Code `.jsonl` session (plus companion `<uid>/` dir) into the target project slug folder."""
     src = Path(path)
@@ -2393,6 +3058,18 @@ def relocate_claude_session_file(
         return {"status": "noop", "src": str(src), "dst": str(dst), "target_cwd": str(local_target)}
     if dst.exists():
         raise FileExistsError(f"destination already exists: {dst}")
+
+    if skip_active:
+        active_why = is_session_file_active(src, active_ids=active_ids)
+        if active_why:
+            return {
+                "status": "skipped_active",
+                "active_reason": active_why,
+                "src": str(src),
+                "dst": str(dst),
+                "target_cwd": str(local_target),
+                "companion_moved": False,
+            }
 
     companion_src = src.parent / src.stem
     companion_dst = dst_dir / src.stem
@@ -2441,6 +3118,17 @@ def relocate_claude_session_file(
                     "at": datetime.now(UTC).isoformat(timespec="seconds"),
                 },
             })
+        if skip_active:
+            cur_stat = src.stat()
+            if (cur_stat.st_mtime_ns, cur_stat.st_size) != (orig_stat.st_mtime_ns, orig_stat.st_size):
+                return {
+                    "status": "skipped_active",
+                    "active_reason": "modified_during_relocate",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "target_cwd": str(local_target),
+                    "companion_moved": False,
+                }
         dst_dir.mkdir(parents=True, exist_ok=True)
         write_jsonl_atomic(dst, lines, preserve_mtime=False)
         if preserve_mtime:
@@ -2464,7 +3152,7 @@ def reprocess_jsonl_roots(
     since: str | None = "7d",
     limit: int = 20,
     session_uids: Sequence[str] | None = None,
-    min_age_minutes: float = 5.0,
+    min_age_minutes: float = DEFAULT_MIN_AGE_MINUTES,
     backup_dir: str | Path | None = None,
     deterministic_only: bool = False,
     force: bool = False,
@@ -2473,25 +3161,33 @@ def reprocess_jsonl_roots(
     dev_root: Path | None | object = _AUTO_DEV_ROOT,
     preserve_mtime: bool = True,
     move_folders: bool = False,
+    skip_active: bool = True,
+    active_ids: Mapping[str, str] | None = None,
     llm_fn=None,
     log=None,
 ) -> dict[str, Any]:
-    """Reprocess `.jsonl` session files across `roots` (backs up originals, rewrites atomically)."""
+    """Reprocess `.jsonl` session files across `roots` (backs up originals, skips active sessions, rewrites atomically)."""
     known_folders = discover_known_folders(dev_root)
     effective_since = None if session_uids else since
-    # Fetch more candidates than `limit` when not forcing so already-reprocessed files don't consume the batch quota.
-    scan_limit = None if not force else limit
+    explicit_files = {_real_norm(Path(r)) for r in roots if Path(r).is_file()}
+    resolved_active = (
+        dict(active_ids)
+        if active_ids is not None
+        else (discover_active_session_ids() if skip_active else {})
+    )
+    # Scan all matching candidates so active or already-reprocessed files do not consume `limit`.
     candidates = discover_jsonl_files(
         roots,
         since=effective_since,
         session_uids=session_uids,
-        min_age_minutes=0.0 if session_uids else min_age_minutes,
-        limit=scan_limit,
+        min_age_minutes=0.0,
+        limit=None,
     )
 
     totals: Counter[str] = Counter()
     processed = 0
     skipped = 0
+    skipped_active_items: list[dict[str, str]] = []
     removed_junk_total = 0
     normalized = 0
     relocated = 0
@@ -2503,6 +3199,7 @@ def reprocess_jsonl_roots(
     for fp in candidates:
         if processed >= max_files:
             break
+        eff_age = 0.0 if (session_uids or _real_norm(fp) in explicit_files) else min_age_minutes
         try:
             res = reprocess_jsonl_file(
                 fp,
@@ -2514,12 +3211,24 @@ def reprocess_jsonl_roots(
                 dry_run=dry_run,
                 model=model,
                 preserve_mtime=preserve_mtime,
+                skip_active=skip_active,
+                active_ids=resolved_active,
+                min_age_minutes=eff_age,
                 llm_fn=llm_fn,
             )
         except Exception as exc:
             errors.append(f"{fp.name}: {exc}")
             if log:
                 log(f"ERROR {fp.name}: {exc}")
+            continue
+
+        if res["status"] == "skipped_active":
+            skipped += 1
+            why = str(res.get("active_reason") or "active")
+            uid_val = str(res.get("uid") or fp.stem)
+            skipped_active_items.append({"path": str(fp), "uid": uid_val, "reason": why})
+            if log:
+                log(f"SKIP [active] {uid_val[:8]}  {fp.name} ({why})")
             continue
 
         if res["status"] != "ok":
@@ -2549,6 +3258,8 @@ def reprocess_jsonl_roots(
                     dev_root=dev_root,
                     dry_run=dry_run,
                     preserve_mtime=preserve_mtime,
+                    skip_active=skip_active,
+                    active_ids=resolved_active,
                 )
                 if move_info["status"] in ("moved", "dry_run"):
                     moved += 1
@@ -2585,6 +3296,9 @@ def reprocess_jsonl_roots(
         "files_scanned": len(candidates),
         "files_processed": processed,
         "files_skipped": skipped,
+        "files_skipped_active": len(skipped_active_items),
+        "skipped_active": skipped_active_items,
+        "active_session_ids": dict(sorted(resolved_active.items())),
         "removed_junk": removed_junk_total,
         "folders_normalized": normalized,
         "folders_relocated": relocated,
@@ -2803,9 +3517,16 @@ def set_jsonl_folder_override(
     *,
     reason: str = "manual override",
     preserve_mtime: bool = True,
+    skip_active: bool = True,
+    active_ids: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Persist an explicit manual working-folder override into the `.jsonl`'s `session-repro` record."""
     fp = Path(path)
+    orig_stat = fp.stat()
+    if skip_active:
+        active_why = is_session_file_active(fp, active_ids=active_ids)
+        if active_why:
+            raise RuntimeError(f"refusing to modify active session {fp}: {active_why}")
     lines, _ = SessionHandler.read_lines(fp)
     if not lines:
         raise ValueError(f"{fp}: session file is empty")
@@ -2851,6 +3572,10 @@ def set_jsonl_folder_override(
     if was_paginated_cx:
         for ordinal, rec in enumerate(kept):
             rec["ordinal"] = ordinal
+    if skip_active:
+        cur_stat = fp.stat()
+        if (cur_stat.st_mtime_ns, cur_stat.st_size) != (orig_stat.st_mtime_ns, orig_stat.st_size):
+            raise RuntimeError(f"refusing to modify session {fp}: modified concurrently")
     write_jsonl_atomic(fp, kept, preserve_mtime=preserve_mtime)
     return existing_repro
 

@@ -39,6 +39,7 @@ from .registry import (
 )
 from .repro import (
     CATEGORIES,
+    DEFAULT_MIN_AGE_MINUTES,
     DEFAULT_MODEL,
     REPRO_RECORD_TYPE,
     REPRO_VERSION,
@@ -47,6 +48,7 @@ from .repro import (
     canonicalize_folder,
     classify_message_deterministic,
     decode_claude_slug,
+    discover_active_session_ids,
     discover_default_session_roots,
     discover_jsonl_files,
     discover_known_folders,
@@ -56,6 +58,7 @@ from .repro import (
     extract_jsonl_path_signals,
     extract_user_text,
     format_specs_markdown,
+    is_session_file_active,
     normalize_category,
     query_jsonl_folder_report,
     query_jsonl_messages,
@@ -102,6 +105,7 @@ __all__ = [
     "staged_archive_members",
     # repro
     "CATEGORIES",
+    "DEFAULT_MIN_AGE_MINUTES",
     "DEFAULT_MODEL",
     "REPRO_RECORD_TYPE",
     "REPRO_VERSION",
@@ -110,6 +114,7 @@ __all__ = [
     "canonicalize_folder",
     "classify_message_deterministic",
     "decode_claude_slug",
+    "discover_active_session_ids",
     "discover_default_session_roots",
     "discover_jsonl_files",
     "discover_known_folders",
@@ -119,6 +124,7 @@ __all__ = [
     "extract_jsonl_path_signals",
     "extract_user_text",
     "format_specs_markdown",
+    "is_session_file_active",
     "normalize_category",
     "query_jsonl_folder_report",
     "query_jsonl_messages",

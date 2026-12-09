@@ -14,14 +14,20 @@ from gppu.sessions.repro import (
     CATEGORIES,
     REPRO_RECORD_TYPE,
     REPRO_VERSION,
+    _extract_uuids_from_cmdline,
+    _extract_uuids_from_open_path,
+    _is_harness_cli_process,
+    backup_jsonl_file,
     canonicalize_folder,
     classify_message_deterministic,
+    discover_active_session_ids,
     discover_jsonl_files,
     encode_claude_slug,
     extract_folder_signals,
     extract_jsonl_messages,
     extract_user_text,
     format_specs_markdown,
+    is_session_file_active,
     normalize_category,
     query_jsonl_folder_report,
     query_jsonl_messages,
@@ -838,3 +844,272 @@ def test_backup_provenance_backfill_and_relocate_unreprocessed_provenance(tmp_pa
     ])
     assert cmp_final["status"] == "ready"
     assert cmp_final["canonical_source"] == "local/final.jsonl"
+
+
+def _spawn_lock_holder(lock_path: Path):
+    """Spawn a tiny Python child process that holds an OS lock on `lock_path` until stdin closes."""
+    import subprocess
+    import sys
+
+    code = (
+        "import os, sys\n"
+        "p = sys.argv[1]\n"
+        "fd = os.open(p, os.O_RDWR | os.O_CREAT)\n"
+        "if os.name == 'nt':\n"
+        "    import msvcrt\n"
+        "    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)\n"
+        "else:\n"
+        "    import fcntl\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "sys.stdout.write('LOCKED\\n'); sys.stdout.flush()\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    line = proc.stdout.readline().strip()
+    assert line == "LOCKED", f"lock holder failed: {proc.stderr.read()}"
+    return proc
+
+
+def test_active_session_agy_presence_lock_and_summary_db_skip(tmp_path: Path) -> None:
+    import sqlite3
+
+    agy_root = tmp_path / "agy-cli"
+    uid_locked = "11111111-2222-4333-8444-555555555501"
+    uid_running = "11111111-2222-4333-8444-555555555502"
+    uid_idle = "11111111-2222-4333-8444-555555555503"
+
+    def _mk_agy(uid: str) -> Path:
+        return _write_jsonl(
+            agy_root / "brain" / uid / ".system_generated" / "logs" / "transcript.jsonl",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-08T10:00:00Z", "content": "Add active session check"},
+                {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-08T10:01:00Z", "content": "Done"},
+            ],
+        )
+
+    fp_locked = _mk_agy(uid_locked)
+    fp_running = _mk_agy(uid_running)
+    fp_idle = _mk_agy(uid_idle)
+
+    # Create conversation_summaries.db with real schema: uid_running is RUNNING, uid_idle is empty status + not_fully_idle=0 (finished)
+    sdb = agy_root / "conversation_summaries.db"
+    con = sqlite3.connect(sdb)
+    con.execute(
+        "CREATE TABLE conversation_summaries ("
+        "conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '', "
+        "step_count INTEGER NOT NULL DEFAULT 0, workspace_uris TEXT NOT NULL DEFAULT '[]', "
+        "parent_conversation_id TEXT NOT NULL DEFAULT '', nesting_depth INTEGER NOT NULL DEFAULT 0, "
+        "last_modified_time TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', not_fully_idle NUMERIC NOT NULL DEFAULT 0)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries (conversation_id, title, status, not_fully_idle) VALUES (?, 'Active', 'CASCADE_RUN_STATUS_RUNNING', 1)",
+        (uid_running,),
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries (conversation_id, title, status, not_fully_idle) VALUES (?, 'Idle', '', 0)",
+        (uid_idle,),
+    )
+    con.commit()
+    con.close()
+
+    lock_file = agy_root / "presence" / f"{uid_locked}.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_bytes(b"")
+
+    holder = _spawn_lock_holder(lock_file)
+    try:
+        active = discover_active_session_ids(home=tmp_path / "empty_home", agy_roots=[agy_root], check_processes=False, check_env=False)
+        assert uid_locked in active and active[uid_locked].startswith("agy_presence_lock:")
+        assert uid_running in active and active[uid_running].startswith("agy_summary:")
+        assert uid_idle not in active
+
+        def fail_llm(*args, **kwargs):
+            raise AssertionError("LLM must not run on an active session")
+
+        r1 = reprocess_jsonl_file(fp_locked, active_ids=active, llm_fn=fail_llm)
+        assert r1["status"] == "skipped_active"
+        assert r1["active_reason"].startswith("agy_presence_lock:")
+        assert read_jsonl_repro_meta(fp_locked) is None
+
+        r2 = reprocess_jsonl_file(fp_running, active_ids=active, llm_fn=fail_llm)
+        assert r2["status"] == "skipped_active"
+        assert r2["active_reason"].startswith("agy_summary:")
+
+        # Idle session proceeds and backs up under agy/<uid>/transcript.jsonl
+        bak_dir = tmp_path / "bak"
+        r3 = reprocess_jsonl_file(
+            fp_idle,
+            backup_dir=bak_dir,
+            active_ids=active,
+            deterministic_only=True,
+            dev_root=None,
+        )
+        assert r3["status"] == "ok"
+        assert Path(r3["backup_path"]) == bak_dir / "agy" / uid_idle / "transcript.jsonl"
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=5)
+
+    # Once the presence lock is released, uid_locked is no longer active and can be reprocessed
+    assert is_session_file_active(fp_locked, active_ids={}, check_processes=False, check_env=False) is None
+    r1_after = reprocess_jsonl_file(fp_locked, active_ids={}, deterministic_only=True, dev_root=None)
+    assert r1_after["status"] == "ok"
+
+
+def test_active_session_claude_pid_codex_lock_and_toctou_guard(tmp_path: Path) -> None:
+    claude_root = tmp_path / ".claude"
+    uid_live = "22222222-2222-4222-8222-222222222201"
+    uid_stale = "22222222-2222-4222-8222-222222222202"
+    uid_race = "22222222-2222-4222-8222-222222222203"
+
+    def _mk_cc(uid: str) -> Path:
+        return _write_jsonl(
+            claude_root / "projects" / "D--Dev" / f"{uid}.jsonl",
+            [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": uid, "cwd": r"D:\Dev", "timestamp": "2026-12-08T08:00:00Z", "message": {"role": "user", "content": "/exit"}},
+                {"type": "user", "uuid": "u2", "parentUuid": "u1", "sessionId": uid, "cwd": r"D:\Dev", "timestamp": "2026-12-08T08:01:00Z", "message": {"role": "user", "content": "Build session guard"}},
+                {"type": "assistant", "uuid": "a1", "parentUuid": "u2", "sessionId": uid, "cwd": r"D:\Dev", "timestamp": "2026-12-08T08:01:05Z", "message": {"role": "assistant", "content": "ok"}},
+            ],
+        )
+
+    fp_live = _mk_cc(uid_live)
+    fp_stale = _mk_cc(uid_stale)
+    fp_race = _mk_cc(uid_race)
+
+    # Live PID session file -> active; bogus dead PID -> stale (not active)
+    sess_dir = claude_root / "sessions"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / f"{os.getpid()}.json").write_text(
+        json.dumps({"pid": os.getpid(), "sessionId": uid_live}), encoding="utf-8"
+    )
+    (sess_dir / "99999999.json").write_text(
+        json.dumps({"pid": 99999999, "sessionId": uid_stale}), encoding="utf-8"
+    )
+
+    active = discover_active_session_ids(home=tmp_path, check_processes=False, check_env=False)
+    assert uid_live in active and active[uid_live] == f"claude_session_pid:{os.getpid()}"
+    assert uid_stale not in active
+
+    # Active Claude session is skipped by reprocess, relocate, AND override
+    dev = tmp_path / "Dev"
+    (dev / "RAN").mkdir(parents=True)
+    assert reprocess_jsonl_file(fp_live, active_ids=active, deterministic_only=True, dev_root=dev)["status"] == "skipped_active"
+    assert relocate_claude_session_file(fp_live, "RAN", dev_root=dev, active_ids=active)["status"] == "skipped_active"
+    with pytest.raises(RuntimeError, match="active session"):
+        set_jsonl_folder_override(fp_live, "RAN", active_ids=active)
+
+    # Stale PID session processes normally
+    assert reprocess_jsonl_file(fp_stale, active_ids=active, deterministic_only=True, dev_root=dev)["status"] == "ok"
+
+    # Codex writer lock skips active Codex session
+    codex_root = tmp_path / ".codex"
+    uid_cx = "33333333-3333-4333-8333-333333333301"
+    fp_cx = _write_jsonl(
+        codex_root / "sessions" / "2026" / "12" / "08" / f"rollout-2026-12-08T10-00-00-{uid_cx}.jsonl",
+        [
+            {"type": "session_meta", "payload": {"id": uid_cx, "cwd": r"D:\Dev\RAN"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix lock"}]}},
+        ],
+    )
+    cx_lock = codex_root / "thread-writer-locks" / f"{uid_cx}.lock"
+    cx_lock.parent.mkdir(parents=True, exist_ok=True)
+    cx_lock.write_bytes(b"")
+    holder = _spawn_lock_holder(cx_lock)
+    try:
+        cx_res = reprocess_jsonl_file(fp_cx, active_ids={}, deterministic_only=True, dev_root=dev)
+        assert cx_res["status"] == "skipped_active"
+        assert cx_res["active_reason"].startswith("codex_writer_lock:")
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=5)
+
+    # Pre-write TOCTOU race guard: file modified concurrently during LLM call must abort write cleanly
+    appended_turn = {
+        "type": "user",
+        "uuid": "u3-concurrent",
+        "parentUuid": "a1",
+        "sessionId": uid_race,
+        "cwd": r"D:\Dev",
+        "timestamp": "2026-12-08T08:05:00Z",
+        "message": {"role": "user", "content": "Live concurrent turn from resumed session"},
+    }
+
+    def racy_llm(ctx, numbered, known, **kwargs):
+        with fp_race.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(appended_turn) + "\n")
+        return {
+            "messages": [{"idx": numbered[0][0], "category": "spec", "clean_text": "Build session guard"}],
+            "folder": {"resolved_folder": "RAN", "status": "relocated", "reason": "test", "confidence": "high"},
+        }
+
+    bak_race = tmp_path / "bak_race"
+    r_race = reprocess_jsonl_file(
+        fp_race,
+        backup_dir=bak_race,
+        known_folders=("RAN",),
+        dev_root=dev,
+        active_ids={},
+        llm_fn=racy_llm,
+    )
+    assert r_race["status"] == "skipped_active"
+    assert r_race["active_reason"] == "modified_during_repro"
+    assert not bak_race.exists()
+    # Concurrent user turn is completely preserved untouched!
+    surviving_lines, _ = SessionHandler.read_lines(fp_race)
+    assert any(r.get("uuid") == "u3-concurrent" for r in surviving_lines)
+    assert read_jsonl_repro_meta(fp_race) is None
+
+    # Batch roots: active session is reported in files_skipped_active and does NOT consume limit
+    u_a = "44444444-4444-4444-8444-444444444401"
+    u_b = "44444444-4444-4444-8444-444444444402"
+    u_c = "44444444-4444-4444-8444-444444444403"
+    batch_dir = tmp_path / "batch"
+    base_ts = 1_765_000_000.0
+    for idx, (u, offset) in enumerate(((u_a, 10.0), (u_b, 30.0), (u_c, 20.0))):
+        bfp = _write_jsonl(
+            batch_dir / f"{u}.jsonl",
+            [
+                {"type": "user", "uuid": "u1", "sessionId": u, "cwd": r"D:\Dev\RAN", "message": {"role": "user", "content": "continue"}},
+                {"type": "assistant", "uuid": "a1", "sessionId": u, "cwd": r"D:\Dev\RAN", "message": {"role": "assistant", "content": "ok"}},
+            ],
+        )
+        os.utime(bfp, (base_ts + offset, base_ts + offset))
+    logs: list[str] = []
+    batch_res = reprocess_jsonl_roots(
+        [batch_dir],
+        since="all",
+        limit=2,
+        min_age_minutes=0.0,
+        deterministic_only=True,
+        dev_root=dev,
+        active_ids={u_b: "proc_open:cc:1234"},
+        log=logs.append,
+    )
+    assert batch_res["files_processed"] == 2
+    assert batch_res["files_skipped_active"] == 1
+    assert batch_res["skipped_active"][0]["uid"] == u_b
+    assert any("SKIP [active]" in line and u_b[:8] in line for line in logs)
+
+
+def test_active_session_process_and_cmdline_filters() -> None:
+    # Electron desktop helpers and our own Haiku `-p --no-session-persistence` subprocess are ignored
+    assert _is_harness_cli_process("ChatGPT.exe", [r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe", "--codex-update-attempt=519c2ced-8c2b-4408-aa59-6fe33780e8a2"]) is None
+    assert _is_harness_cli_process("claude.exe", [r"C:\Program Files\WindowsApps\Claude_18\app\claude.exe"]) is None
+    assert _is_harness_cli_process("claude.exe", ["claude", "-p", "--model", "haiku", "--no-session-persistence"]) is None
+    assert _is_harness_cli_process("agy.EXE", [r"C:\Users\Alex\AppData\Local\agy\bin\agy.EXE", "--conversation=97bf149e-d420-4633-93b7-49fcb05e63b9"]) == "agy"
+    assert _is_harness_cli_process("claude.exe", ["claude", "--resume", "97bf149e-d420-4633-93b7-49fcb05e63b9"]) == "cc"
+    assert _is_harness_cli_process("codex.exe", ["codex", "resume", "97bf149e-d420-4633-93b7-49fcb05e63b9"]) == "cx"
+
+    assert _extract_uuids_from_cmdline(["agy.EXE", "--conversation=97bf149e-d420-4633-93b7-49fcb05e63b9"]) == ["97bf149e-d420-4633-93b7-49fcb05e63b9"]
+    assert _extract_uuids_from_cmdline(["codex", "resume", "97bf149e-d420-4633-93b7-49fcb05e63b9"]) == ["97bf149e-d420-4633-93b7-49fcb05e63b9"]
+    assert _extract_uuids_from_cmdline(["ChatGPT.exe", "--codex-update-attempt=519c2ced-8c2b-4408-aa59-6fe33780e8a2"]) == []
+
+    assert _extract_uuids_from_open_path(r"C:\Users\Alex\.gemini\antigravity-cli\presence\600139a8-856b-4eba-bd5f-31461a1cd999.lock") == ["600139a8-856b-4eba-bd5f-31461a1cd999"]
+    assert _extract_uuids_from_open_path(r"C:\Users\Alex\.claude\projects\D--Dev\11111111-1111-4111-8111-111111111111.jsonl") == ["11111111-1111-4111-8111-111111111111"]
+    assert _extract_uuids_from_open_path(r"C:\Users\Alex\.codex\tmp\arg0\519c2ced-8c2b-4408-aa59-6fe33780e8a2.tmp") == []
