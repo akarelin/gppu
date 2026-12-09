@@ -48,6 +48,13 @@ from .registry import (
 REPRO_VERSION = 2
 DEFAULT_MODEL = "haiku"
 DEFAULT_MIN_AGE_MINUTES = 15.0
+REPRO_CACHE_VERSION = 1
+REPRO_CACHE_PATH = (
+    Path(r"C:\.cache\session-repro\repro_cache.sqlite")
+    if os.name == "nt"
+    else Path.home() / ".cache" / "session-repro" / "repro_cache.sqlite"
+)
+_AUTO_REPRO_CACHE = object()
 
 MAX_LLM_CLEAN_CHARS = 4000
 MAX_CHUNK_MESSAGES = 25
@@ -2040,6 +2047,185 @@ def _read_jsonl_repro_tail(path: str | Path) -> tuple[dict[str, Any] | None, boo
     return None, False
 
 
+def _cache_key_for_path(path: str | Path) -> str:
+    return _real_norm(Path(path))
+
+
+def _serialize_cached_messages(rows: Sequence[Mapping[str, Any]]) -> str:
+    payload: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        ts = item.get("ts")
+        item["ts"] = ts.isoformat() if isinstance(ts, datetime) else (str(ts) if ts else None)
+        payload.append(item)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _deserialize_cached_messages(raw: str, *, path_str: str) -> list[dict[str, Any]]:
+    items = json.loads(raw)
+    out: list[dict[str, Any]] = []
+    for row in items:
+        item = dict(row)
+        item["path"] = path_str
+        item["ts"] = valid_session_time(item.get("ts"))
+        out.append(item)
+    return out
+
+
+class ReproIndexCache:
+    """Stat-keyed SQLite cache of `session-repro` footer metadata and extracted categorized messages."""
+
+    def __init__(self, path: str | Path = REPRO_CACHE_PATH) -> None:
+        self.path = Path(path)
+        self._con: sqlite3.Connection | None = None
+        self._dirty = False
+
+    def __enter__(self) -> ReproIndexCache:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._con = sqlite3.connect(self.path, timeout=30)
+        self._con.execute("PRAGMA journal_mode=WAL")
+        self._con.execute("PRAGMA synchronous=NORMAL")
+        self._con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repro_file_index (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                cache_ver INTEGER NOT NULL,
+                has_repro INTEGER NOT NULL,
+                repro_json TEXT,
+                messages_json TEXT
+            )
+            """
+        )
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._con is not None:
+            if self._dirty:
+                self._con.commit()
+            self._con.close()
+            self._con = None
+            self._dirty = False
+
+    def _lookup_row(self, key: str, st: os.stat_result) -> tuple[int, str | None, str | None] | None:
+        assert self._con is not None
+        row = self._con.execute(
+            "SELECT size, mtime_ns, cache_ver, has_repro, repro_json, messages_json "
+            "FROM repro_file_index WHERE path = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        size, mtime_ns, cache_ver, has_repro, repro_json, messages_json = row
+        if size != st.st_size or mtime_ns != st.st_mtime_ns or cache_ver != REPRO_CACHE_VERSION:
+            return None
+        return int(has_repro), repro_json, messages_json
+
+    def _store_row(
+        self,
+        key: str,
+        st: os.stat_result,
+        *,
+        has_repro: int,
+        repro_json: str | None,
+        messages_json: str | None,
+    ) -> None:
+        assert self._con is not None
+        self._con.execute(
+            """
+            INSERT INTO repro_file_index (path, size, mtime_ns, cache_ver, has_repro, repro_json, messages_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                cache_ver = excluded.cache_ver,
+                has_repro = excluded.has_repro,
+                repro_json = excluded.repro_json,
+                messages_json = excluded.messages_json
+            """,
+            (key, st.st_size, st.st_mtime_ns, REPRO_CACHE_VERSION, has_repro, repro_json, messages_json),
+        )
+        self._dirty = True
+
+    def get_meta(self, path: str | Path) -> dict[str, Any] | None:
+        """Return cached `session-repro` metadata for `path`, tail-reading only on stat miss."""
+        fp = Path(path)
+        st = fp.stat()
+        key = _cache_key_for_path(fp)
+        hit = self._lookup_row(key, st)
+        if hit is not None:
+            has_repro, repro_json, _ = hit
+            return json.loads(repro_json) if (has_repro and repro_json) else None
+        meta = read_jsonl_repro_meta(fp)
+        self._store_row(
+            key,
+            st,
+            has_repro=1 if meta else 0,
+            repro_json=json.dumps(meta, ensure_ascii=False, separators=(",", ":")) if meta else None,
+            messages_json=None,
+        )
+        return meta
+
+    def get_messages(
+        self,
+        path: str | Path,
+        *,
+        repro_meta: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return all categorized messages for `path`, reading the full `.jsonl` only once per stat version."""
+        fp = Path(path)
+        st = fp.stat()
+        key = _cache_key_for_path(fp)
+        hit = self._lookup_row(key, st)
+        if hit is not None:
+            has_repro, repro_json, messages_json = hit
+            if not has_repro:
+                return []
+            if messages_json is not None:
+                return _deserialize_cached_messages(messages_json, path_str=str(fp))
+            meta = json.loads(repro_json) if repro_json else (dict(repro_meta) if repro_meta is not None else read_jsonl_repro_meta(fp))
+        else:
+            meta = dict(repro_meta) if repro_meta is not None else read_jsonl_repro_meta(fp)
+            if not meta:
+                self._store_row(key, st, has_repro=0, repro_json=None, messages_json=None)
+                return []
+
+        rows = extract_jsonl_messages(fp, categories=CATEGORIES, repro_meta=meta)
+        self._store_row(
+            key,
+            st,
+            has_repro=1,
+            repro_json=json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+            messages_json=_serialize_cached_messages(rows),
+        )
+        return rows
+
+
+def invalidate_repro_cache(path: str | Path, *, cache_path: str | Path = REPRO_CACHE_PATH) -> None:
+    """Remove any cached stat entry for `path` after an in-place rewrite or relocation."""
+    cpath = Path(cache_path)
+    if not cpath.is_file():
+        return
+    key = _cache_key_for_path(path)
+    con = sqlite3.connect(cpath, timeout=5)
+    try:
+        con.execute("DELETE FROM repro_file_index WHERE path = ?", (key,))
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        con.close()
+
+
+def _resolve_repro_cache_path(cache_path: str | Path | None | object) -> Path | None:
+    if cache_path is _AUTO_REPRO_CACHE:
+        return REPRO_CACHE_PATH
+    if cache_path is None:
+        return None
+    return Path(cache_path)
+
+
 def read_jsonl_repro_meta(path: str | Path) -> dict[str, Any] | None:
     """Fast tail-first read of the `{"type": "session-repro", "repro": {...}}` metadata record from a `.jsonl` file."""
     repro, _ = _read_jsonl_repro_tail(path)
@@ -2067,6 +2253,7 @@ def write_jsonl_atomic(
         os.replace(tmp_path, target)
         if orig_stat is not None:
             os.utime(target, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        invalidate_repro_cache(target)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -3429,13 +3616,16 @@ def query_jsonl_messages(
     since: str | None = None,
     search: str | None = None,
     limit: int = 500,
+    cache_path: str | Path | None | object = _AUTO_REPRO_CACHE,
 ) -> list[dict[str, Any]]:
-    """Query categorized messages across reprocessed `.jsonl` files (defaults to `spec`)."""
+    """Query categorized messages across reprocessed `.jsonl` files (defaults to `spec`), using the stat-keyed cache."""
     cats = tuple(dict.fromkeys(normalize_category(c) for c in categories)) if categories else ("spec",)
+    cat_set = set(cats)
     max_rows = max(0, int(limit))
     if max_rows == 0:
         return []
     folder_q = folder.strip().casefold() if folder else ""
+    search_q = search.strip().casefold() if search else ""
     uid_list = list(session_uids or ())
     if session_uid:
         uid_list.append(session_uid)
@@ -3446,20 +3636,42 @@ def query_jsonl_messages(
         min_age_minutes=0.0,
     )
 
-    out: list[dict[str, Any]] = []
-    for fp in files:
-        srepro = read_jsonl_repro_meta(fp)
-        if not srepro:
-            continue
-        if folder_q:
-            resolved = str(srepro.get("resolved_folder") or srepro.get("canonical_folder") or srepro.get("raw_cwd") or "")
-            if folder_q not in resolved.casefold():
+    resolved_cache = _resolve_repro_cache_path(cache_path)
+
+    def _run(cache: ReproIndexCache | None) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for fp in files:
+            srepro = cache.get_meta(fp) if cache is not None else read_jsonl_repro_meta(fp)
+            if not srepro:
                 continue
-        rows = extract_jsonl_messages(fp, categories=cats, search=search, repro_meta=srepro)
-        out.extend(rows)
-        if len(out) >= max_rows:
-            return out[:max_rows]
-    return out
+            if folder_q:
+                resolved = str(srepro.get("resolved_folder") or srepro.get("canonical_folder") or srepro.get("raw_cwd") or "")
+                if folder_q not in resolved.casefold():
+                    continue
+            counts = srepro.get("counts") or {}
+            if srepro.get("user_messages") == 0 and srepro.get("mode") != "override":
+                continue
+            if counts and not any(int(counts.get(c) or 0) > 0 for c in cat_set):
+                continue
+            if cache is not None:
+                all_rows = cache.get_messages(fp, repro_meta=srepro)
+                rows = [
+                    r
+                    for r in all_rows
+                    if r.get("category") in cat_set
+                    and (not search_q or search_q in str(r.get("clean_text") or "").casefold())
+                ]
+            else:
+                rows = extract_jsonl_messages(fp, categories=cats, search=search, repro_meta=srepro)
+            out.extend(rows)
+            if len(out) >= max_rows:
+                return out[:max_rows]
+        return out
+
+    if resolved_cache is not None:
+        with ReproIndexCache(resolved_cache) as cache:
+            return _run(cache)
+    return _run(None)
 
 
 def query_jsonl_folder_report(
@@ -3470,68 +3682,76 @@ def query_jsonl_folder_report(
     session_uids: Sequence[str] | None = None,
     since: str | None = None,
     limit: int = 500,
+    cache_path: str | Path | None | object = _AUTO_REPRO_CACHE,
 ) -> dict[str, Any]:
-    """Build consolidated working-folder & relocated-session report from reprocessed `.jsonl` files."""
+    """Build consolidated working-folder & relocated-session report from reprocessed `.jsonl` files (cached)."""
     max_rows = max(0, int(limit))
     if max_rows == 0:
         return {"sessions": [], "folders": []}
     folder_q = folder.strip().casefold() if folder else ""
     files = discover_jsonl_files(roots, since=since, session_uids=session_uids, min_age_minutes=0.0)
-    sessions_out: list[dict[str, Any]] = []
-    by_folder: dict[str, dict[str, Any]] = {}
+    resolved_cache = _resolve_repro_cache_path(cache_path)
 
-    for fp in files:
-        srepro = read_jsonl_repro_meta(fp)
-        if not srepro:
-            continue
-        status = str(srepro.get("folder_status") or "ok")
-        if relocated_only and status != "relocated":
-            continue
-        resolved = str(srepro.get("resolved_folder") or srepro.get("canonical_folder") or srepro.get("raw_cwd") or "-")
-        if folder_q and folder_q not in resolved.casefold():
-            continue
-        raw = str(srepro.get("raw_cwd") or "")
-        mtime_dt = datetime.fromtimestamp(fp.stat().st_mtime, tz=UTC)
-        sessions_out.append({
-            "path": str(fp),
-            "harness": str(srepro.get("harness") or ""),
-            "uid": str(srepro.get("uid") or fp.stem),
-            "title": str(srepro.get("title") or fp.stem),
-            "mtime": mtime_dt,
-            "raw_cwd": raw,
-            "canonical_folder": str(srepro.get("canonical_folder") or ""),
-            "resolved_folder": resolved,
-            "folder_status": status,
-            "folder_reason": str(srepro.get("folder_reason") or ""),
-            "folder_confidence": str(srepro.get("folder_confidence") or ""),
-            "counts": dict(srepro.get("counts") or {}),
-            "unclassified": int(srepro.get("unclassified") or 0),
-            "removed_junk": int(srepro.get("removed_junk") or 0),
-        })
-        if resolved not in by_folder:
-            by_folder[resolved] = {"folder": resolved, "sessions": 0, "relocated_in": 0, "raw_variants": set()}
-        bucket = by_folder[resolved]
-        bucket["sessions"] += 1
-        if status == "relocated":
-            bucket["relocated_in"] += 1
-        if raw:
-            bucket["raw_variants"].add(raw)
-        if len(sessions_out) >= max_rows:
-            break
+    def _run(cache: ReproIndexCache | None) -> dict[str, Any]:
+        sessions_out: list[dict[str, Any]] = []
+        by_folder: dict[str, dict[str, Any]] = {}
+        for fp in files:
+            srepro = cache.get_meta(fp) if cache is not None else read_jsonl_repro_meta(fp)
+            if not srepro:
+                continue
+            status = str(srepro.get("folder_status") or "ok")
+            if relocated_only and status != "relocated":
+                continue
+            resolved = str(srepro.get("resolved_folder") or srepro.get("canonical_folder") or srepro.get("raw_cwd") or "-")
+            if folder_q and folder_q not in resolved.casefold():
+                continue
+            raw = str(srepro.get("raw_cwd") or "")
+            mtime_dt = datetime.fromtimestamp(fp.stat().st_mtime, tz=UTC)
+            sessions_out.append({
+                "path": str(fp),
+                "harness": str(srepro.get("harness") or ""),
+                "uid": str(srepro.get("uid") or fp.stem),
+                "title": str(srepro.get("title") or fp.stem),
+                "mtime": mtime_dt,
+                "raw_cwd": raw,
+                "canonical_folder": str(srepro.get("canonical_folder") or ""),
+                "resolved_folder": resolved,
+                "folder_status": status,
+                "folder_reason": str(srepro.get("folder_reason") or ""),
+                "folder_confidence": str(srepro.get("folder_confidence") or ""),
+                "counts": dict(srepro.get("counts") or {}),
+                "unclassified": int(srepro.get("unclassified") or 0),
+                "removed_junk": int(srepro.get("removed_junk") or 0),
+            })
+            if resolved not in by_folder:
+                by_folder[resolved] = {"folder": resolved, "sessions": 0, "relocated_in": 0, "raw_variants": set()}
+            bucket = by_folder[resolved]
+            bucket["sessions"] += 1
+            if status == "relocated":
+                bucket["relocated_in"] += 1
+            if raw:
+                bucket["raw_variants"].add(raw)
+            if len(sessions_out) >= max_rows:
+                break
 
-    summary = sorted(
-        (
-            {
-                "folder": b["folder"],
-                "sessions": b["sessions"],
-                "relocated_in": b["relocated_in"],
-                "raw_variants": sorted(b["raw_variants"]),
-            }
-            for b in by_folder.values()
-        ),
-        key=lambda x: (-x["sessions"], x["folder"].casefold()),
-    )
-    return {"sessions": sessions_out, "folders": summary}
+        summary = sorted(
+            (
+                {
+                    "folder": b["folder"],
+                    "sessions": b["sessions"],
+                    "relocated_in": b["relocated_in"],
+                    "raw_variants": sorted(b["raw_variants"]),
+                }
+                for b in by_folder.values()
+            ),
+            key=lambda x: (-x["sessions"], x["folder"].casefold()),
+        )
+        return {"sessions": sessions_out, "folders": summary}
+
+    if resolved_cache is not None:
+        with ReproIndexCache(resolved_cache) as cache:
+            return _run(cache)
+    return _run(None)
 
 
 def set_jsonl_folder_override(

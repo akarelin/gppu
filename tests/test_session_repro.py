@@ -1113,3 +1113,53 @@ def test_active_session_process_and_cmdline_filters() -> None:
     assert _extract_uuids_from_open_path(r"C:\Users\Alex\.gemini\antigravity-cli\presence\600139a8-856b-4eba-bd5f-31461a1cd999.lock") == ["600139a8-856b-4eba-bd5f-31461a1cd999"]
     assert _extract_uuids_from_open_path(r"C:\Users\Alex\.claude\projects\D--Dev\11111111-1111-4111-8111-111111111111.jsonl") == ["11111111-1111-4111-8111-111111111111"]
     assert _extract_uuids_from_open_path(r"C:\Users\Alex\.codex\tmp\arg0\519c2ced-8c2b-4408-aa59-6fe33780e8a2.tmp") == []
+
+
+def test_repro_index_cache_hits_and_same_size_invalidation(tmp_path: Path, monkeypatch) -> None:
+    import gppu.sessions.repro as repro_mod
+
+    cache_db = tmp_path / "cache" / "repro_cache.sqlite"
+    monkeypatch.setattr(repro_mod, "REPRO_CACHE_PATH", cache_db)
+
+    uid = "77777777-7777-4777-8777-777777777777"
+    uid_raw = "88888888-8888-4888-8888-888888888888"
+    p_repro = _write_jsonl(
+        tmp_path / f"{uid}.jsonl",
+        [
+            {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": uid, "cwd": r"D:\Dev\RAN", "timestamp": "2026-12-08T10:00:00Z", "message": {"role": "user", "content": "Show tasks per session"}, "repro": {"v": 2, "category": "spec", "changed": False}},
+            {"type": "session-repro", "repro": {"version": 2, "mode": "full", "harness": "cc", "uid": uid, "title": "Tasks UI", "raw_cwd": r"D:\Dev\RAN", "canonical_folder": "RAN", "resolved_folder": "RAN", "folder_status": "ok", "counts": {"spec": 1}, "user_messages": 1, "removed_junk": 0}},
+        ],
+    )
+    _write_jsonl(
+        tmp_path / f"{uid_raw}.jsonl",
+        [
+            {"type": "user", "uuid": "r1", "sessionId": uid_raw, "cwd": r"D:\Dev\RAN", "message": {"role": "user", "content": "Unreprocessed file"}},
+        ],
+    )
+
+    # 1. Cold scan populates cache for BOTH reprocessed and non-reprocessed files
+    rep1 = query_jsonl_folder_report([tmp_path], cache_path=cache_db)
+    msgs1 = query_jsonl_messages([tmp_path], categories=("spec",), cache_path=cache_db)
+    assert [s["resolved_folder"] for s in rep1["sessions"]] == ["RAN"]
+    assert len(msgs1) == 1 and msgs1[0]["clean_text"] == "Show tasks per session"
+    assert isinstance(msgs1[0]["ts"], datetime)
+
+    # 2. Warm scan MUST NOT open or tail-read any file on disk!
+    def fail_read(*args, **kwargs):
+        raise AssertionError("warm cache hit must not reread jsonl from disk")
+
+    monkeypatch.setattr(repro_mod, "read_jsonl_repro_meta", fail_read)
+    monkeypatch.setattr(repro_mod, "extract_jsonl_messages", fail_read)
+    rep2 = query_jsonl_folder_report([tmp_path], cache_path=cache_db)
+    msgs2 = query_jsonl_messages([tmp_path], categories=("spec",), cache_path=cache_db)
+    assert rep2["sessions"][0]["resolved_folder"] == "RAN"
+    assert len(msgs2) == 1 and msgs2[0]["clean_text"] == "Show tasks per session"
+    assert isinstance(msgs2[0]["ts"], datetime)
+
+    # 3. Same-length folder override ("RAN" -> "IoT") with preserve_mtime=True invalidates cache cleanly
+    monkeypatch.undo()
+    monkeypatch.setattr(repro_mod, "REPRO_CACHE_PATH", cache_db)
+    set_jsonl_folder_override(p_repro, "IoT", preserve_mtime=True, active_ids={})
+    rep3 = query_jsonl_folder_report([tmp_path], cache_path=cache_db)
+    assert rep3["sessions"][0]["resolved_folder"] == "IoT"
+    assert rep3["sessions"][0]["folder_status"] == "override"
