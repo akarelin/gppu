@@ -2134,7 +2134,27 @@ def _pid_exists(pid: int) -> bool:
     """Return True iff `pid` is a currently alive, non-zombie process."""
     if pid <= 0:
         return False
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists():
+            try:
+                raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = raw.rfind(")")
+                if rparen != -1 and raw[rparen + 2 : rparen + 3] == "Z":
+                    return False
+            except OSError:
+                pass
+        return True
 
     if not psutil.pid_exists(pid):
         return False
@@ -2403,7 +2423,10 @@ def _is_candidate_proc_name(name: str) -> bool:
 
 def _scan_running_harness_processes() -> dict[str, str]:
     """Detect active session UUIDs from running harness CLI processes (cmdline flags + open session files)."""
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        return {}
 
     active: dict[str, str] = {}
     my_pid = os.getpid()

@@ -304,6 +304,7 @@ def test_rar5_and_rar4_pure_python_parsers_and_encryption():
 
 
 def test_remote_zip_and_rar5_use_http_range_without_full_download():
+    pytest.importorskip("httpx")
     # Build a ~4 MiB ZIP (stored uncompressible bytes) and ~4 MiB RAR5 so we prove only headers are fetched
     big_blob = os.urandom(4 * 1024 * 1024)
     zbuf = io.BytesIO()
