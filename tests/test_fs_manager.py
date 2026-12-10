@@ -71,7 +71,7 @@ def test_hydrate_span_handles_none_dict_and_existing_range() -> None:
 
 
 def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> None:
-    from gppu.fs.manager import _file_row_to_entry
+    from gppu.fs.manager import _file_row_to_entry, _serialize_span, _special_kind_for
 
     vid = _file_row_to_entry(
         {
@@ -80,6 +80,8 @@ def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> N
             "kind": "lrc_video",
             "title": "00000.MTS",
             "uri": "file://alex-pc/E:/Photos/Photos/2008/00000.MTS",
+            "span_start": "1904-01-01T00:00:00+00:00",
+            "span_end": "1904-01-01T00:00:01+00:00",
             "data": {"size": 12345},
             "meta": {"uri": "file://alex-pc/E:/Photos/Photos/2008/00000.MTS"},
         },
@@ -87,6 +89,33 @@ def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> N
     )
     assert vid["metadata"]["type"] == "video"
     assert vid["metadata"]["kind"] == "lrc_video"
+    assert vid["span"] is None  # QuickTime 1904-01-01 epoch placeholder suppressed
+
+    sess = _file_row_to_entry(
+        {
+            "id": "10020101-a255-0000-0000-000000000003",
+            "type": "session",
+            "kind": None,
+            "title": "Build an index + ui to display contents",
+            "uri": "file://alex-pc/D:/Work/09/01/rollout-2026-09-01.jsonl",
+            "data": {"size": 4096},
+            "meta": {"uri": "file://alex-pc/D:/Work/09/01/rollout-2026-09-01.jsonl"},
+        },
+        location_id="loc-work",
+    )
+    assert sess["name"] == "rollout-2026-09-01.jsonl"
+    assert sess["file_name"] == "rollout-2026-09-01"
+    assert sess["extension"] == "jsonl"
+    assert sess["metadata"]["session_title"] == "Build an index + ui to display contents"
+
+    # Placeholder epoch dates rejected while real 1967-1979 scanned photos are preserved
+    assert _serialize_span("1970-01-01T00:00:00+00:00", "1970-01-01T00:00:00+00:00") is None
+    assert _serialize_span("1904-01-01T00:00:00+00:00", "1904-01-01T00:00:00+00:00", is_photo=True) is None
+    assert _serialize_span("1967-07-01T00:00:00+00:00", "2026-09-08T00:00:00+00:00", is_photo=True) is not None
+
+    # Dev kind normalized to "dev" (never "repos")
+    assert _special_kind_for({"kind": "dev", "type": "location", "data": {}, "uri": "file://alex-pc/D:/Dev"}) == "dev"
+    assert _special_kind_for({"kind": "repos", "type": "location", "data": {}, "uri": "file://alex-pc/D:/Dev"}) == "dev"
 
     fld = _file_row_to_entry(
         {
@@ -99,8 +128,11 @@ def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> N
             "meta": {"uri": "smb://s1.karel.in/SD/2026.projects/12"},
         },
         location_id="loc-projects",
+        child_agg={"folders": 0, "files": 42, "bytes": 0, "sized_files": 0, "span_start": None, "span_end": None},
     )
     assert fld["inside"] == ""
+    assert fld["child_file_count"] == 42
+    assert fld["total_size"] is None  # unsized indexed files don't lie as 0 B
 
 
 def test_fileindexer_api_and_client_over_live_d26() -> None:
@@ -190,7 +222,42 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
                     break
         assert nested_checked, "expected a nested folder under file://alex-pc/D:/Dev in d26.fs"
 
-        # 6. Error paths: missing location & missing folder return 404
+        # 6. Flat-ingested hierarchy rollups, valid spans, dev kind, and virtual folder drill-down
+        if data_loc is not None:
+            if data_loc.get("span") is not None and data_loc["span"].lower is not None:
+                assert data_loc["span"].lower.year > 1980
+            assert dev_loc is not None and dev_loc["special_kind"] == "dev"
+            work_loc = next((r for r in data_children if r.get("canonical") == "file://alex-pc/D:/Work"), None)
+            if work_loc is not None:
+                # Richer local index wins over sparse remote sync (D:/Work has > 500 local files vs 20 remote)
+                assert work_loc["summary"]["file_count"] > 500
+                work_kids = cli.file_indexer_children(location=work_loc["id"])
+                assert all(k["type"] != "file" or k["metadata"].get("type") != "session" for k in work_kids)
+            relog_loc = next((r for r in data_children if r.get("canonical") == "file://alex-pc/D:/[RELOG]"), None)
+            if relog_loc is not None and relog_loc.get("span") is not None and relog_loc["span"].lower is not None:
+                assert relog_loc["span"].lower.year > 1980
+
+        e_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/E:"), None)
+        if e_loc is not None:
+            if e_loc.get("span") is not None and e_loc["span"].lower is not None:
+                assert e_loc["span"].lower.year >= 1960
+            e_kids = cli.file_indexer_children(location=e_loc["id"])
+            photos_loc = next((r for r in e_kids if r.get("canonical") == "file://alex-pc/E:/Photos/Photos"), None)
+            assert photos_loc is not None
+            photos_kids = cli.file_indexer_children(location=photos_loc["id"])
+            # Zero flat-dumped leaf files at Photos root; real top folders rolled up as indexed virtual folders
+            assert not any(k["type"] == "file" for k in photos_kids)
+            folder_by_name = {k["name"]: k for k in photos_kids if k["type"] == "folder"}
+            assert {"AKIBA", "Alex", "GGG", "Inbox"} <= set(folder_by_name)
+            assert folder_by_name["Alex"]["child_file_count"] > 50_000
+            assert folder_by_name["GGG"]["child_file_count"] > 50
+            # Drill down virtual folder URI all the way to real files & refresh via file_indexer_folder
+            ggg_refreshed = cli.file_indexer_folder(folder_by_name["GGG"]["id"])
+            assert ggg_refreshed["child_file_count"] == folder_by_name["GGG"]["child_file_count"]
+            ggg_kids = cli.file_indexer_children(folder=folder_by_name["GGG"]["id"])
+            assert any(k["type"] == "folder" for k in ggg_kids)
+
+        # 7. Error paths: missing location & missing folder return 404
         assert tc.get(f"/api/fs/indexer/location/{uuid.uuid4()}").status_code == 404
         assert tc.get("/api/fs/indexer/folder", params={"id": str(uuid.uuid4())}).status_code == 404
         assert tc.get("/api/fs/indexer/children", params={"location": str(uuid.uuid4())}).status_code == 404

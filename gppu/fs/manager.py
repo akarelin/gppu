@@ -17,7 +17,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
@@ -30,6 +30,21 @@ DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 FLAG_DELETED = int(Flags.DELETED)
 OUT_OF_SIGHT_MASK = int(Flags.SYSTEM | Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED)  # 30
 FOLDER_TYPES: tuple[str, ...] = ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
+_PLACEHOLDER_DATES: frozenset[tuple[int, int, int]] = frozenset({
+    (1601, 1, 1),
+    (1904, 1, 1),
+    (1970, 1, 1),
+    (1980, 1, 1),
+})
+
+
+def _valid_span_sql(ts_expr: str, type_expr: str) -> str:
+    """SQL predicate rejecting epoch-zero placeholders while keeping real 1950+ scanned photos."""
+    return (
+        f"(({ts_expr}) > '1980-01-02'::timestamptz"
+        f" OR ({type_expr} = 'photo' AND ({ts_expr}) >= '1950-01-01'::timestamptz"
+        f"     AND (({ts_expr}) AT TIME ZONE 'UTC')::date NOT IN ('1970-01-01'::date, '1980-01-01'::date)))"
+    )
 
 
 class SpanRange(NamedTuple):
@@ -93,11 +108,28 @@ def _parse_iso(val: Any) -> datetime | None:
         return None
 
 
-def _serialize_span(start: Any, end: Any) -> dict[str, str | None] | None:
-    lo = _iso_or_none(start)
-    hi = _iso_or_none(end)
+def _is_valid_span_dt(val: Any, *, is_photo: bool = False) -> bool:
+    dt = _parse_iso(val)
+    if dt is None:
+        return False
+    dt_utc = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt
+    ymd = (dt_utc.year, dt_utc.month, dt_utc.day)
+    if ymd in _PLACEHOLDER_DATES:
+        return False
+    if is_photo:
+        return ymd >= (1950, 1, 1)
+    return ymd > (1980, 1, 2)
+
+
+def _serialize_span(start: Any, end: Any, *, is_photo: bool = False) -> dict[str, str | None] | None:
+    lo = _iso_or_none(start) if _is_valid_span_dt(start, is_photo=is_photo) else None
+    hi = _iso_or_none(end) if _is_valid_span_dt(end, is_photo=is_photo) else None
     if lo is None and hi is None:
         return None
+    if lo is None:
+        lo = hi
+    if hi is None:
+        hi = lo
     return {"lower": lo, "upper": hi}
 
 
@@ -208,11 +240,13 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
 
     if rtype == "host" or kind == "host":
         return "host"
+    if kind == "repos" or root_key == "dev":
+        return "dev"
     if kind in (
         "data",
         "drive",
         "home",
-        "repos",
+        "dev",
         "projects",
         "work",
         "obsidian_vault",
@@ -236,8 +270,6 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
         return "google_drive"
     if data.get("catalog_uri") or service == "lightroom":
         return "photos"
-    if root_key == "dev":
-        return "repos"
     if root_key == "projects" or tail in ("projects", "projects everlasting"):
         return "projects"
     if root_key == "work" or tail == "work":
@@ -317,8 +349,8 @@ def fileindexer_stats(con: Any) -> dict[str, Any]:
             ), 0)::bigint AS bytes,
             count(*) FILTER (WHERE type = 'markdown')::int AS notes,
             count(*) FILTER (WHERE type = 'session')::int AS sessions,
-            min(lower(span)) AS first_modified,
-            max(coalesce(upper(span), lower(span))) AS last_modified,
+            min(lower(span)) FILTER (WHERE """ + _valid_span_sql("lower(span)", "type") + """) AS first_modified,
+            max(coalesce(upper(span), lower(span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(span), lower(span))", "type") + """) AS last_modified,
             max(updated) AS last_seen
         FROM ONLY fs.files
         WHERE status IS DISTINCT FROM 'rejected'
@@ -455,8 +487,8 @@ def _subtree_location_aggs(
                    END
                ), 0)::bigint AS bytes,
                count(*) FILTER (WHERE f.type = 'session')::int AS sessions,
-               min(lower(f.span)) AS span_start,
-               max(coalesce(upper(f.span), lower(f.span))) AS span_end
+               min(lower(f.span)) FILTER (WHERE """ + _valid_span_sql("lower(f.span)", "f.type") + """) AS span_start,
+               max(coalesce(upper(f.span), lower(f.span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(f.span), lower(f.span))", "f.type") + """) AS span_end
         FROM folder_map fm
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
         WHERE f.status IS DISTINCT FROM 'rejected'
@@ -489,19 +521,23 @@ def _subtree_location_aggs(
 
     rolled: dict[str, dict[str, Any]] = {}
     for tid, dset in desc_by_target.items():
-        # For each descendant location, prefer its canonical `synced_to` target when that target holds indexed rows
-        # so local synced copies don't show 0/Not indexed and don't double-count against their canonical remote.
+        # For each descendant location with a `synced_to` target, pick whichever side (local vs remote)
+        # holds the richer indexed dataset so local synced copies never show 0/Not indexed, richer local
+        # indexes (like D:/Work) aren't shrunk down to sparser remotes, and neither side is double-counted.
         counted_ids: set[str] = set()
         for lid in dset:
             sinfo = synced_map.get(lid)
             sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
             if sid and sid in loc_by_id:
                 remote_desc = _descendant_location_ids(loc_by_id, sid)
-                remote_has_rows = any(
-                    per_loc.get(rid, {}).get("files", 0) > 0 or per_loc.get(rid, {}).get("folders", 0) > 0
-                    for rid in remote_desc
-                )
-                if remote_has_rows:
+                r_files = sum(per_loc.get(rid, {}).get("files", 0) for rid in remote_desc)
+                r_bytes = sum(per_loc.get(rid, {}).get("bytes", 0) for rid in remote_desc)
+                r_folders = sum(per_loc.get(rid, {}).get("folders", 0) for rid in remote_desc)
+                loc_own = per_loc.get(lid, {})
+                l_files = int(loc_own.get("files", 0))
+                l_bytes = int(loc_own.get("bytes", 0))
+                l_folders = int(loc_own.get("folders", 0))
+                if (r_files > 0 or r_folders > 0) and (r_files, r_bytes, r_folders) >= (l_files, l_bytes, l_folders):
                     counted_ids.update(remote_desc)
                     continue
             counted_ids.add(lid)
@@ -526,43 +562,74 @@ def _subtree_location_aggs(
     return rolled
 
 
-def _direct_children_agg(con: Any, parent_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
-    if not parent_ids:
+def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Aggregate recursive subtree folders, files, bytes, sized_files, sessions, and valid spans for folders."""
+    if not folder_ids:
         return {}
     rows = _exec_rows(
         con,
         """
-        SELECT parent_id::text AS parent_id,
+        WITH RECURSIVE folder_map AS (
+            SELECT id AS node_id, id AS root_id, 0 AS depth
+            FROM ONLY fs.files
+            WHERE id = ANY(%s::uuid[])
+              AND status IS DISTINCT FROM 'rejected'
+              AND (coalesce(flags, 0) & %s) = 0
+            UNION ALL
+            SELECT f.id AS node_id, fm.root_id, fm.depth + 1
+            FROM ONLY fs.files f
+            JOIN folder_map fm ON f.parent_id = fm.node_id
+            WHERE fm.depth < 32
+              AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+        )
+        SELECT fm.root_id::text AS parent_id,
                count(*) FILTER (
-                   WHERE type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)
+                   WHERE f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false)
                )::int AS folders,
                count(*) FILTER (
-                   WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+                   WHERE NOT (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
                )::int AS files,
                coalesce(sum(
                    CASE
-                       WHEN NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
-                        AND (data->>'size') ~ '^[0-9]+$'
-                       THEN (data->>'size')::bigint
+                       WHEN NOT (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+                        AND (f.data->>'size') ~ '^[0-9]+$'
+                       THEN (f.data->>'size')::bigint
                        ELSE 0
                    END
                ), 0)::bigint AS bytes,
-               count(*) FILTER (WHERE type = 'session')::int AS sessions,
-               min(lower(span)) AS span_start,
-               max(coalesce(upper(span), lower(span))) AS span_end
-        FROM ONLY fs.files
-        WHERE parent_id = ANY(%s::uuid[])
-          AND status IS DISTINCT FROM 'rejected'
-          AND (coalesce(flags, 0) & %s) = 0
-        GROUP BY parent_id
+               count(*) FILTER (
+                   WHERE NOT (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+                     AND (f.data->>'size') ~ '^[0-9]+$'
+               )::int AS sized_files,
+               count(*) FILTER (WHERE f.type = 'session')::int AS sessions,
+               min(lower(f.span)) FILTER (WHERE """ + _valid_span_sql("lower(f.span)", "f.type") + """) AS span_start,
+               max(coalesce(upper(f.span), lower(f.span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(f.span), lower(f.span))", "f.type") + """) AS span_end
+        FROM folder_map fm
+        JOIN ONLY fs.files f ON f.parent_id = fm.node_id
+        WHERE f.status IS DISTINCT FROM 'rejected'
+          AND (coalesce(f.flags, 0) & %s) = 0
+        GROUP BY fm.root_id
         """,
-        (list(FOLDER_TYPES), list(FOLDER_TYPES), list(FOLDER_TYPES), list(parent_ids), OUT_OF_SIGHT_MASK),
+        (
+            list(folder_ids),
+            OUT_OF_SIGHT_MASK,
+            list(FOLDER_TYPES),
+            OUT_OF_SIGHT_MASK,
+            list(FOLDER_TYPES),
+            list(FOLDER_TYPES),
+            list(FOLDER_TYPES),
+            list(FOLDER_TYPES),
+            OUT_OF_SIGHT_MASK,
+        ),
     )
     return {
         str(r["parent_id"]): {
             "folders": int(r["folders"] or 0),
             "files": int(r["files"] or 0),
             "bytes": int(r["bytes"] or 0),
+            "sized_files": int(r["sized_files"] or 0),
             "sessions": int(r["sessions"] or 0),
             "span_start": r.get("span_start"),
             "span_end": r.get("span_end"),
@@ -602,7 +669,7 @@ def _location_entry_dict(
             "provider": "Google Drive",
         }
     sync_provider = str(sync_payload["provider"]) if sync_payload and sync_payload.get("provider") else None
-    span_obj = _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end"))
+    span_obj = _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end"), is_photo=True)
     root_folder = (
         {
             "id": lid,
@@ -671,11 +738,24 @@ def _file_row_to_entry(
     display_type = "video" if (rtype == "photo" and rkind.casefold() == "lrc_video") else rtype
     is_folder = rtype in FOLDER_TYPES or bool(data.get("is_folder"))
     uri = str(row.get("uri") or meta.get("uri") or "")
-    name = str(row.get("title") or PurePosixPath(unquote(urlsplit(uri).path)).name or fid)
-    span_lo = _iso_or_none(row.get("span_start"))
-    span_hi = _iso_or_none(row.get("span_end")) or span_lo
-    span_pair = [span_lo, span_hi] if span_lo and span_hi else None
+    uri_name = PurePosixPath(unquote(urlsplit(uri).path)).name if uri else ""
+    raw_title = str(row.get("title") or "").strip()
+    is_photo = rtype == "photo"
     gppu_meta: dict[str, Any] = {"type": display_type}
+    if not is_folder and rtype == "session" and uri_name:
+        name = uri_name
+        if raw_title and raw_title != uri_name:
+            gppu_meta["session_title"] = raw_title
+    else:
+        name = raw_title or uri_name or fid
+    row_span = _serialize_span(row.get("span_start"), row.get("span_end"), is_photo=is_photo)
+    agg_span = (
+        _serialize_span(child_agg.get("span_start"), child_agg.get("span_end"), is_photo=True)
+        if child_agg
+        else None
+    )
+    eff_span = agg_span or row_span
+    span_pair = [eff_span["lower"], eff_span["upper"]] if eff_span and eff_span.get("lower") and eff_span.get("upper") else None
     if rkind:
         gppu_meta["kind"] = rkind
     if span_pair:
@@ -703,6 +783,13 @@ def _file_row_to_entry(
 
     if is_folder:
         has_counts = child_agg is not None
+        file_count = int(child_agg["files"]) if has_counts else 0
+        folder_count = int(child_agg["folders"]) if has_counts else 0
+        bytes_val = int(child_agg["bytes"]) if has_counts else 0
+        sized_files = int(child_agg.get("sized_files", file_count)) if has_counts else 0
+        total_size: int | None = (
+            None if (file_count > 0 and bytes_val == 0 and sized_files == 0) else bytes_val
+        )
         return {
             "id": fid,
             "uid": fid,
@@ -714,13 +801,10 @@ def _file_row_to_entry(
             "container": "",
             "file_location_id": location_id,
             "folder_class_id": None,
-            "child_folder_count": int(child_agg["folders"]) if has_counts else 0,
-            "child_file_count": int(child_agg["files"]) if has_counts else 0,
-            "total_size": int(child_agg["bytes"]) if has_counts else 0,
-            "span": _serialize_span(
-                (child_agg or {}).get("span_start") or row.get("span_start"),
-                (child_agg or {}).get("span_end") or row.get("span_end"),
-            ),
+            "child_folder_count": folder_count,
+            "child_file_count": file_count,
+            "total_size": total_size,
+            "span": eff_span,
             "processing": False,
             "metadata": gppu_meta,
         }
@@ -740,8 +824,8 @@ def _file_row_to_entry(
         "file_size": size_int,
         "size": size_int,
         "file_location_id": location_id,
-        "modified_at": _iso_or_none(data.get("modified_at") or row.get("span_end") or row.get("updated")),
-        "span": _serialize_span(row.get("span_start"), row.get("span_end")),
+        "modified_at": _iso_or_none(data.get("modified_at") or (row_span["upper"] if row_span else None) or row.get("updated")),
+        "span": row_span,
         "metadata": gppu_meta,
     }
 
@@ -784,6 +868,323 @@ def _resolve_folder_row(con: Any, folder_id: str) -> dict[str, Any]:
     return row
 
 
+def _virtual_folder_entry(
+    *,
+    uri: str,
+    name: str,
+    inside: str,
+    location_id: str,
+    agg: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Synthesize a folder entry for an intermediate directory implied by flat-ingested URI descendants."""
+    files = int(agg.get("files") or 0)
+    folders = int(agg.get("folders") or 0)
+    bytes_val = int(agg.get("bytes") or 0)
+    sized_files = int(agg.get("sized_files", files))
+    total_size: int | None = None if (files > 0 and bytes_val == 0 and sized_files == 0) else bytes_val
+    span_obj = _serialize_span(agg.get("span_start"), agg.get("span_end"), is_photo=True)
+    span_pair = (
+        [span_obj["lower"], span_obj["upper"]]
+        if span_obj and span_obj.get("lower") and span_obj.get("upper")
+        else None
+    )
+    meta: dict[str, Any] = {"type": "folder"}
+    if span_pair:
+        meta["span"] = span_pair
+    return {
+        "id": uri,
+        "uid": uri,
+        "type": "folder",
+        "name": name,
+        "uri": uri,
+        "path": inside,
+        "inside": inside,
+        "container": "",
+        "file_location_id": location_id,
+        "folder_class_id": None,
+        "child_folder_count": folders,
+        "child_file_count": files,
+        "total_size": total_size,
+        "span": span_obj,
+        "processing": False,
+        "metadata": meta,
+    }
+
+
+def _merge_flat_agg_into_folder(entry: dict[str, Any], flat_agg: Mapping[str, Any]) -> None:
+    """Merge disjoint flat-ingested descendant counts, bytes, and span into an existing folder entry."""
+    flat_files = int(flat_agg.get("files") or 0)
+    flat_bytes = int(flat_agg.get("bytes") or 0)
+    flat_sized = int(flat_agg.get("sized_files", flat_files))
+    entry["child_file_count"] = int(entry.get("child_file_count") or 0) + flat_files
+    if flat_bytes > 0 or (flat_sized > 0 and entry.get("total_size") is None):
+        entry["total_size"] = int(entry.get("total_size") or 0) + flat_bytes
+    flat_span = _serialize_span(flat_agg.get("span_start"), flat_agg.get("span_end"), is_photo=True)
+    if flat_span:
+        cur = entry.get("span") if isinstance(entry.get("span"), Mapping) else None
+        lo_vals = [v for v in (cur.get("lower") if cur else None, flat_span.get("lower")) if v]
+        hi_vals = [v for v in (cur.get("upper") if cur else None, flat_span.get("upper")) if v]
+        merged_lo = min(lo_vals) if lo_vals else None
+        merged_hi = max(hi_vals) if hi_vals else None
+        if merged_lo or merged_hi:
+            entry["span"] = {"lower": merged_lo or merged_hi, "upper": merged_hi or merged_lo}
+            meta = dict(entry.get("metadata") or {})
+            meta["span"] = [entry["span"]["lower"], entry["span"]["upper"]]
+            entry["metadata"] = meta
+
+
+def _find_owner_location_for_uri(
+    locs: Sequence[Mapping[str, Any]],
+    synced_map: Mapping[str, Mapping[str, Any]],
+    target_uri: str,
+) -> tuple[str, str] | None:
+    """Find the deepest Location whose URI (or `synced_to` URI) is a strict prefix of `target_uri`."""
+    norm_target = target_uri.rstrip("/")
+    low_target = norm_target.casefold()
+    best: tuple[int, str, str] | None = None
+    for loc in locs:
+        lid = str(loc["id"])
+        candidates = [str(loc.get("uri") or "").rstrip("/")]
+        sinfo = synced_map.get(lid)
+        if sinfo and sinfo.get("uri"):
+            candidates.append(str(sinfo["uri"]).rstrip("/"))
+        for cand in candidates:
+            if not cand:
+                continue
+            low_cand = cand.casefold()
+            if low_target.startswith(low_cand + "/") and (best is None or len(cand) > best[0]):
+                best = (len(cand), lid, cand)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _flat_rollup_query(
+    con: Any,
+    parent_prefixes: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Aggregate flat-ingested nested rows (`'/' in rel`) grouped by first path segment under `(parent_id, prefix)` pairs."""
+    if not parent_prefixes:
+        return []
+    values_sql = ", ".join("(%s::uuid, %s::text)" for _ in parent_prefixes)
+    params: list[Any] = []
+    for pid, pref in parent_prefixes:
+        params.extend((pid, pref.rstrip("/")))
+    params.extend((
+        OUT_OF_SIGHT_MASK,
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+    ))
+    return _exec_rows(
+        con,
+        f"""
+        WITH bases(pid, prefix) AS (VALUES {values_sql}),
+        rel_rows AS (
+            SELECT f.type, f.data, lower(f.span) AS span_start, upper(f.span) AS span_end,
+                   substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
+            FROM ONLY fs.files f
+            JOIN bases b ON f.parent_id = b.pid
+            WHERE f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+              AND f.meta->>'uri' IS NOT NULL
+              AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
+        )
+        SELECT split_part(rel, '/', 1) AS seg,
+               count(DISTINCT CASE
+                   WHEN position('/' IN substring(rel FROM position('/' IN rel) + 1)) > 0
+                   THEN split_part(rel, '/', 2)
+               END)::int
+               + count(*) FILTER (
+                   WHERE position('/' IN substring(rel FROM position('/' IN rel) + 1)) = 0
+                     AND (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+               )::int AS folders,
+               count(*) FILTER (
+                   WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+               )::int AS files,
+               coalesce(sum(
+                   CASE
+                       WHEN NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+                        AND (data->>'size') ~ '^[0-9]+$'
+                       THEN (data->>'size')::bigint
+                       ELSE 0
+                   END
+               ), 0)::bigint AS bytes,
+               count(*) FILTER (
+                   WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+                     AND (data->>'size') ~ '^[0-9]+$'
+               )::int AS sized_files,
+               min(span_start) FILTER (WHERE {_valid_span_sql("span_start", "type")}) AS span_start,
+               max(coalesce(span_end, span_start)) FILTER (WHERE {_valid_span_sql("coalesce(span_end, span_start)", "type")}) AS span_end
+        FROM rel_rows
+        WHERE position('/' IN rel) > 0
+        GROUP BY split_part(rel, '/', 1)
+        ORDER BY seg ASC
+        """,
+        params,
+    )
+
+
+def _flat_direct_files_query(
+    con: Any,
+    parent_prefixes: Sequence[tuple[str, str]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Return flat-ingested direct leaf rows (`'/' not in rel`) immediately under `(parent_id, prefix)` pairs."""
+    if not parent_prefixes:
+        return []
+    values_sql = ", ".join("(%s::uuid, %s::text)" for _ in parent_prefixes)
+    params: list[Any] = []
+    for pid, pref in parent_prefixes:
+        params.extend((pid, pref.rstrip("/")))
+    params.extend((OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
+    return _exec_rows(
+        con,
+        f"""
+        WITH bases(pid, prefix) AS (VALUES {values_sql}),
+        rel_rows AS (
+            SELECT f.id::text AS id, f.parent_id::text AS parent_id, f.type, f.kind, f.title,
+                   f.meta->>'uri' AS uri, lower(f.span) AS span_start, upper(f.span) AS span_end,
+                   f.data, f.meta, f.updated,
+                   substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
+            FROM ONLY fs.files f
+            JOIN bases b ON f.parent_id = b.pid
+            WHERE f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+              AND f.meta->>'uri' IS NOT NULL
+              AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
+        )
+        SELECT id, parent_id, type, kind, title, uri, span_start, span_end, data, meta, updated
+        FROM rel_rows
+        WHERE rel <> '' AND position('/' IN rel) = 0
+        ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
+                 rel ASC, id ASC
+        LIMIT %s
+        """,
+        params,
+    )
+
+
+def _flat_prefix_summary(
+    con: Any,
+    parent_prefixes: Sequence[tuple[str, str]],
+) -> dict[str, Any] | None:
+    """Aggregate total files, subfolders, bytes, and valid span across all flat rows under `(parent_id, prefix)`."""
+    if not parent_prefixes:
+        return None
+    values_sql = ", ".join("(%s::uuid, %s::text)" for _ in parent_prefixes)
+    params: list[Any] = []
+    for pid, pref in parent_prefixes:
+        params.extend((pid, pref.rstrip("/")))
+    params.extend((
+        OUT_OF_SIGHT_MASK,
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+        list(FOLDER_TYPES),
+    ))
+    row = _exec_one(
+        con,
+        f"""
+        WITH bases(pid, prefix) AS (VALUES {values_sql}),
+        rel_rows AS (
+            SELECT f.type, f.data, lower(f.span) AS span_start, upper(f.span) AS span_end,
+                   substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
+            FROM ONLY fs.files f
+            JOIN bases b ON f.parent_id = b.pid
+            WHERE f.status IS DISTINCT FROM 'rejected'
+              AND (coalesce(f.flags, 0) & %s) = 0
+              AND f.meta->>'uri' IS NOT NULL
+              AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
+        )
+        SELECT count(*)::int AS total_rows,
+               count(DISTINCT CASE WHEN position('/' IN rel) > 0 THEN split_part(rel, '/', 1) END)::int
+               + count(*) FILTER (
+                   WHERE position('/' IN rel) = 0
+                     AND (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+               )::int AS folders,
+               count(*) FILTER (
+                   WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+               )::int AS files,
+               coalesce(sum(
+                   CASE
+                       WHEN NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+                        AND (data->>'size') ~ '^[0-9]+$'
+                       THEN (data->>'size')::bigint
+                       ELSE 0
+                   END
+               ), 0)::bigint AS bytes,
+               count(*) FILTER (
+                   WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
+                     AND (data->>'size') ~ '^[0-9]+$'
+               )::int AS sized_files,
+               min(span_start) FILTER (WHERE {_valid_span_sql("span_start", "type")}) AS span_start,
+               max(coalesce(span_end, span_start)) FILTER (WHERE {_valid_span_sql("coalesce(span_end, span_start)", "type")}) AS span_end
+        FROM rel_rows
+        """,
+        params,
+    )
+    if not row or int(row.get("total_rows") or 0) == 0:
+        return None
+    return {
+        "folders": int(row.get("folders") or 0),
+        "files": int(row.get("files") or 0),
+        "bytes": int(row.get("bytes") or 0),
+        "sized_files": int(row.get("sized_files") or 0),
+        "span_start": row.get("span_start"),
+        "span_end": row.get("span_end"),
+    }
+
+
+def _flat_parent_prefixes_for_folder(
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    synced_map: Mapping[str, Mapping[str, Any]],
+    owner_loc_id: str,
+    folder_uri: str,
+) -> list[tuple[str, str]]:
+    """Build `(parent_location_id, folder_prefix)` pairs across a location and its synced counterpart(s)."""
+    clean_uri = folder_uri.rstrip("/")
+    if not clean_uri or not owner_loc_id:
+        return []
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(pid: str, pref: str) -> None:
+        key = (pid, pref.rstrip("/"))
+        if pid and pref and key not in seen:
+            seen.add(key)
+            pairs.append(key)
+
+    _add(owner_loc_id, clean_uri)
+    owner_row = loc_by_id.get(owner_loc_id)
+    owner_uri = str(owner_row.get("uri") or "").rstrip("/") if owner_row else ""
+    rel: str | None = None
+    if owner_uri and clean_uri.casefold().startswith(owner_uri.casefold() + "/"):
+        rel = clean_uri[len(owner_uri) + 1:]
+
+    # Forward synced_to (local -> remote)
+    sinfo = synced_map.get(owner_loc_id)
+    if sinfo and sinfo.get("id") and sinfo["id"] in loc_by_id:
+        sid = str(sinfo["id"])
+        s_uri = str(sinfo.get("uri") or loc_by_id[sid].get("uri") or "").rstrip("/")
+        if rel is not None and s_uri:
+            _add(sid, f"{s_uri}/{rel}")
+        else:
+            _add(sid, clean_uri)
+
+    # Reverse synced_to (remote -> local, e.g., Projects folder came from s1 while flat sessions live under D:/Projects)
+    for from_id, info in synced_map.items():
+        if str(info.get("id") or "") == owner_loc_id and from_id in loc_by_id:
+            from_uri = str(loc_by_id[from_id].get("uri") or "").rstrip("/")
+            if rel is not None and from_uri:
+                _add(from_id, f"{from_uri}/{rel}")
+            else:
+                _add(from_id, clean_uri)
+    return pairs
+
+
 def fileindexer_children(
     con: Any,
     *,
@@ -803,42 +1204,136 @@ def fileindexer_children(
         children_of[r.get("parent_id")].append(r)
 
     if folder:
-        frow = _resolve_folder_row(con, folder)
+        norm_folder = str(folder).strip().rstrip("/")
+        # If `folder` points directly at a Location URI (e.g., expanding E:/Photos -> Photos), delegate cleanly.
+        if not _is_uuid(norm_folder) and "://" in norm_folder:
+            low_f = norm_folder.casefold()
+            matched_loc = next(
+                (str(r["id"]) for r in locs if str(r.get("uri") or "").rstrip("/").casefold() == low_f),
+                None,
+            )
+            if matched_loc is not None:
+                return fileindexer_children(con, location=matched_loc, view=view, host=host, limit=limit)
+
+        try:
+            frow = _resolve_folder_row(con, folder)
+        except LookupError:
+            if "://" not in norm_folder:
+                raise
+            owner_match = _find_owner_location_for_uri(locs, synced_map, norm_folder)
+            if owner_match is None:
+                raise
+            owner_loc_id, owner_prefix = owner_match
+            parent_prefixes = _flat_parent_prefixes_for_folder(loc_by_id, synced_map, owner_loc_id, norm_folder)
+            rollups = _flat_rollup_query(con, parent_prefixes)
+            leaf_rows = _flat_direct_files_query(con, parent_prefixes, limit=limit)
+            rel_base = norm_folder[len(owner_prefix) + 1:] if norm_folder.casefold().startswith(owner_prefix.casefold() + "/") else ""
+            entries: list[dict[str, Any]] = []
+            for rr in rollups:
+                seg = str(rr["seg"])
+                child_uri = f"{norm_folder}/{seg}"
+                child_inside = f"{rel_base}/{seg}" if rel_base else seg
+                entries.append(_virtual_folder_entry(uri=child_uri, name=seg, inside=child_inside, location_id=owner_loc_id, agg=rr))
+            seen_leaf: set[str] = set()
+            for lr in leaf_rows:
+                l_uri = str(lr.get("uri") or "").rstrip("/").casefold()
+                if l_uri and l_uri in seen_leaf:
+                    continue
+                if l_uri:
+                    seen_leaf.add(l_uri)
+                entries.append(_file_row_to_entry(lr, location_id=owner_loc_id))
+            return entries
+
         fid = str(frow["id"])
         owner_loc = _owner_location_id(con, loc_by_id, frow.get("parent_id"))
+        frow_uri = str(frow.get("uri") or "").rstrip("/")
 
-        frows = _exec_rows(
-            con,
-            """
-            SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
-                   meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
-                   data, meta, updated
-            FROM ONLY fs.files
-            WHERE parent_id = %s::uuid
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
-            ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
-                     title ASC, id ASC
-            LIMIT %s
-            """,
-            (fid, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
-        )
+        if frow_uri:
+            frows = _exec_rows(
+                con,
+                """
+                SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
+                       meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
+                       data, meta, updated
+                FROM ONLY fs.files
+                WHERE parent_id = %s::uuid
+                  AND status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(flags, 0) & %s) = 0
+                  AND (
+                      meta->>'uri' IS NULL
+                      OR left(lower(meta->>'uri'), length(%s) + 1) <> lower(%s) || '/'
+                      OR position('/' IN substring(meta->>'uri' FROM length(%s) + 2)) = 0
+                  )
+                ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
+                         title ASC, id ASC
+                LIMIT %s
+                """,
+                (fid, OUT_OF_SIGHT_MASK, frow_uri, frow_uri, frow_uri, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+            )
+        else:
+            frows = _exec_rows(
+                con,
+                """
+                SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
+                       meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
+                       data, meta, updated
+                FROM ONLY fs.files
+                WHERE parent_id = %s::uuid
+                  AND status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(flags, 0) & %s) = 0
+                ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
+                         title ASC, id ASC
+                LIMIT %s
+                """,
+                (fid, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+            )
         sub_folder_ids = [
             str(r["id"])
             for r in frows
             if str(r.get("type") or "") in FOLDER_TYPES or bool((r.get("data") or {}).get("is_folder"))
         ]
-        aggs = _direct_children_agg(con, sub_folder_ids)
-        return [
+        aggs = _subtree_folder_aggs(con, sub_folder_ids)
+        entries = [
             _file_row_to_entry(r, location_id=owner_loc or fid, child_agg=aggs.get(str(r["id"])))
             for r in frows
         ]
+        # Merge any flat-ingested rows under this folder's URI prefix (e.g., sessions under D:/Work/09 or D:/Projects/10)
+        if frow_uri and owner_loc:
+            parent_prefixes = _flat_parent_prefixes_for_folder(loc_by_id, synced_map, owner_loc, frow_uri)
+            rollups = _flat_rollup_query(con, parent_prefixes)
+            leaf_rows = _flat_direct_files_query(con, parent_prefixes, limit=limit)
+            existing_folders = {
+                str(e["name"]).casefold(): e for e in entries if e["type"] == "folder"
+            }
+            existing_files = {
+                str(e["name"]).casefold() for e in entries if e["type"] == "file"
+            }
+            rel_base = str(frow.get("data", {}).get("rel_path") or "")
+            for rr in rollups:
+                seg = str(rr["seg"])
+                ex = existing_folders.get(seg.casefold())
+                if ex is not None:
+                    _merge_flat_agg_into_folder(ex, rr)
+                else:
+                    child_uri = f"{frow_uri}/{seg}"
+                    child_inside = f"{rel_base}/{seg}" if rel_base else seg
+                    vf = _virtual_folder_entry(uri=child_uri, name=seg, inside=child_inside, location_id=owner_loc, agg=rr)
+                    entries.append(vf)
+                    existing_folders[seg.casefold()] = vf
+            for lr in leaf_rows:
+                fe = _file_row_to_entry(lr, location_id=owner_loc)
+                if str(fe["name"]).casefold() not in existing_files:
+                    entries.append(fe)
+                    existing_files.add(str(fe["name"]).casefold())
+        return entries
 
     if location:
         loc_id = _resolve_location_id(loc_by_id, location)
+        loc_row = loc_by_id[loc_id]
+        loc_uri = str(loc_row.get("uri") or "").rstrip("/")
         child_locs = children_of.get(loc_id, [])
         loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs], synced_map)
-        entries: list[dict[str, Any]] = [
+        entries = [
             _location_entry_dict(
                 r,
                 has_children=bool(children_of.get(str(r["id"]))),
@@ -856,39 +1351,83 @@ def fileindexer_children(
         }
         sync_target = synced_map.get(loc_id)
         sync_target_id = str(sync_target["id"]) if sync_target and sync_target.get("id") in loc_by_id else None
-        parent_query_ids = [loc_id] + ([sync_target_id] if sync_target_id and sync_target_id != loc_id else [])
+        sync_target_uri = (
+            str(sync_target.get("uri") or loc_by_id[sync_target_id].get("uri") or "").rstrip("/")
+            if sync_target_id
+            else ""
+        )
+        parent_prefixes: list[tuple[str, str]] = [(loc_id, loc_uri)]
+        if sync_target_id and sync_target_id != loc_id:
+            parent_prefixes.append((sync_target_id, sync_target_uri))
+
+        values_sql = ", ".join("(%s::uuid, %s::text)" for _ in parent_prefixes)
+        direct_params: list[Any] = []
+        for pid, pref in parent_prefixes:
+            direct_params.extend((pid, pref))
+        direct_params.extend((OUT_OF_SIGHT_MASK, loc_id, list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
+
         frows = _exec_rows(
             con,
-            """
-            SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
-                   meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
-                   data, meta, updated
-            FROM ONLY fs.files
-            WHERE parent_id = ANY(%s::uuid[])
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
-            ORDER BY (parent_id = %s::uuid) DESC,
+            f"""
+            WITH bases(pid, prefix) AS (VALUES {values_sql}),
+            rel_rows AS (
+                SELECT f.id::text AS id, f.parent_id::text AS parent_id, f.type, f.kind, f.title,
+                       f.meta->>'uri' AS uri, lower(f.span) AS span_start, upper(f.span) AS span_end,
+                       f.data, f.meta, f.updated,
+                       CASE
+                           WHEN b.prefix <> '' AND f.meta->>'uri' IS NOT NULL
+                            AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
+                           THEN substring(f.meta->>'uri' FROM length(b.prefix) + 2)
+                           ELSE NULL
+                       END AS rel
+                FROM ONLY fs.files f
+                JOIN bases b ON f.parent_id = b.pid
+                WHERE f.status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(f.flags, 0) & %s) = 0
+            )
+            SELECT id, parent_id, type, kind, title, uri, span_start, span_end, data, meta, updated
+            FROM rel_rows
+            WHERE rel IS NULL OR position('/' IN rel) = 0
+            ORDER BY (parent_id = %s) DESC,
                      (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
                      title ASC, id ASC
             LIMIT %s
             """,
-            (parent_query_ids, OUT_OF_SIGHT_MASK, loc_id, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+            direct_params,
         )
-        # Prefer canonical synced target rows when both local & remote hold the same name (deduplicate by kind+name)
+
+        # Compute recursive subtree aggregates for ALL candidate direct folders BEFORE deduplicating
+        # local vs synced rows so the richer folder subtree always wins (e.g., D:/Work vs sparse s1).
+        candidate_folder_ids = [
+            str(r["id"])
+            for r in frows
+            if str(r.get("type") or "") in FOLDER_TYPES or bool((r.get("data") or {}).get("is_folder"))
+        ]
+        sub_aggs = _subtree_folder_aggs(con, candidate_folder_ids)
+
+        def _row_rank(r: Mapping[str, Any]) -> tuple[int, int, int, int]:
+            agg = sub_aggs.get(str(r["id"])) or {}
+            return (
+                int(agg.get("files") or 0),
+                int(agg.get("bytes") or 0),
+                int(agg.get("folders") or 0),
+                1 if (sync_target_id and str(r.get("parent_id")) == sync_target_id) else 0,
+            )
+
+        ordered_frows = sorted(frows, key=_row_rank, reverse=True)
         seen_keys: set[tuple[bool, str]] = set()
         filtered: list[dict[str, Any]] = []
-        # Sort so canonical target rows win over stale local duplicates when synced
-        ordered_frows = (
-            sorted(frows, key=lambda r: (str(r.get("parent_id")) != sync_target_id, str(r.get("title") or "").casefold()))
-            if sync_target_id
-            else frows
-        )
         for r in ordered_frows:
             r_uri = str(r.get("uri") or "").rstrip("/").casefold()
             if r_uri in loc_uris:
                 continue
             r_is_dir = str(r.get("type") or "") in FOLDER_TYPES or bool((r.get("data") or {}).get("is_folder"))
-            r_name = str(r.get("title") or PurePosixPath(unquote(urlsplit(str(r.get("uri") or "")).path)).name or r["id"]).casefold()
+            uri_tail = PurePosixPath(unquote(urlsplit(str(r.get("uri") or "")).path)).name
+            r_name = (
+                uri_tail
+                if (not r_is_dir and str(r.get("type") or "") == "session" and uri_tail)
+                else str(r.get("title") or uri_tail or r["id"])
+            ).casefold()
             if r_is_dir and r_name in child_loc_names:
                 continue
             k = (r_is_dir, r_name)
@@ -896,16 +1435,32 @@ def fileindexer_children(
                 continue
             seen_keys.add(k)
             filtered.append(r)
-        sub_folder_ids = [
-            str(r["id"])
-            for r in filtered
-            if str(r.get("type") or "") in FOLDER_TYPES or bool((r.get("data") or {}).get("is_folder"))
-        ]
-        sub_aggs = _direct_children_agg(con, sub_folder_ids)
-        entries.extend(
-            _file_row_to_entry(r, location_id=loc_id, child_agg=sub_aggs.get(str(r["id"])))
-            for r in filtered
-        )
+
+        folder_entries_by_name: dict[str, dict[str, Any]] = {}
+        for r in filtered:
+            ent = _file_row_to_entry(r, location_id=loc_id, child_agg=sub_aggs.get(str(r["id"])))
+            entries.append(ent)
+            if ent["type"] == "folder":
+                folder_entries_by_name[str(ent["name"]).casefold()] = ent
+
+        # Roll up flat-ingested nested descendants (`'/' in rel`) into real or virtual immediate subfolders
+        non_empty_prefixes = [(pid, pref) for pid, pref in parent_prefixes if pref]
+        rollups = _flat_rollup_query(con, non_empty_prefixes)
+        for rr in rollups:
+            seg = str(rr["seg"])
+            seg_fold = seg.casefold()
+            if seg_fold in child_loc_names:
+                continue
+            existing = folder_entries_by_name.get(seg_fold)
+            if existing is not None:
+                _merge_flat_agg_into_folder(existing, rr)
+            else:
+                child_uri = f"{loc_uri}/{seg}" if loc_uri else seg
+                if child_uri.rstrip("/").casefold() in loc_uris:
+                    continue
+                vf = _virtual_folder_entry(uri=child_uri, name=seg, inside=seg, location_id=loc_id, agg=rr)
+                entries.append(vf)
+                folder_entries_by_name[seg_fold] = vf
         return entries
 
     # Root level: either this host's child locations (`view='host'`) or all top-level catalog roots (`view='catalog'`)
@@ -974,7 +1529,11 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
               AND f.status IS DISTINCT FROM 'rejected'
               AND (coalesce(f.flags, 0) & %s) = 0
         )
-        SELECT coalesce(f.type, 'file') AS kind, count(*)::int AS cnt
+        SELECT CASE
+                   WHEN f.type = 'photo' AND lower(coalesce(f.kind, '')) = 'lrc_video' THEN 'video'
+                   ELSE coalesce(f.type, 'file')
+               END AS kind,
+               count(*)::int AS cnt
         FROM folder_map fm
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
         WHERE f.status IS DISTINCT FROM 'rejected'
@@ -993,7 +1552,8 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
         synced=synced_map.get(lid),
     )
     entry["details"] = {
-        "span": _serialize_span(agg_summary["span_start"], agg_summary["span_end"]),
+        "location_name": entry["name"],
+        "span": _serialize_span(agg_summary["span_start"], agg_summary["span_end"], is_photo=True),
         "folder_count": agg_summary["folders"],
         "file_count": agg_summary["files"],
         "total_size": agg_summary["bytes"],
@@ -1007,18 +1567,60 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
 
 
 def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
-    """Return one folder entry with direct child counts and resolved owning `file_location_id` from `d26.fs.files`."""
+    """Return one folder entry (real or virtual flat-URI) with recursive subtree counts and owning `file_location_id`."""
     locs = _load_locations_rows(con)
     loc_by_id = {str(r["id"]): r for r in locs}
-    frow = _resolve_folder_row(con, folder_id)
+    synced_map = _load_synced_links(con)
+    norm_id = str(folder_id or "").strip().rstrip("/")
+    try:
+        frow = _resolve_folder_row(con, folder_id)
+    except LookupError:
+        if "://" not in norm_id:
+            raise
+        low_id = norm_id.casefold()
+        matched_loc = next(
+            (r for r in locs if str(r.get("uri") or "").rstrip("/").casefold() == low_id),
+            None,
+        )
+        if matched_loc is not None:
+            lid = str(matched_loc["id"])
+            agg = _subtree_location_aggs(con, loc_by_id, [lid], synced_map).get(lid) or {
+                "folders": 0, "files": 0, "bytes": 0, "span_start": None, "span_end": None,
+            }
+            return _virtual_folder_entry(
+                uri=str(matched_loc.get("uri") or norm_id).rstrip("/"),
+                name=str(matched_loc.get("title") or PurePosixPath(unquote(urlsplit(norm_id).path)).name or lid),
+                inside="",
+                location_id=lid,
+                agg=agg,
+            )
+        owner_match = _find_owner_location_for_uri(locs, synced_map, norm_id)
+        if owner_match is None:
+            raise
+        owner_loc_id, owner_prefix = owner_match
+        parent_prefixes = _flat_parent_prefixes_for_folder(loc_by_id, synced_map, owner_loc_id, norm_id)
+        summary = _flat_prefix_summary(con, parent_prefixes)
+        if summary is None:
+            raise
+        rel = norm_id[len(owner_prefix) + 1:] if norm_id.casefold().startswith(owner_prefix.casefold() + "/") else ""
+        name = PurePosixPath(unquote(urlsplit(norm_id).path)).name or rel or norm_id
+        return _virtual_folder_entry(uri=norm_id, name=name, inside=rel, location_id=owner_loc_id, agg=summary)
+
     fid = str(frow["id"])
     owner_loc = _owner_location_id(con, loc_by_id, frow.get("parent_id"))
-    aggs = _direct_children_agg(con, [fid])
-    return _file_row_to_entry(
+    aggs = _subtree_folder_aggs(con, [fid])
+    entry = _file_row_to_entry(
         frow,
         location_id=owner_loc or str(frow.get("parent_id") or fid),
         child_agg=aggs.get(fid),
     )
+    frow_uri = str(frow.get("uri") or "").rstrip("/")
+    if entry["type"] == "folder" and frow_uri and owner_loc:
+        parent_prefixes = _flat_parent_prefixes_for_folder(loc_by_id, synced_map, owner_loc, frow_uri)
+        flat_summary = _flat_prefix_summary(con, parent_prefixes)
+        if flat_summary is not None:
+            _merge_flat_agg_into_folder(entry, flat_summary)
+    return entry
 
 
 def register_fileindexer_routes(
