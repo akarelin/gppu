@@ -67,6 +67,7 @@ class Shard:
     LD_NODES = 0x0001
     LD_ENTITIES = 0x0002
     LD_WORK = 0x0003
+    LD_RULES = 0x0004
     LD_INSTANCES = 0x000A
     LD_LINKS = 0x0010
     LD_EVENTS = 0x0020
