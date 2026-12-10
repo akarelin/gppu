@@ -499,6 +499,17 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         return None
       return cached.read_bytes(), cached.stat().st_mtime
 
+  def index_version(self, folder: str | Path) -> tuple[Any, ...] | None:
+    """Cheap opaque version token for a cached/in-memory index (`total_changes` or file signature) to detect writes."""
+    with self._lock:
+      key = self._key(folder)
+      if key in self._memory:
+        return ('memory', self._memory[key].total_changes)
+      cached = self.cached_index_path(key)
+      if cached is not None:
+        return ('cached', _signature(str(cached)))
+      return None
+
   def _cache_file(self, folder: str) -> Path:
     """Where the cache keeps a folder's index."""
     return CACHE / 'gppufs' / re.sub(r'[:/\\]+', '_', self._database_path(folder)).strip('_')
@@ -1064,11 +1075,13 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         self._identify_members(archive)
 
   def _identify_members(self, key: str, *, replace: bool = False,
+                        base_metadata: dict | None = None,
                         cancel_check: Callable[[], bool] | None = None,
                         on_progress: Callable[[int], None] | None = None) -> None:
     """Identify an archive's members strictly from its header listing without reading or unpacking any member bytes.
     Computes listing-only content recognition (`archive_content`) and stores it on the archive row."""
-    metadata = json.loads(json.dumps(self._stored(key)[0], default=_metadata_text))
+    source_meta = base_metadata if base_metadata is not None else self._stored(key)[0]
+    metadata = json.loads(json.dumps(source_meta, default=_metadata_text))
     rows: dict[str, tuple[dict, list | None]] = {key: (metadata, [])}
     members: dict[str, list[dict]] = {key: []}
 
@@ -1088,12 +1101,18 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       rec_data = metadata['gppu'].setdefault('record', {}).setdefault('data', {})
       rec_data['archive_format'] = listing.archive_format
       rec_data['archive_indexed'] = True
+      rec_data['archive_index_source'] = 'gppufs'
       rec_data['members_files'] = listing.files_count
       rec_data['members_folders'] = listing.folders_count
       rec_data['members_bytes'] = listing.uncompressed_bytes
+      rec_data['nested_archives'] = listing.nested_archives_count
+      metadata['gppu']['archive_format'] = listing.archive_format
+      metadata['gppu']['archive_indexed'] = True
+      metadata['gppu']['archive_index_source'] = 'gppufs'
       metadata['gppu']['members_files'] = listing.files_count
       metadata['gppu']['members_folders'] = listing.folders_count
       metadata['gppu']['members_bytes'] = listing.uncompressed_bytes
+      metadata['gppu']['nested_archives'] = listing.nested_archives_count
       if listing.content is not None:
         content_dict = listing.content.to_dict()
         rec_data['archive_content'] = content_dict
@@ -1124,24 +1143,50 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         native = self._inventory(fs, source)
       file_paths: list[str] = []
       dir_paths: list[str] = []
+      uncompressed_bytes = 0
+      nested_archives = 0
       for name in sorted(native, key=lambda name: (native[name]['type'] != 'directory', name.casefold())):
         relative = PurePosixPath(name).relative_to(PurePosixPath(source)).as_posix() if source else name
         if relative in ('', '.') or self._index_name.fullmatch(PurePosixPath(name).name):
           continue
         item = native[name]
-        (dir_paths if item['type'] == 'directory' else file_paths).append(relative)
+        is_dir = item['type'] == 'directory'
+        if is_dir:
+          dir_paths.append(relative)
+        else:
+          file_paths.append(relative)
+          uncompressed_bytes += int(item.get('size') or 0)
+          if archives.is_archive_name(PurePosixPath(name).name):
+            nested_archives += 1
         address = self._member_address(key, relative)
-        record = _probe_name(PurePosixPath(name).name, item['type'] == 'directory', item.get('size'))
-        if self._unindexed(record, item['type'] == 'directory'):
+        record = _probe_name(PurePosixPath(name).name, is_dir, item.get('size'))
+        if self._unindexed(record, is_dir):
           continue
         rows[address] = self._row(address, item, record, Path(PurePosixPath(name).name)), \
-          [] if item['type'] == 'directory' else None
+          [] if is_dir else None
         parent = self._member_address(key, PurePosixPath(relative).parent.as_posix())
         members.setdefault(parent, []).append({'path': address, 'type': item['type'], 'ino': None})
       content_dict = recognize_archive_listing(
         file_paths, archive_name=PurePosixPath(key).name, dir_paths=dir_paths
       ).to_dict()
-      metadata['gppu'].setdefault('record', {}).setdefault('data', {})['archive_content'] = content_dict
+      fmt = archives.detect_archive_format(PurePosixPath(key).name)
+      rec_data = metadata['gppu'].setdefault('record', {}).setdefault('data', {})
+      if fmt:
+        rec_data['archive_format'] = fmt
+        metadata['gppu']['archive_format'] = fmt
+      rec_data['archive_indexed'] = True
+      rec_data['archive_index_source'] = 'gppufs'
+      rec_data['members_files'] = len(file_paths)
+      rec_data['members_folders'] = len(dir_paths)
+      rec_data['members_bytes'] = uncompressed_bytes
+      rec_data['nested_archives'] = nested_archives
+      rec_data['archive_content'] = content_dict
+      metadata['gppu']['archive_indexed'] = True
+      metadata['gppu']['archive_index_source'] = 'gppufs'
+      metadata['gppu']['members_files'] = len(file_paths)
+      metadata['gppu']['members_folders'] = len(dir_paths)
+      metadata['gppu']['members_bytes'] = uncompressed_bytes
+      metadata['gppu']['nested_archives'] = nested_archives
       metadata['gppu']['archive_content'] = content_dict
 
     for address, listing_children in members.items():
@@ -1156,29 +1201,43 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
                     on_progress: Callable[[int], None] | None = None) -> list[dict]:
     """Index an archive strictly from its header listing (zero extraction, no size or member cap) and return its
     immediate child rows. Re-reads headers when the archive has not been listed yet, changed on disk, lacks
-    `archive_content` recognition, or `force=True`."""
+    `archive_content` recognition, or `force=True`. Leaves existing index state untouched if cancelled or unreadable."""
     with self._lock:
       key = self._key(path)
       prev = self._stored(key)
+      is_local_file = (
+        isinstance(self.fs, LocalFileSystem)
+        and self._archive_parent(key) is None
+        and os.path.isfile(self._path(key))
+      )
       needs_index = force or prev is None or prev[1] is None
       if not needs_index:
         row = prev[0]
         rec_data = (row.get('gppu', {}).get('record') or {}).get('data') or {}
         if 'archive_content' not in rec_data:
           needs_index = True
-        elif isinstance(self.fs, LocalFileSystem) and self._archive_parent(key) is None and os.path.isfile(self._path(key)):
+        elif is_local_file:
           stat = os.stat(self._path(key), follow_symlinks=False)
           if (row.get('mtime'), row.get('size')) != (stat.st_mtime, stat.st_size):
             needs_index = True
-      if prev is None:
-        self._entry(path, refresh=False, _enrich=False)
-      elif needs_index and isinstance(self.fs, LocalFileSystem) and self._archive_parent(key) is None and os.path.isfile(self._path(key)):
+      base_metadata: dict | None = None
+      if needs_index and is_local_file:
         item = self.fs.info(self._path(key))
         record = handlers.probe(Path(self._path(key)))
-        fresh = self._row(key, item, record, Path(self._path(key)), id=prev[0]['gppu'].get('id'))
-        self._store(key, {key: (fresh, None)}, prev[1] or [], update_root=True)
+        base_metadata = self._row(
+          key, item, record, Path(self._path(key)),
+          id=prev[0]['gppu'].get('id') if prev is not None else None,
+        )
+      elif prev is None:
+        self._entry(path, refresh=False, _enrich=False)
       if needs_index:
-        self._identify_members(key, replace=True, cancel_check=cancel_check, on_progress=on_progress)
+        self._identify_members(
+          key,
+          replace=True,
+          base_metadata=base_metadata,
+          cancel_check=cancel_check,
+          on_progress=on_progress,
+        )
       return self._listing(path, detail=True, recurse=False, refresh=False, live=False)
 
   def _parse(self, key: str, local: Path) -> None:

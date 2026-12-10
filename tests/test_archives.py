@@ -610,3 +610,34 @@ def test_list_archive_supports_cooperative_cancel_and_progress(tmp_path: Path):
 
     with pytest.raises(ArchiveCancelledError):
         list_archive(zip_path, expand_nested=False, cancel_check=lambda: True)
+
+    # Mid-stream cancellation on a compressed tar containing a multi-MB single member
+    import io, tarfile
+
+    tgz_path = tmp_path / "big_member.tar.gz"
+    with tarfile.open(tgz_path, "w:gz") as tf:
+        payload = bytes(range(256)) * (16 * 1024)  # 4 MiB incompressible-ish / multi-block member
+        ti = tarfile.TarInfo("huge/blob.bin")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+        ti2 = tarfile.TarInfo("huge/after.txt")
+        ti2.size = 4
+        tf.addfile(ti2, io.BytesIO(b"tail"))
+
+    tar_calls = 0
+
+    def cancel_mid_tar() -> bool:
+        nonlocal tar_calls
+        tar_calls += 1
+        return tar_calls > 1
+
+    with pytest.raises(ArchiveCancelledError):
+        list_archive(tgz_path, expand_nested=False, cancel_check=cancel_mid_tar)
+
+    # Truncated RAR raises ArchiveError (not raw EOFError)
+    from gppu.fs.archives import ArchiveError
+
+    trunc_rar = tmp_path / "truncated.rar"
+    trunc_rar.write_bytes(b"Rar!\x1a\x07\x01\x00\x00\x00\x00\x00\x20\x01\x00")
+    with pytest.raises(ArchiveError):
+        list_archive(trunc_rar, expand_nested=False)

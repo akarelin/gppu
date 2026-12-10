@@ -89,6 +89,70 @@ class ArchiveCancelledError(ArchiveError):
 
 
 _PROGRESS_STRIDE: int = 250
+_CANCEL_CHECK_BYTES: int = 262_144
+
+
+class _CancellableStream:
+    """Thin binary stream wrapper that checks `cancel_check` during sequential reads (e.g. compressed tar)."""
+
+    def __init__(self, stream: BinaryIO, cancel_check: Callable[[], bool]) -> None:
+        self._stream = stream
+        self._cancel_check = cancel_check
+        self._since_check = _CANCEL_CHECK_BYTES
+
+    def _maybe_check(self, n: int) -> None:
+        self._since_check += n
+        if self._since_check >= _CANCEL_CHECK_BYTES:
+            self._since_check = 0
+            if self._cancel_check():
+                raise ArchiveCancelledError("Archive listing cancelled")
+
+    def read(self, size: int = -1) -> bytes:
+        self._maybe_check(0)
+        data = self._stream.read(size)
+        if data:
+            self._maybe_check(len(data))
+        return data
+
+    def read1(self, size: int = -1) -> bytes:
+        self._maybe_check(0)
+        read1 = getattr(self._stream, "read1", self._stream.read)
+        data = read1(size)
+        if data:
+            self._maybe_check(len(data))
+        return data
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        self._maybe_check(0)
+        n = self._stream.readinto(b)
+        if n:
+            self._maybe_check(n)
+        return n
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._stream.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def readable(self) -> bool:
+        return self._stream.readable()
+
+    def seekable(self) -> bool:
+        return self._stream.seekable()
+
+    def writable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self._stream.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 @dataclass(frozen=True)
@@ -868,6 +932,9 @@ def _list_rar4_stream(
                 add_size = struct.unpack_from("<I", rest, 0)[0]
 
         pack_size = add_size
+        if head_type in (0x74, 0x7A) and (head_flags & 0x0100) and len(rest) >= 29:
+            # LHD_LARGE (64-bit packed size) applies to FILE_HEAD (even LHD_SPLIT_BEFORE) and NEWSUB_HEAD
+            pack_size |= struct.unpack_from("<I", rest, 25)[0] << 32
         if head_type == 0x74 and not (head_flags & 0x0001):  # FILE_HEAD, skip LHD_SPLIT_BEFORE
             if len(rest) < 25:
                 raise ArchiveError("Truncated RAR4 FILE_HEAD")
@@ -878,6 +945,8 @@ def _list_rar4_stream(
             pack_size = pack_low
             unp_size = unp_low
             if head_flags & 0x0100:  # LHD_LARGE (64-bit sizes)
+                if len(rest) < pos + 8:
+                    raise ArchiveError("Truncated RAR4 LHD_LARGE header")
                 high_pack, high_unp = struct.unpack_from("<II", rest, pos)
                 pack_size |= high_pack << 32
                 unp_size |= high_unp << 32
@@ -944,51 +1013,54 @@ def list_rar_stream(
         raise ArchiveCancelledError("Archive listing cancelled")
     stream.seek(0)
     magic = stream.read(8)
-    if magic.startswith(RAR5_MAGIC):
-        return _list_rar5_stream(
-            stream,
-            max_members=max_members,
-            depth=depth,
-            enclosing_archive_path=enclosing_archive_path,
-            start_offset=len(RAR5_MAGIC),
-            cancel_check=cancel_check,
-            on_progress=on_progress,
-        )
-    if magic.startswith(RAR4_MAGIC):
-        return _list_rar4_stream(
-            stream,
-            max_members=max_members,
-            depth=depth,
-            enclosing_archive_path=enclosing_archive_path,
-            start_offset=len(RAR4_MAGIC),
-            cancel_check=cancel_check,
-            on_progress=on_progress,
-        )
-    # Check for self-extracting (SFX) RAR stub preamble within the first 1 MiB.
-    stream.seek(0)
-    probe = stream.read(1024 * 1024)
-    idx5 = probe.find(RAR5_MAGIC)
-    idx4 = probe.find(RAR4_MAGIC)
-    if idx5 != -1 and (idx4 == -1 or idx5 < idx4):
-        return _list_rar5_stream(
-            stream,
-            max_members=max_members,
-            depth=depth,
-            enclosing_archive_path=enclosing_archive_path,
-            start_offset=idx5 + len(RAR5_MAGIC),
-            cancel_check=cancel_check,
-            on_progress=on_progress,
-        )
-    if idx4 != -1:
-        return _list_rar4_stream(
-            stream,
-            max_members=max_members,
-            depth=depth,
-            enclosing_archive_path=enclosing_archive_path,
-            start_offset=idx4 + len(RAR4_MAGIC),
-            cancel_check=cancel_check,
-            on_progress=on_progress,
-        )
+    try:
+        if magic.startswith(RAR5_MAGIC):
+            return _list_rar5_stream(
+                stream,
+                max_members=max_members,
+                depth=depth,
+                enclosing_archive_path=enclosing_archive_path,
+                start_offset=len(RAR5_MAGIC),
+                cancel_check=cancel_check,
+                on_progress=on_progress,
+            )
+        if magic.startswith(RAR4_MAGIC):
+            return _list_rar4_stream(
+                stream,
+                max_members=max_members,
+                depth=depth,
+                enclosing_archive_path=enclosing_archive_path,
+                start_offset=len(RAR4_MAGIC),
+                cancel_check=cancel_check,
+                on_progress=on_progress,
+            )
+        # Check for self-extracting (SFX) RAR stub preamble within the first 1 MiB.
+        stream.seek(0)
+        probe = stream.read(1024 * 1024)
+        idx5 = probe.find(RAR5_MAGIC)
+        idx4 = probe.find(RAR4_MAGIC)
+        if idx5 != -1 and (idx4 == -1 or idx5 < idx4):
+            return _list_rar5_stream(
+                stream,
+                max_members=max_members,
+                depth=depth,
+                enclosing_archive_path=enclosing_archive_path,
+                start_offset=idx5 + len(RAR5_MAGIC),
+                cancel_check=cancel_check,
+                on_progress=on_progress,
+            )
+        if idx4 != -1:
+            return _list_rar4_stream(
+                stream,
+                max_members=max_members,
+                depth=depth,
+                enclosing_archive_path=enclosing_archive_path,
+                start_offset=idx4 + len(RAR4_MAGIC),
+                cancel_check=cancel_check,
+                on_progress=on_progress,
+            )
+    except EOFError as exc:
+        raise ArchiveError(f"Truncated RAR archive: {exc}") from exc
     raise ArchiveError(f"Unrecognized RAR signature: {magic!r}")
 
 
@@ -1313,8 +1385,9 @@ def list_archive(
         )
 
     with open(long_p, "rb") as fp:
+        reader: Any = _CancellableStream(fp, cancel_check) if cancel_check is not None else fp
         raw_members, truncated = _list_stream_by_format(
-            fp,
+            reader,
             fmt,
             expand_nested=expand_nested,
             max_nested_depth=max_nested_depth,

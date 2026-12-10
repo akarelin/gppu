@@ -1359,3 +1359,37 @@ def test_smb_filesystem_and_unc_parent_key_and_cached_remote_index(tmp_path, mon
   assert cached_path.is_file() and cached_path.stat().st_size > 0
   snap = fs.snapshot_index(share)
   assert snap is not None and snap[0].startswith(b'SQLite format 3\x00')
+  v1 = fs.index_version(share)
+  assert v1 is not None
+  # Cleanly close sqlite handles before pytest tears down tmp_path on Windows
+  for conn in list(fs._memory.values()):
+    conn.close()
+  fs._memory.clear()
+
+
+def test_index_archive_cancel_or_error_preserves_existing_recognition(tmp_path):
+  """Cancelling or failing during force=True re-index must NOT wipe prior archive_content or member rows."""
+  import zipfile
+  from gppu.fs.archives import ArchiveCancelledError
+
+  folder = tmp_path / 'preserve'
+  folder.mkdir()
+  arc = folder / 'takeout.zip'
+  with zipfile.ZipFile(arc, 'w') as zf:
+    zf.writestr('Takeout/Voice/Calls/c1.html', '<html>v</html>')
+
+  fs = anew()
+  rows = fs.index_archive(arc, force=True)
+  assert [r['gppu']['name'] for r in rows] == ['Takeout']
+  before = fs.stored(arc)
+  assert before is not None
+  assert before[0]['gppu']['archive_content']['primary_kind'] == 'google_takeout'
+  assert before[0]['gppu']['nested_archives'] == 0
+
+  with pytest.raises(ArchiveCancelledError):
+    fs.index_archive(arc, force=True, cancel_check=lambda: True)
+
+  after = fs.stored(arc)
+  assert after is not None and after[1] is not None
+  assert after[0]['gppu']['archive_content']['primary_kind'] == 'google_takeout'
+  assert fs.stored(arc / 'Takeout' / 'Voice' / 'Calls' / 'c1.html') is not None

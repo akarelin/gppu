@@ -514,13 +514,19 @@ def _file_row_to_entry(
         "is_archive",
         "archive_format",
         "archive_indexed",
+        "archive_index_source",
         "archive_content",
+        "archive_error",
+        "archive_skipped_reason",
         "recognized_summary",
         "recognized_datasets",
         "recognized_categories",
         "members_files",
         "members_folders",
         "members_bytes",
+        "nested_archives",
+        "top_entries",
+        "unread",
     ):
         if extra_key in data and data[extra_key] is not None:
             gppu_meta[extra_key] = data[extra_key]
