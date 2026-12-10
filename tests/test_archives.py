@@ -411,3 +411,166 @@ def test_tar_gz_large_sparse_member_uses_seekable_mode_without_quadratic_stall(t
         "db/tail.txt",
     }
     assert elapsed < 3.0, f"Listing 24 MiB zero-filled tar.gz took too long ({elapsed:.2f}s)"
+
+
+def test_rar5_sfx_preamble_and_unlimited_local_defaults(tmp_path: Path):
+    """SFX RAR preambles are found without external tools and local list_archive defaults impose no size/member cap."""
+    import inspect
+
+    sig = inspect.signature(list_archive)
+    assert sig.parameters["max_stream_bytes"].default == 0
+    assert sig.parameters["max_members"].default == 0
+
+    rar5 = _build_synthetic_rar5([("Takeout/Voice/Calls/test.html", b"<html/>", False)])
+    sfx = b"MZ" + b"\x00" * 4094 + rar5
+    p = tmp_path / "sfx_takeout.rar"
+    p.write_bytes(sfx)
+    listing = list_archive(p)
+    assert listing.indexed is True
+    assert listing.files_count == 1
+    assert listing.content is not None
+    assert listing.content.primary_kind == "google_takeout"
+    assert "Voice" in listing.content.takeout_products
+
+
+def test_listing_only_archive_content_recognition_exports_and_takeouts():
+    """Listing-only recognition identifies Takeouts, exports, lifelogs, sessions, and rejects binary false positives."""
+    from gppu.fs.archive_recognition import recognize_archive_listing
+
+    # 1. Standard wrapped Google Takeout (blind filename)
+    r_takeout = recognize_archive_listing(
+        [
+            "Takeout/archive_browser.html",
+            "Takeout/Voice/Calls/2025-01-01.html",
+            "Takeout/Google Fi Wireless/Calls/call.csv",
+            "Takeout/Messages/Beeline.json",
+            "Takeout/Calendar/Family.ics",
+            "Takeout/Chrome/History.json",
+            "Takeout/Timeline/Location History.json",
+            "Takeout/NotebookLM/Notes.md",
+        ],
+        archive_name="mystery.zip",
+    )
+    assert r_takeout.primary_kind == "google_takeout"
+    assert set(r_takeout.takeout_products) >= {
+        "Voice", "Google Fi Wireless", "Messages", "Calendar", "Chrome", "Timeline", "NotebookLM"
+    }
+    assert {"takeout", "messages", "calendar", "browser", "location", "notes"} <= set(r_takeout.categories)
+    # No duplicate standalone calendar/location datasets for files already inside Takeout/
+    assert [d.kind for d in r_takeout.datasets] == ["google_takeout"]
+
+    # 2. Flattened Google Takeout archived without Takeout/ root (like 260101 takeout (Karelin).rar)
+    r_flat = recognize_archive_listing(
+        [
+            "Access Log Activity/Activities - A list of Google services accessed by.csv",
+            "Android Device Configuration Service/Device-123.html",
+            "Calendar/Google Calendar.ics",
+            "Chrome/History.json",
+            "Google Chat/Groups/DM/messages.json",
+            "YouTube and YouTube Music/history/watch-history.html",
+        ],
+        archive_name="unrelated.rar",
+    )
+    assert r_flat.primary_kind == "google_takeout"
+    assert "Google Chat" in r_flat.takeout_products
+    assert "YouTube and YouTube Music" in r_flat.takeout_products
+
+    # 3. Single-file Takeout index shell
+    r_shell = recognize_archive_listing(["Takeout/archive_browser.html"])
+    assert r_shell.primary_kind == "google_takeout"
+    assert r_shell.takeout_products == ("archive_browser",)
+
+    # 4. Facebook modern & legacy HTML exports
+    r_fb_new = recognize_archive_listing(
+        [
+            "start_here.html",
+            "ads_information/ad_preferences.html",
+            "your_facebook_activity/messages/inbox/thread_1/message_1.html",
+            "connections/friends/your_friends.html",
+        ]
+    )
+    assert r_fb_new.primary_kind == "facebook_export"
+    assert "messages" in r_fb_new.categories
+
+    r_fb_old = recognize_archive_listing(
+        [
+            "index.htm",
+            "html/friends.htm",
+            "html/messages.htm",
+            "html/photos.htm",
+            "html/timeline.htm",
+            "messages/0.html",
+        ]
+    )
+    assert r_fb_old.primary_kind == "facebook_export"
+
+    # 5. ChatGPT sharded vs Claude.ai export distinguished purely by listing
+    r_chatgpt = recognize_archive_listing(
+        ["conversations-000.json", "conversations-001.json", "chat.html", "codex.json"]
+    )
+    assert r_chatgpt.primary_kind == "chatgpt_export"
+
+    r_claude = recognize_archive_listing(
+        [
+            "conversations.json",
+            "memories.json",
+            "login_history.json",
+            "projects/019661b8-2b14-7492-85d1-aeaf5c8fd1f0.json",
+            "design_chats/1db3d46a-f17b-46dd-965f-915b7a4d576e.json",
+        ]
+    )
+    assert r_claude.primary_kind == "claude_export"
+
+    # 6. WhatsApp, Telegram (3 formats), iMessage, Skype
+    assert recognize_archive_listing(["_chat.txt"]).primary_kind == "whatsapp_export"
+    assert recognize_archive_listing(
+        ["250402 #preservation Telegram/1008099790_Chance.db", "250402 #preservation Telegram/1008099790_Chance.html",
+         "250402 #preservation Telegram/1014035486_Olga.db", "250402 #preservation Telegram/1014035486_Olga.html"]
+    ).primary_kind == "telegram_export"
+    assert recognize_archive_listing(
+        ["all/json/Alex.jsonl", "groups/json/Team.jsonl", "users/formatted/a.html"]
+    ).primary_kind == "telegram_export"
+    assert recognize_archive_listing(
+        ["css/style.css", "images/media_call.png", "images/media_contact.png", "images/media_file.png"]
+    ).primary_kind == "telegram_export"
+    assert recognize_archive_listing(
+        ["+12022858509.html", "+12034439767.html", "+12056277107.html"]
+    ).primary_kind == "imessage_export"
+    assert recognize_archive_listing(
+        ["main.db", "config.xml", "msn.db", "chatsync/04/046e6307aead3101.dat"]
+    ).primary_kind == "skype_export"
+
+    # 7. Multi-dataset bundles: Health Bigdata & Memorabilia & Xsolla dumps
+    r_health = recognize_archive_listing(
+        [
+            "Health Bigdata/AutoSleep-2020.csv",
+            "Health Bigdata/oura_2020-10-29.json",
+            "Health Bigdata/Healthkit/export.xml",
+            "Health Bigdata/Healthkit/electrocardiograms/ecg_2019-01-28.csv",
+            "Health Bigdata/Gyroscope/places.csv",
+        ]
+    )
+    assert {d.kind for d in r_health.datasets} == {
+        "apple_health_export", "oura_export", "autosleep_export", "gyroscope_export"
+    }
+
+    r_mem = recognize_archive_listing(
+        [
+            "(Empty) ZEOSLEEP.DAT",
+            "2016-02-09 moves_export.zip",
+            "GPS/2014-10 Sonoma Trip.kml",
+            "GPS/2015-09 Burning Man.kml",
+            "GPS/Panama.gsr",
+            "Food log.docx",
+            "habits.xlsx",
+        ]
+    )
+    assert {"zeo_sleep_export", "moves_export", "gps_tracks", "lifelog_notes"} <= {d.kind for d in r_mem.datasets}
+
+    # 8. Negative guard: binary tarball named imessage-exporter must NOT classify as iMessage data export
+    r_bin = recognize_archive_listing(
+        ["._imessage-exporter", "imessage-exporter"],
+        archive_name="imessage-exporter-x86_64-apple-darwin.tar.gz",
+    )
+    assert r_bin.primary_kind == "software_distribution"
+    assert all(d.kind != "imessage_export" for d in r_bin.datasets)

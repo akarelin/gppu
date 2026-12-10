@@ -51,6 +51,8 @@ from ..gppu import TimeSpan, OSType, detect_os, full_path, glob, jinja, jinja_te
 from .uri import y2uri
 from . import handlers
 from . import external_data
+from . import archive_recognition
+from .archive_recognition import ArchiveRecognition, RecognizedDataset, recognize_archive_listing
 
 
 # region - providers
@@ -804,26 +806,35 @@ def _metadata_text(value: Any) -> str | list[datetime]:
 
 
 class _RarFileSystem(AbstractArchiveFileSystem):
-  """A RAR archive through fsspec's archive interface, read by the installed RARLAB rar or unrar: listed from its
-  technical listing, and a member extracted alone when it is opened, the one before it removed. An archive on this
-  host is read in place. A password-protected or unreadable archive raises."""
+  """A RAR archive through fsspec's archive interface: listed directly from RAR4/RAR5 headers in pure Python with zero
+  extraction and no subprocesses. An archive on this host is read in place with no size, member, or time limit.
+  Explicit single-member byte reads (`_open`) extract only the requested member via RARLAB rar/unrar."""
 
   protocol = 'gppu-rar'
   cachable = False
-  timeout = 1800   # ^^ one RAR gets half an hour of the command; a longer one is an error, not a partial extraction
+  timeout: float | None = None
 
   def __init__(self, fo: str, target_protocol=None, target_options=None, **kwargs):
     super().__init__(**kwargs)
-    self._scratch = _scratch('gppufs-rar-')
-    if target_protocol in (None, 'file', 'local') and Path(fo).is_file():
-      self._archive = Path(fo)   # .. on this host, a mounted share's among it: read where it is, never copied
-    else:
-      self._archive = Path(self._scratch.name) / 'archive.rar'
-      options = {} if target_options is None else target_options
-      with open_uri(fo, protocol=target_protocol, **options) as source, self._archive.open('wb') as target:
-        shutil.copyfileobj(source, target)
-    self.dir_cache = self._listing()
+    from .archives import _win_long_path
+    self._scratch = None
     self._member: Path | None = None
+    self._archive: Path | None = None
+    self._fo_source = (fo, target_protocol, target_options)
+    self._names: dict[str, str] = {}   # .. a member's path, as fsspec names it, to the name the archive gives it
+    if isinstance(fo, (str, os.PathLike)) and target_protocol in (None, 'file', 'local'):
+      long_path = _win_long_path(Path(fo))
+      if os.path.isfile(long_path):
+        self._archive = Path(fo)   # .. on this host, a mounted share's among it: read where it is, never copied
+        with open(long_path, 'rb') as handle:
+          self.dir_cache = self._listing_stream(handle)
+        return
+    if hasattr(fo, 'read') and hasattr(fo, 'seek'):
+      self.dir_cache = self._listing_stream(fo)
+      return
+    options = {} if target_options is None else target_options
+    with open_uri(fo, protocol=target_protocol, **options) as source:
+      self.dir_cache = self._listing_stream(source)
 
   @staticmethod
   def executable() -> Path:
@@ -839,35 +850,24 @@ class _RarFileSystem(AbstractArchiveFileSystem):
             return full_path(candidate)
     raise FileNotFoundError('RARLAB rar or unrar is required to read RAR archives')
 
-  def _listing(self) -> dict[str, dict]:
-    """Every member, and every folder above one the listing does not name, as fsspec's archive entries."""
-    completed = subprocess.run([str(self.executable()), 'lt', '-c-', '-p-', '-scf', '-y', str(self._archive)],
-                               stdin=subprocess.DEVNULL, capture_output=True, check=False)
-    output = completed.stdout.decode('utf-8')
-    if completed.returncode:
-      raise ValueError(f'RAR command exited with {completed.returncode}: '
-                       f"{completed.stderr.decode('utf-8').strip() or output.strip()}")
-    entries: list[dict[str, str]] = []
-    for line in output.splitlines():
-      if (field := re.match(r'^\s*([^:]+):\s?(.*)$', line)) is None:
-        continue
-      key, value = (part.strip() for part in field.groups())
-      if key == 'Name':
-        entries.append({})
-      if entries:
-        entries[-1][key] = value
+  def _listing_stream(self, stream: BinaryIO) -> dict[str, dict]:
+    """Every member, and every folder above one the listing does not name, read from RAR4/RAR5 headers without unpacking."""
+    from .archives import ArchiveError, list_rar_stream
+    try:
+      raw_members, _ = list_rar_stream(stream, max_members=0)
+    except ArchiveError as error:
+      raise ValueError(str(error)) from error
     listing: dict[str, dict] = {}
-    self._names: dict[str, str] = {}   # .. a member's path, as fsspec names it, to the name the archive gives it
-    for entry in entries:
-      name = PurePosixPath(entry['Name'].lstrip('/').replace('\\', '/'))
-      self._names[name.as_posix()] = entry['Name']
+    self._names = {}
+    for member in raw_members:
+      name = PurePosixPath(member.member_path)
       if name.is_absolute() or '..' in name.parts or (name.parts and name.parts[0].endswith(':')):
-        raise ValueError(f"unsafe path inside archive: {entry['Name']}")
-      folder = entry['Type'] == 'Directory'
-      modified = next((value for key, value in entry.items() if key.casefold() in ('modified', 'mtime')), None)
-      listing[name.as_posix()] = {'name': name.as_posix(), 'type': 'directory' if folder else 'file',
-                                  'size': 0 if folder else int(entry['Size']),
-                                  'mtime': modified and handlers.Handler.valid_time(datetime.fromisoformat(modified).astimezone())}
+        raise ValueError(f'unsafe path inside archive: {member.member_path}')
+      key = name.as_posix()
+      self._names[key] = member.raw_name or key
+      mtime = member.modified_at and handlers.Handler.valid_time(member.modified_at.astimezone())
+      listing[key] = {'name': key, 'type': 'directory' if member.is_dir else 'file',
+                      'size': 0 if member.is_dir else int(member.size), 'mtime': mtime}
       for parent in name.parents:
         if parent != PurePosixPath('.'):
           listing.setdefault(parent.as_posix(), {'name': parent.as_posix(), 'type': 'directory', 'size': 0, 'mtime': None})
@@ -876,18 +876,44 @@ class _RarFileSystem(AbstractArchiveFileSystem):
   def _get_dirs(self):
     return self.dir_cache
 
+  def _ensure_local_archive(self) -> Path:
+    if self._archive is not None:
+      return self._archive
+    if self._scratch is None:
+      self._scratch = _scratch('gppufs-rar-')
+    self._archive = Path(self._scratch.name) / 'archive.rar'
+    fo, target_protocol, target_options = self._fo_source
+    if hasattr(fo, 'read') and hasattr(fo, 'seek'):
+      fo.seek(0)
+      with self._archive.open('wb') as target:
+        shutil.copyfileobj(fo, target)
+    else:
+      options = {} if target_options is None else target_options
+      with open_uri(fo, protocol=target_protocol, **options) as source, self._archive.open('wb') as target:
+        shutil.copyfileobj(source, target)
+    return self._archive
+
   def _open(self, path, mode='rb', **kwargs):
     if mode != 'rb':
       raise NotImplementedError('RAR listings are read-only')
+    if self._scratch is None:
+      self._scratch = _scratch('gppufs-rar-')
+    archive_path = self._ensure_local_archive()
     if self._member is not None:
       shutil.rmtree(self._member, ignore_errors=True)   # .. the member opened before; what was read of it is the caller's
     self._member = Path(tempfile.mkdtemp(dir=self._scratch.name))
-    subprocess.run([str(self.executable()), 'x', '-y', '-inul', '-p-', str(self._archive), self._names[PurePosixPath(path).as_posix()],
+    target_key = PurePosixPath(path).as_posix()
+    member_arg = self._names[target_key]
+    if os.name == 'nt':
+      member_arg = member_arg.replace('/', '\\')
+    subprocess.run([str(self.executable()), 'x', '-y', '-inul', '-p-', str(archive_path), member_arg,
                     str(self._member) + os.sep], stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=self.timeout)
     return (self._member / PurePosixPath(path)).open('rb')
 
   def close(self):
-    self._scratch.cleanup()
+    if self._scratch is not None:
+      self._scratch.cleanup()
+      self._scratch = None
 
 
 register_implementation('gppu-rar', _RarFileSystem)
@@ -902,19 +928,8 @@ def _scratch(prefix: str) -> tempfile.TemporaryDirectory:
 
 
 def _probe_name(name: str, directory: bool, size: int | None = None) -> handlers.Record:
-  """What probe says of an entry known only by its name, whether it is a folder and its size, from a stand-in of it that
-  is gone when probe has answered; nothing of the entry is read."""
-  spelled = ''.join('_' if letter in UNSAFE else letter for letter in name).rstrip(' .') or 'entry'
-  if len(spelled) > NAME_LIMIT:
-    stem, dot, suffix = spelled.rpartition('.')
-    spelled = spelled[:NAME_LIMIT - len(suffix) - 1] + dot + suffix if dot else spelled[:NAME_LIMIT]
-  with _scratch('gppufs-name-') as scratch:
-    stand_in = Path(scratch) / spelled
-    stand_in.mkdir() if directory else stand_in.write_bytes(b'\0' if size else b'')   # .. probe names a handler only for a file that holds something
-    record = handlers.probe(stand_in)
-  if not directory:
-    record.meta['size'] = int(size or 0)
-  return record
+  """What probe says of an entry known only by its name, whether it is a folder and its size; zero disk I/O."""
+  return handlers.probe_name(name, directory, size)
 
 
 def _modified(native: dict) -> datetime | None:
@@ -1032,7 +1047,15 @@ def _archive(path: Path) -> Iterator[AbstractFileSystem]:
       archive = ZipFileSystem(fo=handle, skip_instance_cache=True)
     else:
       from fsspec.implementations.tar import TarFileSystem
-      archive = TarFileSystem(fo=handle, compression='gzip', skip_instance_cache=True)
+      if name.endswith(('.tar.gz', '.tgz')):
+        compression = 'gzip'
+      elif name.endswith(('.tar.bz2', '.tbz2')):
+        compression = 'bz2'
+      elif name.endswith(('.tar.xz', '.txz')):
+        compression = 'xz'
+      else:
+        compression = None
+      archive = TarFileSystem(fo=handle, compression=compression, skip_instance_cache=True)
     try:
       yield archive
     finally:
@@ -1048,15 +1071,25 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
   boundaries = _selection(path, level, boundaries)
   parse = level in ('handlers', 'archives')
 
-  def members(fs, under: str) -> Iterator[tuple[dict, list[dict]]]:
-    """An archive's members, listed once with no bytes read and identified by probe of their names; a member a
-    handler reads is fetched alone into the cache when the walk reaches it, read and removed, and a nested archive
-    is held only while it is walked."""
+  def members(fs, under: str, archive_row: dict | None = None) -> Iterator[tuple[dict, list[dict]]]:
+    """An archive's members, listed once with no bytes read and identified by probe of their names. RAR archives are
+    listed strictly from their headers without unpacking any member; other archives fetch handler-parsed members one at
+    a time when walked."""
+    is_rar = isinstance(fs, _RarFileSystem)
     listing = {item['name'].rstrip('/'): item for item in fs.find('', withdirs=True, detail=True).values()}
     identified = {member: _probe_name(PurePosixPath(member).name, item['type'] == 'directory', item.get('size'))
                   for member, item in listing.items()}
+    if archive_row is not None:
+      recognition = recognize_archive_listing(
+        (m for m, item in listing.items() if item['type'] != 'directory'),
+        archive_name=PurePosixPath(under).name,
+        dir_paths=(m for m, item in listing.items() if item['type'] == 'directory'),
+      )
+      archive_row['record']['data']['archive_content'] = recognition.to_dict()
 
     def wanted(member: str) -> bool:
+      if is_rar:
+        return False   # .. RAR archives are listed from index headers only, never unpacked
       record = identified[member]
       return listing[member]['type'] != 'directory' and (member.casefold().endswith(handlers.ARCHIVES)
         or handlers.HANDLERS.get(record.type) not in (None, handlers.FileHandler))
@@ -1086,7 +1119,7 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
             row['boundary'] = FOLDER_CLASSES.get(PurePosixPath(member).name, 'Ignored')
           elif recursive:
             descend.append((member, name))
-        elif archive:
+        elif archive and not is_rar:
           nested.append((member, name, row))
         rows.append(row)
       found = []
@@ -1096,7 +1129,7 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
           try:
             fs.get_file(member, str(copy))
             with _archive(copy) as inner:
-              found.append(list(members(inner, name)))
+              found.append(list(members(inner, name, row)))
           except Exception as error:   # .. an archive read failure remains file evidence, never a successful enumeration
             row['unread'] = [*row.get('unread', []), f'archive: {type(error).__name__}: {error}']
       yield {'name': under, 'type': 'directory', 'size': 0}, rows
@@ -1141,7 +1174,7 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
     for entry, name, row in archives:   # .. read whole before this folder is answered
       try:
         with _archive(entry) as archive:
-          found.append(list(members(archive, name)))
+          found.append(list(members(archive, name, row)))
       except Exception as error:   # .. an archive read failure remains file evidence, never a successful enumeration
         row['unread'] = [*row.get('unread', []), f'archive: {type(error).__name__}: {error}']
     yield {'name': under, 'type': 'directory', 'size': 0}, rows

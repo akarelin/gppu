@@ -1264,3 +1264,61 @@ def test_an_index_in_a_repository_is_left_out_of_it(tmp_path):
   GppuFileSystem().ls(tmp_path / 'tree', recurse=True)
   assert index(tmp_path / 'tree').is_file() and git('status', '--porcelain', cwd=tmp_path / 'tree') == ''
   assert (repo / '.git' / 'info' / 'exclude').read_text(encoding='utf-8').splitlines().count(gppu.fs.gppufs.GIT_EXCLUDE) == 1
+
+
+def test_rar_listing_and_index_archive_never_unpack_and_have_no_timeout(tmp_path, monkeypatch):
+  """gppufs reads RAR indexes directly from headers without unpacking RARs or enforcing a 30-minute timeout,
+  and persists listing-only archive content recognition on the archive row."""
+  from tests.test_archives import _build_synthetic_rar5
+
+  assert _RarFileSystem.timeout is None
+  rar_bytes = _build_synthetic_rar5([
+    ('Takeout/Voice/Calls/call.html', b'<html>voice</html>', False),
+    ('Takeout/Messages/thread.json', b'{}', False),
+    ('Takeout/Calendar/Family.ics', b'BEGIN:VCALENDAR', False),
+    ('Takeout/Notes/readme.md', b'---\ntitle: Never unpacked\n---\nBody', False),
+  ])
+  rar_path = tmp_path / 'mystery.rar'
+  rar_path.write_bytes(rar_bytes)
+
+  def forbid_unpack(*_args, **_kwargs):
+    raise AssertionError('RAR archive must never be unpacked during listing or indexing')
+
+  monkeypatch.setattr(_RarFileSystem, '_open', forbid_unpack)
+  monkeypatch.setattr(subprocess, 'run', forbid_unpack)
+
+  fs = GppuFileSystem()
+  rows = fs.ls(rar_path, recurse=True)
+  assert any(r['gppu']['name'] == 'readme.md' and r['gppu']['probed'] is False for r in rows)
+
+  # Even refresh=True on a RAR container and explicit index_archive() read only headers without unpacking
+  refreshed = fs.ls(rar_path, recurse=True, refresh=True)
+  assert any(r['gppu']['name'] == 'readme.md' and r['gppu']['probed'] is False for r in refreshed)
+  fs.index_archive(rar_path, force=True)
+
+  info = fs.info(rar_path)
+  content = info['gppu']['record']['data']['archive_content']
+  assert content['primary_kind'] == 'google_takeout'
+  assert set(content['takeout_products']) >= {'Voice', 'Messages', 'Calendar'}
+  assert 'messages' in content['categories']
+
+  # Verify persisted across fresh GppuFileSystem instance without touching the RAR again
+  monkeypatch.setattr(GppuFileSystem, '_identify_members', forbid_unpack)
+  reloaded = anew().info(rar_path)
+  assert reloaded['gppu']['record']['data']['archive_content']['primary_kind'] == 'google_takeout'
+
+
+def test_gppufs_indexes_tgz_and_tar_archives_without_size_caps(tmp_path):
+  """Additional tar formats (.tgz, .tar) are recognized as archives and indexed purely from headers."""
+  tgz = tmp_path / 'messages.tgz'
+  with tarfile.open(tgz, 'w:gz') as archive:
+    for phone in ('+12022858509.html', '+12034439767.html', '+12056277107.html'):
+      payload = b'<html>msg</html>'
+      ti = tarfile.TarInfo(f'MessagesExport/{phone}')
+      ti.size = len(payload)
+      archive.addfile(ti, io.BytesIO(payload))
+  fs = GppuFileSystem()
+  rows = fs.index_archive(tgz)
+  assert [r['gppu']['name'] for r in rows] == ['MessagesExport']
+  content = fs.info(tgz)['gppu']['record']['data']['archive_content']
+  assert content['primary_kind'] == 'imessage_export'

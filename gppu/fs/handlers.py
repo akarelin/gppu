@@ -20,6 +20,7 @@ A handler reads the path it is given and nothing else: no index, no location, no
 from __future__ import annotations
 
 import csv
+import fnmatch
 import html
 import json
 import os
@@ -52,8 +53,8 @@ LOG_TIMESTAMP = re.compile(
 )
 # .. What probe gives that counts as ignored, never counted in a folder's files, folders or bytes.
 IGNORED = ("ignored", "offline", "junction", "symlink")
-# .. What gppufs and FileIndexer's walk open as archives, by the end of the name.
-ARCHIVES = (".rar", ".tar.gz", ".zip")
+# .. What gppufs and FileIndexer's walk open as archives, by the end of the name (longest suffixes first).
+ARCHIVES = (".rar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar", ".zip")
 # .. What a name says of its time, the first that matches: a span of two YYMMDD dates, a date and time with its GMT offset, a date and time without a zone, which is local, Unix seconds or milliseconds; else an ISO date or a YYMMDD date, which is the whole day.
 NAMED_SPAN = re.compile(r"(?<![A-Za-z0-9])(\d{6})-(\d{6})(?![A-Za-z0-9])")
 NAMED_GMT = re.compile(r"(?<![A-Za-z0-9])(\d{2}-\d{2}-\d{4},\s*\d{2}\.\d{2}\.\d{2})\s*GMT([+-]\d{1,2})(?!\d)", re.I)
@@ -1764,27 +1765,30 @@ HANDLERS: dict[str, type[Handler]] = {
 FOLDERS = tuple(handler.type for handler in HANDLERS.values() if issubclass(handler, FolderHandler))
 
 
+_PROBE_CONFIG = {
+  "ignored_suffixes": (".tmp", ".bak", ".swp"),
+  "ignored_prefixes": ("~$",),
+  "ignored_names": ("Thumbs.db", ".DS_Store", "desktop.ini"),
+  "ignored_folders": (
+    ".git", ".svn", "__pycache__", ".venv", "venv", "node_modules", ".idea", ".vscode",
+    ".SynologyWorking Directory", ".SynologyWorkingDirectory", "$RECYCLE.BIN", "RECYCLE.BIN",
+    "System Volume Information", "OneDriveTemp", "Cache", ".cache",
+  ),
+  "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity/brain/*", ".gemini/antigravity-cli/brain/*"),
+  "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
+  "suffix_handlers": {
+    ".sqlite": "SqliteHandler", ".sqlite3": "SqliteHandler", ".db": "SqliteHandler",
+    ".md": "MarkdownHandler", ".csv": "CSVHandler", ".log": "LogHandler",
+    ".eml": "EmailHandler", ".msg": "EmailHandler", ".jsonl": "SessionHandler",
+  },
+  "named_handlers": {"conversations.json": "ExportHandler", "conversations-*.json": "ExportHandler"},
+}
+
+
 def probe_path(path: str | Path) -> dict:
   """ Known and approved to be a hack
   Filesystem attributes and content handler without reading contents."""
-  _CONFIG = {
-    "ignored_suffixes": (".tmp", ".bak", ".swp"),
-    "ignored_prefixes": ("~$",),
-    "ignored_names": ("Thumbs.db", ".DS_Store", "desktop.ini"),
-    "ignored_folders": (
-      ".git", ".svn", "__pycache__", ".venv", "venv", "node_modules", ".idea", ".vscode",
-      ".SynologyWorking Directory", ".SynologyWorkingDirectory", "$RECYCLE.BIN", "RECYCLE.BIN",
-      "System Volume Information", "OneDriveTemp", "Cache", ".cache",
-    ),
-    "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity/brain/*", ".gemini/antigravity-cli/brain/*"),
-    "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
-    "suffix_handlers": {
-      ".sqlite": "SqliteHandler", ".sqlite3": "SqliteHandler", ".db": "SqliteHandler",
-      ".md": "MarkdownHandler", ".csv": "CSVHandler", ".log": "LogHandler",
-      ".eml": "EmailHandler", ".msg": "EmailHandler", ".jsonl": "SessionHandler",
-    },
-    "named_handlers": {"conversations.json": "ExportHandler", "conversations-*.json": "ExportHandler"},
-  }
+  _CONFIG = _PROBE_CONFIG
 
   path = Path(path) # type: ignore
   info = path.info
@@ -1872,4 +1876,46 @@ def probe(path: str | Path) -> Record:
         record.type = handler.type
     else:
         record.type = probed["status"]
+    return record
+
+
+def probe_name(name: str, directory: bool, size: int | None = None) -> Record:
+    """In-memory equivalent of `probe()` for an entry known only by name, kind, and size (zero disk I/O)."""
+    cfg = _PROBE_CONFIG
+    entry_name = str(name or "").strip() or "entry"
+    dot_pos = entry_name.rfind(".")
+    suffix = entry_name[dot_pos:].casefold() if dot_pos > 0 else ""
+    ignored = bool(entry_name) and (
+        suffix in cfg["ignored_suffixes"]
+        or any(entry_name.startswith(p) for p in cfg["ignored_prefixes"])
+        or entry_name in cfg["ignored_names"]
+        or (directory and entry_name in cfg["ignored_folders"])
+    )
+    record = Record(name=entry_name)
+    if not directory:
+        record.meta["size"] = int(size or 0)
+    if ignored:
+        record.type = "ignored"
+        return record
+    handler_name: str
+    if directory:
+        if any(fnmatch.fnmatch(entry_name.casefold(), pat.casefold()) for pat in cfg["session_folders"] if "/" not in pat):
+            handler_name = "SessionFolderHandler"
+        elif entry_name in cfg["partitioned_folders"]:
+            handler_name = cfg["partitioned_folders"][entry_name]
+        else:
+            from .identify import identify_folder
+            ident = identify_folder((entry_name,), ())
+            handler_name = "ProjectFolderHandler" if ident.type == "project_folder" else "FolderHandler"
+    else:
+        if size:
+            low_name = entry_name.casefold()
+            handler_name = next(
+                (h for pat, h in cfg["named_handlers"].items() if fnmatch.fnmatch(low_name, pat.casefold())),
+                cfg["suffix_handlers"].get(suffix, "FileHandler"),
+            )
+        else:
+            handler_name = "FileHandler"
+    handler = next(h for h in HANDLERS.values() if h.__name__ == handler_name)
+    record.type = handler.type
     return record

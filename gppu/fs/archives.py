@@ -36,6 +36,7 @@ from typing import Any, BinaryIO
 
 from ..core import Flags, Span
 from . import handlers
+from .archive_recognition import ArchiveRecognition, RecognizedDataset, recognize_archive_listing
 from .identify import IGNORED_DIR_NAMES_FOLD, WINDOWS_OFFLINE_ATTRS
 
 # Supported archive extensions (longest multi-suffix extensions first for deterministic matching).
@@ -101,6 +102,7 @@ class ArchiveMember:
     enclosing_archive_path: str = ""
     is_nested_archive: bool = False
     flags: Flags = Flags.RO
+    raw_name: str = ""
 
     def to_data(self, archive_uri: str) -> dict[str, Any]:
         """Serialize operational fields for LD 0.4.0 `fs.files.data`."""
@@ -151,6 +153,7 @@ class ArchiveListing:
     error: str | None = None
     range_requests: int = 0
     range_bytes_fetched: int = 0
+    content: ArchiveRecognition | None = None
 
     @property
     def indexed(self) -> bool:
@@ -180,6 +183,11 @@ class ArchiveListing:
         if self.range_requests:
             payload["range_requests"] = self.range_requests
             payload["range_bytes_fetched"] = self.range_bytes_fetched
+        if self.content is not None:
+            payload["archive_content"] = self.content.to_dict()
+            payload["recognized_datasets"] = [d.kind for d in self.content.datasets]
+            payload["recognized_categories"] = list(self.content.categories)
+            payload["recognized_summary"] = self.content.summary
         return payload
 
 
@@ -376,6 +384,11 @@ def _finalize_members(
     nested_archives_count = sum(1 for item in ordered if item.is_nested_archive)
     times = [item.modified_at for item in ordered if item.modified_at is not None]
     span = Span(min(times), max(times)) if times else None
+    content = recognize_archive_listing(
+        (item.member_path for item in ordered if not item.is_dir),
+        archive_name=archive_name,
+        dir_paths=(item.member_path for item in ordered if item.is_dir),
+    )
 
     return ArchiveListing(
         archive_name=archive_name,
@@ -391,6 +404,7 @@ def _finalize_members(
         truncated=truncated,
         range_requests=range_requests,
         range_bytes_fetched=range_bytes_fetched,
+        content=content,
     )
 
 
@@ -638,11 +652,12 @@ def _list_rar5_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    start_offset: int = len(RAR5_MAGIC),
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR5 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
     truncated = False
-    stream.seek(len(RAR5_MAGIC))
+    stream.seek(start_offset)
 
     while True:
         crc_raw = stream.read(4)
@@ -722,6 +737,7 @@ def _list_rar5_stream(
                         depth=depth,
                         enclosing_archive_path=enclosing_archive_path,
                         is_nested_archive=(not is_dir) and is_archive_name(name),
+                        raw_name=raw_name,
                     )
                 )
                 if max_members > 0 and len(members) >= max_members:
@@ -804,11 +820,12 @@ def _list_rar4_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    start_offset: int = len(RAR4_MAGIC),
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR4 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
     truncated = False
-    stream.seek(len(RAR4_MAGIC))
+    stream.seek(start_offset)
 
     while True:
         block_start = stream.tell()
@@ -878,6 +895,7 @@ def _list_rar4_stream(
                         depth=depth,
                         enclosing_archive_path=enclosing_archive_path,
                         is_nested_archive=(not is_dir) and is_archive_name(name),
+                        raw_name=raw_name,
                     )
                 )
                 if max_members > 0 and len(members) >= max_members:
@@ -896,7 +914,7 @@ def list_rar_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
 ) -> tuple[list[ArchiveMember], bool]:
-    """Detect RAR5 vs RAR4 magic and list member headers without extracting payloads."""
+    """Detect RAR5 vs RAR4 magic (including SFX preambles up to 1 MiB) and list member headers without extracting payloads."""
     stream.seek(0)
     magic = stream.read(8)
     if magic.startswith(RAR5_MAGIC):
@@ -905,6 +923,7 @@ def list_rar_stream(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            start_offset=len(RAR5_MAGIC),
         )
     if magic.startswith(RAR4_MAGIC):
         return _list_rar4_stream(
@@ -912,6 +931,28 @@ def list_rar_stream(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            start_offset=len(RAR4_MAGIC),
+        )
+    # Check for self-extracting (SFX) RAR stub preamble within the first 1 MiB.
+    stream.seek(0)
+    probe = stream.read(1024 * 1024)
+    idx5 = probe.find(RAR5_MAGIC)
+    idx4 = probe.find(RAR4_MAGIC)
+    if idx5 != -1 and (idx4 == -1 or idx5 < idx4):
+        return _list_rar5_stream(
+            stream,
+            max_members=max_members,
+            depth=depth,
+            enclosing_archive_path=enclosing_archive_path,
+            start_offset=idx5 + len(RAR5_MAGIC),
+        )
+    if idx4 != -1:
+        return _list_rar4_stream(
+            stream,
+            max_members=max_members,
+            depth=depth,
+            enclosing_archive_path=enclosing_archive_path,
+            start_offset=idx4 + len(RAR4_MAGIC),
         )
     raise ArchiveError(f"Unrecognized RAR signature: {magic!r}")
 
@@ -1166,14 +1207,14 @@ def list_archive(
     expand_nested: bool = True,
     max_nested_depth: int = DEFAULT_MAX_NESTED_DEPTH,
     max_nested_bytes: int = DEFAULT_MAX_NESTED_BYTES,
-    max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
-    max_members: int = DEFAULT_MAX_MEMBERS,
+    max_stream_bytes: int = 0,
+    max_members: int = 0,
 ) -> ArchiveListing:
     """List a local archive file's members without extracting any files to disk.
 
-    Never hydrates Windows OneDrive offline placeholders. Applies `max_stream_bytes` guard only
-    to sequential compressed tar streams (`.tar.gz`, `.tar.bz2`, `.tar.xz`); `.zip`, `.rar`,
-    and uncompressed `.tar` are O(headers) seekable regardless of archive size.
+    Never hydrates Windows OneDrive offline placeholders. Local archive listing imposes no
+    archive size or member count ceiling by default (`max_stream_bytes=0`, `max_members=0`),
+    indexing any archive regardless of size unless explicit positive bounds are passed.
     """
     p = Path(path)
     fmt = detect_archive_format(p.name)
@@ -1389,8 +1430,8 @@ def scan_local_archives(
     max_archives: int = 0,
     expand_nested: bool = True,
     max_nested_depth: int = DEFAULT_MAX_NESTED_DEPTH,
-    max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
-    max_members: int = DEFAULT_MAX_MEMBERS,
+    max_stream_bytes: int = 0,
+    max_members: int = 0,
     skip_unchanged: Mapping[str, tuple[int, str | None]] | None = None,
     on_archive: Callable[[ScannedArchive], None] | None = None,
 ) -> list[ScannedArchive]:

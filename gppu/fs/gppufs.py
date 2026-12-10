@@ -32,7 +32,8 @@ from fsspec.utils import stringify_path
 from fsspec.utils import tokenize
 from ..core import ShardUUID
 from ..gppu import TimeSpan, full_path, Warn
-from . import handlers, CACHE, UNSAFE, _display_order, _metadata_text, _modified, _probe_name, _scratch
+from . import archives, handlers, CACHE, UNSAFE, _display_order, _metadata_text, _modified, _probe_name, _scratch
+from .archive_recognition import recognize_archive_listing
 
 
 def uuid_create(shard: int) -> ShardUUID:
@@ -770,8 +771,21 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
   def _stored_many(self, keys: list[str]) -> dict[str, tuple[dict, list[dict] | None]]:
     """`_stored` of a folder's entries, each index asked once for all of them it holds."""
     owners: dict[str, dict[str, str]] = {}
+    parent_archive: dict[str | None, str | None] = {}
+    archive_owner: dict[str, str | None] = {}
     for key in keys:
-      if (owner := self._owner(key)) is not None:
+      parent = self._parent_key(key)
+      if parent not in parent_archive:
+        parent_archive[parent] = (parent if parent and parent.casefold().endswith(handlers.ARCHIVES) and self.fs.isfile(self._path(parent))
+                                  else (self._archive_parent(parent) if parent else None))
+      arc = parent_archive[parent]
+      if arc is not None:
+        if arc not in archive_owner:
+          archive_owner[arc] = self._owner(arc)
+        owner = archive_owner[arc]
+      else:
+        owner = self._owner(key)
+      if owner is not None:
         owners.setdefault(owner, {})[self._relative(key, owner)] = key
     found = {}
     for owner, relative in owners.items():
@@ -920,13 +934,29 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
 
   def _live(self, key: str, *, container: bool = False) -> None:
     """Parse what is at and below key, asked for with refresh=True: on this host in place; on any other store, or in
-    an archive, each file a handler reads fetched alone into the cache, read and removed, nothing else fetched."""
+    an archive, each file a handler reads fetched alone into the cache, read and removed, nothing else fetched.
+    RAR containers are never unpacked: refreshing one re-reads only its header index."""
+    if container and key.casefold().endswith('.rar'):
+      return self._identify_members(key, replace=True)
     archive_metadata = self._stored(key)[0] if container else None
     with self._filesystem(key, container=container) as (fs, source):
       fs.invalidate_cache()
       if isinstance(fs, LocalFileSystem):
         return self._parse(key, Path(source))
       native = self._inventory(fs, source)
+      if container and archive_metadata is not None:
+        base = PurePosixPath(source)
+        file_paths, dir_paths = [], []
+        for name, item in native.items():
+          if name == source:
+            continue
+          rel = PurePosixPath(name).relative_to(base).as_posix() if source else name
+          if rel and rel != '.':
+            (dir_paths if item['type'] == 'directory' else file_paths).append(rel)
+        recognition = recognize_archive_listing(file_paths, archive_name=PurePosixPath(key).name, dir_paths=dir_paths)
+        archive_metadata = json.loads(json.dumps(archive_metadata, default=_metadata_text))
+        archive_metadata['gppu'].setdefault('record', {}).setdefault('data', {})['archive_content'] = recognition.to_dict()
+        archive_metadata['gppu']['archive_content'] = recognition.to_dict()
       self._parse_listed(key, fs, native, source, in_archive=fs is not self.fs, archive_metadata=archive_metadata)
 
   def _parse_listed(self, key: str, fs: AbstractFileSystem, native: dict[str, dict], source: str, *,
@@ -995,30 +1025,108 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       if stored[1] is None:
         self._identify_members(archive)
 
-  def _identify_members(self, key: str) -> None:
-    """Identify an archive's members from its listing, by probe from stand-ins of their names; no member is read."""
-    metadata = self._stored(key)[0]
-    with self._filesystem(key, container=True) as (fs, source):
-      native = self._inventory(fs, source)
+  def _identify_members(self, key: str, *, replace: bool = False) -> None:
+    """Identify an archive's members strictly from its header listing without reading or unpacking any member bytes.
+    Computes listing-only content recognition (`archive_content`) and stores it on the archive row."""
+    metadata = json.loads(json.dumps(self._stored(key)[0], default=_metadata_text))
     rows: dict[str, tuple[dict, list | None]] = {key: (metadata, [])}
     members: dict[str, list[dict]] = {key: []}
-    for name in sorted(native, key=lambda name: (native[name]['type'] != 'directory', name.casefold())):
-      relative = PurePosixPath(name).relative_to(PurePosixPath(source)).as_posix() if source else name
-      if relative in ('', '.') or self._index_name.fullmatch(PurePosixPath(name).name):
+
+    if isinstance(self.fs, LocalFileSystem) and self._archive_parent(key) is None and os.path.isfile(self._path(key)):
+      listing = archives.list_archive(
+        self._path(key),
+        expand_nested=False,
+        max_stream_bytes=0,
+        max_members=0,
+      )
+      if listing.error:
+        raise ValueError(f'{key}: {listing.error}')
+      if listing.skipped_reason:
+        raise OSError(f'{key}: archive skipped ({listing.skipped_reason})')
+      if listing.content is not None:
+        content_dict = listing.content.to_dict()
+        metadata['gppu'].setdefault('record', {}).setdefault('data', {})['archive_content'] = content_dict
+        metadata['gppu']['archive_content'] = content_dict
+      ignored_dirs: set[str] = set()
+      for member in listing.members:
+        relative = member.member_path
+        if not relative or relative == '.' or self._index_name.fullmatch(member.name):
+          continue
+        parent_rel = member.parent_path
+        if ignored_dirs and parent_rel and any(anc in ignored_dirs for anc in (
+          parent_rel, *(p.as_posix() for p in PurePosixPath(parent_rel).parents if p != PurePosixPath('.'))
+        )):
+          continue
+        record = _probe_name(member.name, member.is_dir, member.size)
+        if member.is_dir and record.type == 'ignored':
+          ignored_dirs.add(relative)
+        if self._unindexed(record, member.is_dir):
+          continue
+        item = {'name': relative, 'type': 'directory' if member.is_dir else 'file',
+                'size': 0 if member.is_dir else int(member.size), 'mtime': member.modified_at}
+        address = self._member_address(key, relative)
+        rows[address] = self._row(address, item, record, Path(member.name)), [] if member.is_dir else None
+        parent = self._member_address(key, parent_rel or '.')
+        members.setdefault(parent, []).append({'path': address, 'type': item['type'], 'ino': None})
+    else:
+      with self._filesystem(key, container=True) as (fs, source):
+        native = self._inventory(fs, source)
+      file_paths: list[str] = []
+      dir_paths: list[str] = []
+      for name in sorted(native, key=lambda name: (native[name]['type'] != 'directory', name.casefold())):
+        relative = PurePosixPath(name).relative_to(PurePosixPath(source)).as_posix() if source else name
+        if relative in ('', '.') or self._index_name.fullmatch(PurePosixPath(name).name):
+          continue
+        item = native[name]
+        (dir_paths if item['type'] == 'directory' else file_paths).append(relative)
+        address = self._member_address(key, relative)
+        record = _probe_name(PurePosixPath(name).name, item['type'] == 'directory', item.get('size'))
+        if self._unindexed(record, item['type'] == 'directory'):
+          continue
+        rows[address] = self._row(address, item, record, Path(PurePosixPath(name).name)), \
+          [] if item['type'] == 'directory' else None
+        parent = self._member_address(key, PurePosixPath(relative).parent.as_posix())
+        members.setdefault(parent, []).append({'path': address, 'type': item['type'], 'ino': None})
+      content_dict = recognize_archive_listing(
+        file_paths, archive_name=PurePosixPath(key).name, dir_paths=dir_paths
+      ).to_dict()
+      metadata['gppu'].setdefault('record', {}).setdefault('data', {})['archive_content'] = content_dict
+      metadata['gppu']['archive_content'] = content_dict
+
+    for address, listing_children in members.items():
+      if address not in rows:
         continue
-      address = self._member_address(key, relative)
-      item = native[name]
-      record = _probe_name(PurePosixPath(name).name, item['type'] == 'directory', item.get('size'))
-      if self._unindexed(record, item['type'] == 'directory'):
-        continue
-      rows[address] = self._row(address, item, record, Path(PurePosixPath(name).name)), \
-        [] if item['type'] == 'directory' else None
-      parent = self._member_address(key, PurePosixPath(relative).parent.as_posix())
-      members.setdefault(parent, []).append({'path': address, 'type': item['type'], 'ino': None})
-    for address, listing in members.items():
-      listing.sort(key=lambda entry: (entry['type'] != 'directory', entry['path'].casefold()))
-      rows[address] = rows[address][0], listing
-    self._store(key, rows, members[key])
+      listing_children.sort(key=lambda entry: (entry['type'] != 'directory', entry['path'].casefold()))
+      rows[address] = rows[address][0], listing_children
+    self._store(key, rows, members[key], replace_below=replace, update_root=True)
+
+  def index_archive(self, path: str | Path, *, force: bool = False) -> list[dict]:
+    """Index an archive strictly from its header listing (zero extraction, no size or member cap) and return its
+    immediate child rows. Re-reads headers when the archive has not been listed yet, changed on disk, lacks
+    `archive_content` recognition, or `force=True`."""
+    with self._lock:
+      key = self._key(path)
+      prev = self._stored(key)
+      needs_index = force or prev is None or prev[1] is None
+      if not needs_index:
+        row = prev[0]
+        rec_data = (row.get('gppu', {}).get('record') or {}).get('data') or {}
+        if 'archive_content' not in rec_data:
+          needs_index = True
+        elif isinstance(self.fs, LocalFileSystem) and self._archive_parent(key) is None and os.path.isfile(self._path(key)):
+          stat = os.stat(self._path(key), follow_symlinks=False)
+          if (row.get('mtime'), row.get('size')) != (stat.st_mtime, stat.st_size):
+            needs_index = True
+      if prev is None:
+        self._entry(path, refresh=False, _enrich=False)
+      elif needs_index and isinstance(self.fs, LocalFileSystem) and self._archive_parent(key) is None and os.path.isfile(self._path(key)):
+        item = self.fs.info(self._path(key))
+        record = handlers.probe(Path(self._path(key)))
+        fresh = self._row(key, item, record, Path(self._path(key)), id=prev[0]['gppu'].get('id'))
+        self._store(key, {key: (fresh, None)}, prev[1] or [], update_root=True)
+      if needs_index:
+        self._identify_members(key, replace=True)
+      return self._listing(path, detail=True, recurse=False, refresh=False, live=False)
 
   def _parse(self, key: str, local: Path) -> None:
     """Parse every entry at and below key on this host's disk through gppu's handlers: each its handler's record, and a
@@ -1143,7 +1251,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     name = key.split('::', 1)[0].casefold()
     if name.endswith('.zip'):
       return 'zip://::' + key
-    if name.endswith('.tar.gz'):
+    if name.endswith(('.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz', '.tar')):
       return 'tar://::' + key
     if name.endswith('.rar'):
       return 'gppu-rar://::' + key
@@ -1204,7 +1312,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     false, and a folder's totals are then unknown."""
     folder = self._folder(record)
     names = [record.type]
-    if path.name.casefold().endswith(handlers.ARCHIVES):
+    if not folder and path.name.casefold().endswith(handlers.ARCHIVES):
       names.append('archive')
     gppu = {'id': id or str(uuid_create(0x100A)), 'path': str(path), 'type': 'folder' if folder else 'file',
             'size': 0 if folder else int(record.meta.get('size', 0)), 'modified_at': _modified(item),
@@ -1220,27 +1328,48 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
                 probed_at=probed_at and str(probed_at))
     return {**item, 'name': key, 'gppu': gppu}
 
-  def _store(self, key: str, rows: dict[str, tuple[dict, list | None]], listing: list[dict] | None) -> None:
+  def _store(self, key: str, rows: dict[str, tuple[dict, list | None]], listing: list[dict] | None, *,
+             replace_below: bool = False, update_root: bool = False) -> None:
     """Add identified rows the index does not hold yet and record the folder's live child listing."""
     grouped: dict[str, list[tuple]] = {}
     anchor = self._anchor(key, rows[key][0]['type'] == 'directory' if key in rows else listing is not None)
+    shared_owner = self._owner(key, anchor) if update_root else None
     for child_key, (metadata, members) in rows.items():
-      owner = self._owner(child_key, anchor)
-      value = json.loads(json.dumps(metadata, default=_metadata_text))
-      value['name'] = self._relative(child_key, owner)
-      value['gppu']['path'] = value['name']
-      grouped.setdefault(owner, []).append((value['name'], json.dumps(value, default=_metadata_text),
+      owner = shared_owner if shared_owner is not None else self._owner(child_key, anchor)
+      rel = self._relative(child_key, owner)
+      value = {**metadata, 'name': rel, 'gppu': {**metadata['gppu'], 'path': rel}}
+      value['gppu'].pop('name', None)
+      value['gppu'].pop('parent', None)
+      grouped.setdefault(owner, []).append((rel, json.dumps(value, default=_metadata_text),
         None if members is None else json.dumps([
           {**entry, 'path': self._relative(entry['path'], owner)} for entry in members])))
     with self.run():
+      if replace_below:
+        owner = self._owner(key, anchor)
+        relative = self._relative(key, owner)
+        with self._database(owner, write=True) as database:
+          prefix = relative + '/'
+          database.execute('DELETE FROM gppufs_entries WHERE substr(path,1,?)=?', (len(prefix), prefix))
       for owner, values in grouped.items():
         with self._database(owner, write=True) as database:
           database.executemany('INSERT INTO gppufs_entries VALUES (?, ?, ?) ON CONFLICT(path) DO NOTHING', values)
       if listing is not None:
         owner = self._owner(key, anchor)
+        relative = self._relative(key, owner)
+        children_json = json.dumps([{**entry, 'path': self._relative(entry['path'], owner)} for entry in listing])
         with self._database(owner, write=True) as database:
-          database.execute('UPDATE gppufs_entries SET children=? WHERE path=?', (json.dumps([
-            {**entry, 'path': self._relative(entry['path'], owner)} for entry in listing]), self._relative(key, owner)))
+          if update_root and key in rows:
+            existing = database.execute("SELECT metadata->>'$.gppu.id' FROM gppufs_entries WHERE path=?", (relative,)).fetchone()
+            root_meta = json.loads(json.dumps(rows[key][0], default=_metadata_text))
+            root_meta['name'] = relative
+            root_meta['gppu']['path'] = relative
+            root_meta['gppu'].pop('name', None)
+            root_meta['gppu'].pop('parent', None)
+            meta_json = _identified(json.dumps(root_meta, default=_metadata_text), existing[0] if existing else None)
+            database.execute('UPDATE gppufs_entries SET metadata=?, children=? WHERE path=?',
+                             (meta_json, children_json, relative))
+          else:
+            database.execute('UPDATE gppufs_entries SET children=? WHERE path=?', (children_json, relative))
         grouped.setdefault(owner, [])
       for owner in grouped:
         self._bound(owner)
@@ -1542,8 +1671,11 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         return rows if detail else [row['name'] for row in rows]
       if live:
         metadata = self._entry(path, refresh=refresh, _enrich=False)
-        if 'archive' in metadata['gppu']['handlers']:
-          if refresh:
+        if metadata['type'] != 'directory' and 'archive' in metadata['gppu']['handlers']:
+          if key.casefold().endswith('.rar'):
+            if refresh or self._stored(key)[1] is None:
+              self._identify_members(key, replace=refresh)
+          elif refresh:
             self._live(key, container=True)
           elif self._stored(key)[1] is None:
             self._identify_members(key)
