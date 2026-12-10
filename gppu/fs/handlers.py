@@ -1749,7 +1749,7 @@ class SessionFolderHandler(FolderHandler):
         .system_generated/logs/chunks holds pieces of the transcripts beside it, cut mid-message, and is not entered."""
         for member in sorted(path.iterdir()):
             found = probe(member)
-            if found.type in FOLDERS and not member.match(AGY_CHUNKS):
+            if (found.type in FOLDERS or (member.is_dir() and member.name == ".system_generated")) and not member.match(AGY_CHUNKS):
                 yield from cls._sessions(member)
             elif found.type == "session":
                 yield SessionHandler.parse(member)
@@ -1767,9 +1767,17 @@ FOLDERS = tuple(handler.type for handler in HANDLERS.values() if issubclass(hand
 
 
 _PROBE_CONFIG = {
-  "ignored_suffixes": (".tmp", ".bak", ".swp"),
-  "ignored_prefixes": ("~$",),
-  "ignored_names": ("Thumbs.db", ".DS_Store", "desktop.ini"),
+  "ignored_suffixes": (
+    ".tmp", ".temp", ".bak", ".backup", ".swp", ".swo", ".swn", ".orig", ".old",
+    ".part", ".crdownload", ".partial", ".dmp", ".log1", ".log2", ".blf",
+    ".regtrans-ms", ".sys", ".pyc", ".pyo", ".lck", ".lock", ".pid",
+  ),
+  "ignored_prefixes": ("~$", ".~"),
+  "ignored_names": (
+    "Thumbs.db", "ehthumbs.db", ".DS_Store", "desktop.ini",
+    "NTUSER.DAT", "ntuser.ini", "pagefile.sys", "hiberfil.sys", "swapfile.sys",
+    "DumpStack.log", "DumpStack.log.tmp",
+  ),
   "ignored_folders": tuple(sorted(IGNORED_DIR_NAMES)),
   "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity/brain/*", ".gemini/antigravity-cli/brain/*"),
   "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
@@ -1781,6 +1789,7 @@ _PROBE_CONFIG = {
   "named_handlers": {"conversations.json": "ExportHandler", "conversations-*.json": "ExportHandler"},
 }
 _IGNORED_NAMES_FOLD = frozenset(name.casefold() for name in _PROBE_CONFIG["ignored_names"])
+_IGNORED_SUFFIXES_FOLD = frozenset(suf.casefold() for suf in _PROBE_CONFIG["ignored_suffixes"])
 _NON_EMAIL_MSG_DIRS_FOLD = frozenset(
     {"msgs", "_tcl_data", "_tk_data", "locale", "locales", "i18n", "l10n", "_internal"}
 )
@@ -1794,9 +1803,30 @@ _NON_SESSION_JSONL_DIRS_FOLD = frozenset(
 _YEAR_DIR_RE = re.compile(r"^20\d{2}$")
 
 
-def is_ignored_folder(name: str) -> bool:
-    """Whether a directory name matches probe's ignored-folder rules (case-insensitive single source of truth)."""
-    return bool(name) and name.casefold() in IGNORED_DIR_NAMES_FOLD
+def is_ignored_folder(name: str, *, include_dot_dirs: bool = True) -> bool:
+    """Whether a directory name matches probe's ignored-folder rules (dot-folders + named noise dirs)."""
+    if not name:
+        return False
+    if include_dot_dirs and name.startswith(".") and name not in (".", ".."):
+        return True
+    return name.casefold() in IGNORED_DIR_NAMES_FOLD
+
+
+def is_ignored_file(name: str) -> bool:
+    """Whether a file name matches probe's ignored-file rules (temp, backup, lock, OS system/registry files)."""
+    if not name:
+        return False
+    low = name.casefold()
+    if low in _IGNORED_NAMES_FOLD or low.startswith("ntuser.dat"):
+        return True
+    if low.endswith("~") or any(name.startswith(p) for p in _PROBE_CONFIG["ignored_prefixes"]):
+        return True
+    if ".bak." in low or ".tmp." in low:
+        return True
+    dot_pos = low.rfind(".")
+    if dot_pos > 0 and low[dot_pos:] in _IGNORED_SUFFIXES_FOLD:
+        return True
+    return False
 
 
 def is_non_email_msg(parts: Sequence[str], name: str) -> bool:
@@ -1866,14 +1896,10 @@ def probe_path(path: str | Path) -> dict:
     "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc),
   }
 
-  result["ignored"] = bool(path.name) and (
-    path.suffix.casefold() in _CONFIG["ignored_suffixes"]
-    or any(path.name.startswith(p) for p in _CONFIG["ignored_prefixes"])
-    or path.name.casefold() in _IGNORED_NAMES_FOLD
-    or result["folder"] and (
-      is_ignored_folder(path.name)
-      or bool(attributes & 0x4)
-    )
+  is_session_folder = result["folder"] and any(path.match(p) for p in _CONFIG["session_folders"])
+  result["ignored"] = bool(path.name) and not is_session_folder and (
+    bool(attributes & 0x4)
+    or (is_ignored_folder(path.name) if result["folder"] else is_ignored_file(path.name))
   )
 
   result["type"] = next(
@@ -1946,18 +1972,32 @@ def probe(path: str | Path) -> Record:
     return record
 
 
-def probe_name(name: str, directory: bool, size: int | None = None, *, parent_parts: Sequence[str] = ()) -> Record:
+def probe_name(
+    name: str,
+    directory: bool,
+    size: int | None = None,
+    *,
+    parent_parts: Sequence[str] = (),
+    ignore_dot_dirs: bool = True,
+) -> Record:
     """In-memory equivalent of `probe()` for an entry known only by name, kind, and size (zero disk I/O)."""
     cfg = _PROBE_CONFIG
     entry_name = str(name or "").strip() or "entry"
     dot_pos = entry_name.rfind(".")
     suffix = entry_name[dot_pos:].casefold() if dot_pos > 0 else ""
     parts = (*parent_parts, entry_name)
-    ignored = bool(entry_name) and (
-        suffix in cfg["ignored_suffixes"]
-        or any(entry_name.startswith(p) for p in cfg["ignored_prefixes"])
-        or entry_name.casefold() in _IGNORED_NAMES_FOLD
-        or (directory and is_ignored_folder(entry_name))
+    is_session_folder = directory and (
+        any(fnmatch.fnmatch(entry_name.casefold(), pat.casefold()) for pat in cfg["session_folders"] if "/" not in pat)
+        or (bool(parent_parts) and any(
+            fnmatch.fnmatch("/".join(p.casefold() for p in parts[-len(pat.split("/")):]), pat.casefold())
+            for pat in cfg["session_folders"]
+            if "/" in pat and len(parts) >= len(pat.split("/"))
+        ))
+    )
+    ignored = bool(entry_name) and not is_session_folder and (
+        is_ignored_folder(entry_name, include_dot_dirs=ignore_dot_dirs)
+        if directory
+        else is_ignored_file(entry_name)
     )
     record = Record(name=entry_name)
     if not directory:
@@ -1967,7 +2007,7 @@ def probe_name(name: str, directory: bool, size: int | None = None, *, parent_pa
         return record
     handler_name: str
     if directory:
-        if any(fnmatch.fnmatch(entry_name.casefold(), pat.casefold()) for pat in cfg["session_folders"] if "/" not in pat):
+        if is_session_folder:
             handler_name = "SessionFolderHandler"
         elif parent_parts and _is_partitioned_root_path(parts, entry_name):
             handler_name = cfg["partitioned_folders"][entry_name]

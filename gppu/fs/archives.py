@@ -396,7 +396,7 @@ def _ignored_dir_prefix(norm_path: str, *, is_dir: bool) -> str | None:
     parts = norm_path.split("/")
     limit = len(parts) if is_dir else len(parts) - 1
     for idx in range(limit):
-        if handlers.is_ignored_folder(parts[idx]):
+        if handlers.is_ignored_folder(parts[idx], include_dot_dirs=False):
             return "/".join(parts[: idx + 1])
     return None
 

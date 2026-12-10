@@ -1136,7 +1136,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
             anc, _, _ = anc.rpartition('/')
           if skipped:
             continue
-        record = _probe_name(member.name, member.is_dir, member.size)
+        record = _probe_name(member.name, member.is_dir, member.size, ignore_dot_dirs=False)
         if member.is_dir and record.type == 'ignored':
           ignored_dirs.add(relative)
         if self._unindexed(record, member.is_dir):

@@ -495,16 +495,6 @@ def identify_folder(
     in_archive = any(p.casefold() in ARCHIVE_DIR_NAMES for p in norm_parts)
     base_flags = Flags.RO if in_archive else Flags.NONE
 
-    if name_fold in IGNORED_DIR_NAMES_FOLD:
-        return FolderIdentity(
-            type="ignored",
-            kind="ignored",
-            name=name,
-            signals=(f"ignored_dir:{name}",),
-            in_archive=in_archive,
-            flags=base_flags | Flags.HIDDEN,
-        )
-
     if _is_session_folder_parts(norm_parts):
         return FolderIdentity(
             type="sessionfolder",
@@ -513,6 +503,16 @@ def identify_folder(
             signals=("session_folder_path",),
             in_archive=in_archive,
             flags=base_flags,
+        )
+
+    if name_fold in IGNORED_DIR_NAMES_FOLD or (name.startswith(".") and name not in (".", "..")):
+        return FolderIdentity(
+            type="ignored",
+            kind="ignored",
+            name=name,
+            signals=(f"ignored_dir:{name}",),
+            in_archive=in_archive,
+            flags=base_flags | Flags.HIDDEN,
         )
 
     signals: list[str] = []

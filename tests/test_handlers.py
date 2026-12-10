@@ -801,9 +801,9 @@ def test_a_filesystem_root_is_never_ignored(tmp_path: Path) -> None:
 
 
 def test_a_dot_folder_is_walked_and_venv_and_git_are_not(tmp_path: Path) -> None:
-  """Alex, 2026-09-17 03:51: "all files can be potentially indexd., It is critical that secrets are
-  indexed. I have lost lots of secrets because of ignored dot files" and "venv, .git are ignored".
-  So the dot prefix is not a rule and the hidden attribute is not a rule; the named list is."""
+  """Alex, 2026-12-10: dot folders (e.g. home dot-directories) and temp/backup/system extensions
+  (.tmp, .bak, *.bak.*, .backup, NTUSER.DAT*, etc.) are ignored, while dot files (.env, .bashrc)
+  and explicit session_folders (.hermes, .gemini/antigravity*) are preserved."""
 
   store = tmp_path / '.claude' / 'projects'
   store.mkdir(parents=True)
@@ -811,19 +811,22 @@ def test_a_dot_folder_is_walked_and_venv_and_git_are_not(tmp_path: Path) -> None
   secrets = tmp_path / '.ssh'
   secrets.mkdir()
   (secrets / 'id_ed25519').write_text('key', encoding='utf-8')
+  dot_env = tmp_path / '.env'
+  dot_env.write_text('SECRET=1\n', encoding='utf-8')
   if os.name == 'nt':
     subprocess.run(['attrib', '+H', str(secrets)], check=True)
-  for name in ('.git', 'venv', '.venv'):
+  for name in ('.git', 'venv', '.venv', '.aws', '.cargo', '.azure'):
     folder = tmp_path / name
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     (folder / 'inside.txt').write_text('inside', encoding='utf-8')
 
-  assert probe(tmp_path / '.claude').type == 'folder'
+  assert probe(tmp_path / '.claude').type == 'ignored'
   assert probe(store).type == 'folder'
   assert probe(store / 'session.jsonl').type == 'session'
-  assert probe(secrets).type == 'folder'
+  assert probe(secrets).type == 'ignored'
   assert probe(secrets / 'id_ed25519').type == 'file'
-  for name in ('.git', 'venv', '.venv'):
+  assert probe(dot_env).type == 'file'
+  for name in ('.git', 'venv', '.venv', '.aws', '.cargo', '.azure'):
     assert probe(tmp_path / name).type == 'ignored'
   assert 'ignored' not in HANDLERS
 
@@ -1134,21 +1137,32 @@ def test_agy_user_request_envelope_and_antigravity_brain_folder(tmp_path: Path) 
 
 
 def test_probe_path_and_probe_name_share_case_insensitive_ignored_folders(tmp_path: Path) -> None:
-    """probe_path and probe_name share the unified ignored-folder rules case-insensitively while
-    keeping user dot-folders (.claude, .codex, .hermes, .openclaw, .obsidian, .env, .ssh) indexed."""
-    for name in ('cache', 'Node_Modules', '__MACOSX', 'site-packages', '.bun', '.pytest_cache', '.ruff_cache'):
+    """probe_path and probe_name ignore dot-folders (except explicit session_folders like .hermes) and
+    named noise dirs, plus temp/backup/system file extensions, while preserving regular dot-files."""
+    for name in ('cache', 'Node_Modules', '__MACOSX', 'site-packages', '.bun', '.pytest_cache', '.ruff_cache', '.claude', '.codex', '.aws', '.obsidian', '.ssh'):
         folder = tmp_path / name
         folder.mkdir()
         assert handlers_module.is_ignored_folder(name)
         assert probe(folder).type == 'ignored'
         assert handlers_module.probe_name(name, True).type == 'ignored'
 
-    for kept in ('.claude', '.codex', '.hermes', '.openclaw', '.obsidian', '.env', '.ssh'):
-        folder = tmp_path / kept
-        folder.mkdir()
-        assert not handlers_module.is_ignored_folder(kept)
-        assert probe(folder).type != 'ignored'
-        assert handlers_module.probe_name(kept, True).type != 'ignored'
+    hermes = tmp_path / '.hermes'
+    hermes.mkdir()
+    assert probe(hermes).type == 'sessionfolder'
+    assert handlers_module.probe_name('.hermes', True).type == 'sessionfolder'
+
+    for ign_file in ('DumpStack.log.tmp', '.bashrc.bak.20261028-144310.40e4694a', '.claude.json.backup', 'NTUSER.DAT', 'ntuser.dat.LOG1', 'pagefile.sys', 'note.swp', 'file.part'):
+        f = tmp_path / ign_file
+        f.write_text('x', encoding='utf-8')
+        assert handlers_module.is_ignored_file(ign_file), ign_file
+        assert probe(f).type == 'ignored', ign_file
+        assert handlers_module.probe_name(ign_file, False, 10).type == 'ignored', ign_file
+
+    for kept_file in ('.bashrc', '.gitconfig', '.env', '.claude.json', 'package.json'):
+        f = tmp_path / kept_file
+        f.write_text('x', encoding='utf-8')
+        assert not handlers_module.is_ignored_file(kept_file), kept_file
+        assert probe(f).type == 'file', kept_file
 
 
 def test_probe_avoids_false_positive_sessions_emails_and_partitioned_roots(tmp_path: Path) -> None:

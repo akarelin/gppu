@@ -962,9 +962,9 @@ def _scratch(prefix: str) -> tempfile.TemporaryDirectory:
   return tempfile.TemporaryDirectory(prefix=prefix, dir=CACHE)
 
 
-def _probe_name(name: str, directory: bool, size: int | None = None) -> handlers.Record:
+def _probe_name(name: str, directory: bool, size: int | None = None, **kwargs: Any) -> handlers.Record:
   """What probe says of an entry known only by its name, whether it is a folder and its size; zero disk I/O."""
-  return handlers.probe_name(name, directory, size)
+  return handlers.probe_name(name, directory, size, **kwargs)
 
 
 def _modified(native: dict) -> datetime | None:
