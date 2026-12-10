@@ -501,7 +501,8 @@ def catalog(records: list[dict], **location_types: Any) -> GppuCatalog:
                 return None
         return r
     rows = [r['data'] | {'uid': r['id'], 'canonical': r['meta']['uri'], 'id': r['id'], 'name': r['meta'].get('display_name'),
-                         'parent': r['parent_id'], 'connection': top['id']}
+                         'parent': r['parent_id'], 'connection': top['id'],
+                         **{k: r[k] for k in ('kind', 'synced_to_id', 'synced_to_uri', 'sync_provider') if r.get(k) is not None}}
             for r in records.values() if (top := root(r))]
     connections = {r['uid']: {'kind': urlsplit(r['canonical']).scheme} for r in rows if r['connection'] == r['uid']}
     return GppuCatalog({'locations': rows, 'connections': connections}, location_types={'smb': SmbFileSystem, **location_types})
