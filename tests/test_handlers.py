@@ -1131,3 +1131,21 @@ def test_agy_user_request_envelope_and_antigravity_brain_folder(tmp_path: Path) 
     brain = tmp_path / '.gemini' / 'antigravity' / 'brain' / AGY_UID
     (brain / '.system_generated').mkdir(parents=True)
     assert probe(brain).type == 'sessionfolder'
+
+
+def test_probe_path_and_probe_name_share_case_insensitive_ignored_folders(tmp_path: Path) -> None:
+    """probe_path and probe_name share the unified ignored-folder rules case-insensitively while
+    keeping user dot-folders (.claude, .codex, .hermes, .openclaw, .obsidian, .env, .ssh) indexed."""
+    for name in ('cache', 'Node_Modules', '__MACOSX', 'site-packages', '.bun', '.pytest_cache', '.ruff_cache'):
+        folder = tmp_path / name
+        folder.mkdir()
+        assert handlers_module.is_ignored_folder(name)
+        assert probe(folder).type == 'ignored'
+        assert handlers_module.probe_name(name, True).type == 'ignored'
+
+    for kept in ('.claude', '.codex', '.hermes', '.openclaw', '.obsidian', '.env', '.ssh'):
+        folder = tmp_path / kept
+        folder.mkdir()
+        assert not handlers_module.is_ignored_folder(kept)
+        assert probe(folder).type != 'ignored'
+        assert handlers_module.probe_name(kept, True).type != 'ignored'

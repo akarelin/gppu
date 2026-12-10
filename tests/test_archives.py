@@ -641,3 +641,159 @@ def test_list_archive_supports_cooperative_cancel_and_progress(tmp_path: Path):
     trunc_rar.write_bytes(b"Rar!\x1a\x07\x01\x00\x00\x00\x00\x00\x20\x01\x00")
     with pytest.raises(ArchiveError):
         list_archive(trunc_rar, expand_nested=False)
+
+
+def test_archive_listing_prunes_ignored_folders_and_keeps_dot_user_data(tmp_path: Path) -> None:
+    """Ignored folders (node_modules, .venv, site-packages, .bun, Cache, __MACOSX, .git) are recorded
+    once as directory boundaries with zero descendants, while user dot-folders (.claude, .hermes,
+    .openclaw, .obsidian) remain fully indexed."""
+    zip_path = tmp_path / "handoff.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("Handoff/README.md", "hi")
+        zf.writestr("Handoff/.claude/projects/demo/session.jsonl", "{}")
+        zf.writestr("Handoff/.hermes/sessions/session_01.json", "{}")
+        zf.writestr("Handoff/app/Node_Modules/pkg/a.js", "a")
+        zf.writestr("Handoff/app/Node_Modules/pkg/sub/b.js", "b")
+        zf.writestr("Handoff/.bun/install/cache/x.bin", "x")
+        zf.writestr("Handoff/py/.venv/Lib/site-packages/mod.py", "m")
+        zf.writestr("Handoff/repo/.git/HEAD", "ref: refs/heads/main\n")
+        zf.writestr("Handoff/repo/.git/objects/00/abc", "obj")
+        zf.writestr("__MACOSX/Handoff/._README.md", "mac")
+
+    pruned = list_archive(zip_path, expand_nested=False)
+    paths = {m.member_path for m in pruned.members}
+    assert "Handoff/README.md" in paths
+    assert "Handoff/.claude/projects/demo/session.jsonl" in paths
+    assert "Handoff/.hermes/sessions/session_01.json" in paths
+    # Ignored boundaries recorded once with zero descendants
+    for boundary in ("Handoff/app/Node_Modules", "Handoff/.bun", "Handoff/py/.venv", "Handoff/repo/.git", "__MACOSX"):
+        assert boundary in paths
+        assert not any(p.startswith(boundary + "/") for p in paths)
+    assert pruned.ignored_members_skipped == 7
+    assert pruned.to_archive_data()["ignored_members_skipped"] == 7
+    # Pruned .git boundary still preserves git_repository recognition alongside LLM sessions
+    assert pruned.content is not None
+    kinds = {d.kind for d in pruned.content.datasets}
+    assert "llm_sessions" in kinds
+
+    # Opt-out returns full unpruned listing
+    full = list_archive(zip_path, expand_nested=False, prune_ignored_dirs=False)
+    assert full.ignored_members_skipped == 0
+    assert "Handoff/app/Node_Modules/pkg/a.js" in {m.member_path for m in full.members}
+
+    # Same pruning on RAR5 headers
+    rar_entries = [
+        ("repo/main.py", b"print(1)", False),
+        ("repo/.git/HEAD", b"ref: refs/heads/master\n", False),
+        ("repo/.git/config", b"[core]\n", False),
+        ("repo/node_modules/a/index.js", b"1", False),
+        ("repo/node_modules/b/index.js", b"2", False),
+    ]
+    rar_path = tmp_path / "repo.rar"
+    rar_path.write_bytes(_build_synthetic_rar5(rar_entries))
+    rar_listing = list_archive(rar_path, expand_nested=False)
+    rar_paths = {m.member_path for m in rar_listing.members}
+    assert "repo/main.py" in rar_paths
+    assert "repo/.git" in rar_paths
+    assert "repo/node_modules" in rar_paths
+    assert "repo/node_modules/a/index.js" not in rar_paths
+    assert rar_listing.ignored_members_skipped == 4
+    assert rar_listing.content is not None and rar_listing.content.primary_kind == "git_repository"
+
+
+def test_gzipped_tar_with_plain_tar_extension_auto_detects(tmp_path: Path) -> None:
+    """A gzip-compressed tarball named .tar (without .gz) lists cleanly via auto-detection."""
+    import io, tarfile
+
+    tar_path = tmp_path / "neuronet-session-export.tar"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        data = b'{"hello": "world"}\n'
+        ti = tarfile.TarInfo("export/session.jsonl")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+
+    listing = list_archive(tar_path, expand_nested=False)
+    assert listing.files_count == 1
+    assert any(m.member_path == "export/session.jsonl" for m in listing.members)
+
+
+def test_recognize_additional_real_world_exports() -> None:
+    """Verify listing-only recognition for mid-era/split Facebook, SkypeLogView, Telegram tdata/dump,
+    OpenAI Privacy Portal, ChatGPT media shard, Manus export, and Electron app profiles."""
+    from gppu.fs.archive_recognition import recognize_archive_listing
+
+    # Split modern Facebook shard (your_facebook_activity alone)
+    r_fb_split = recognize_archive_listing([
+        "your_facebook_activity/messages/inbox/alice_123/message_1.json",
+        "your_facebook_activity/messages/stickers_used/101.png",
+    ])
+    assert r_fb_split.primary_kind == "facebook_export"
+    assert "messages" in r_fb_split.categories
+
+    # Mid-era 2017 Facebook HTML export
+    r_fb_mid = recognize_archive_listing([
+        "messages/stickers_used/10541016_n.png",
+        "messages/TonyGreenberg_2f9ed59c12/photos/1.jpg",
+        "photos/photos.html",
+        "photos/your_posts/1.jpg",
+    ])
+    assert r_fb_mid.primary_kind == "facebook_export"
+
+    # SkypeLogView HTML export
+    r_skype = recognize_archive_listing([
+        "+18186100292.skypelog (1).htm",
+        "alice.skypelog (1).htm",
+    ])
+    assert r_skype.primary_kind == "skype_export"
+
+    # Telegram Desktop tdata portable profile
+    r_tg_tdata = recognize_archive_listing([
+        "Telegram.exe",
+        "tdata/D877F783D5D3EF8C/0049DB2617C50E120",
+        "tdata/settings1",
+    ])
+    assert r_tg_tdata.primary_kind == "telegram_export"
+
+    # Telegram Final Purge media/dump archive
+    r_tg_purge = recognize_archive_listing([
+        "Final/media/Alice/download_720108884_52376.jpg",
+        "Final/media/Alice/download_720313464_94227.jpg",
+        "Final/media/Bob/download_1842540969984060.webp",
+        "Final/media/Bob/download_388940487295238145.png",
+        "Final/media/Bob/download_388940487295238152",
+    ])
+    assert r_tg_purge.primary_kind == "telegram_export"
+
+    # OpenAI Privacy Portal multi-part bundle
+    r_oai = recognize_archive_listing([
+        "report.html",
+        "Contact Info/Contacts.csv",
+        "Financial/Invoice Items.csv",
+        "User Online Activity/Conversations__a60608bb38ceb475551dff9ce52432d8-chatgpt-0001-part-0001.zip",
+    ])
+    assert r_oai.primary_kind == "chatgpt_export"
+
+    # Standalone ChatGPT media shard
+    r_dalle = recognize_archive_listing([
+        "dalle-generations/file-123.webp",
+        "user-pAU75D5sNt1z6rddIkkbCMuQ/img.png",
+    ])
+    assert r_dalle.primary_kind == "chatgpt_export"
+
+    # Manus Agent Export
+    r_manus = recognize_archive_listing([
+        "_index.md",
+        "2025-03-11_my-gmail-address-receives/conversation.md",
+        "2025-03-13_gppu-is-a-util/conversation.md",
+    ])
+    assert r_manus.primary_kind == "manus_export"
+
+    # Electron / Chromium App Profile
+    r_electron = recognize_archive_listing([
+        "Cookies",
+        "QuotaManager",
+        "databases/Databases.db",
+        "IndexedDB/file__0.indexeddb.leveldb/000003.log",
+        "Local Storage/leveldb/CURRENT",
+    ])
+    assert r_electron.primary_kind == "electron_app_data"

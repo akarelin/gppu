@@ -148,6 +148,45 @@ FACEBOOK_MODERN_DIRS: frozenset[str] = frozenset({
     "your_facebook_activity",
 })
 
+FACEBOOK_MID_ERA_DIRS: frozenset[str] = frozenset({
+    "about_you",
+    "ads",
+    "ads_and_businesses",
+    "apps",
+    "apps_and_websites",
+    "calls_and_messages",
+    "comments",
+    "events",
+    "following_and_followers",
+    "friends",
+    "groups",
+    "likes_and_reactions",
+    "messages",
+    "other_activity",
+    "pages",
+    "payment_history",
+    "photos",
+    "photos_and_videos",
+    "posts",
+    "profile_information",
+    "saved_items_and_collections",
+    "search_history",
+    "security_and_login_information",
+})
+
+FACEBOOK_MID_ERA_DISTINCTIVE: frozenset[str] = frozenset({
+    "about_you",
+    "ads_and_businesses",
+    "apps_and_websites",
+    "calls_and_messages",
+    "following_and_followers",
+    "likes_and_reactions",
+    "photos_and_videos",
+    "profile_information",
+    "saved_items_and_collections",
+    "security_and_login_information",
+})
+
 FACEBOOK_LEGACY_HTMLS: frozenset[str] = frozenset({
     "ads.htm",
     "apps.htm",
@@ -248,7 +287,19 @@ _E164_THREAD_RE = re.compile(
     re.I,
 )
 _TG_PRESERVE_RE = re.compile(r"^(\d{6,15})_(.+)\.(db|html)$", re.I)
-_TG_DOWNLOAD_RE = re.compile(r"^download_\d{12,}(?:\.[a-z0-9]{1,6})?$", re.I)
+_TG_DOWNLOAD_RE = re.compile(r"^download_\d{9,}(?:_\d+)?(?:\.[a-z0-9]{1,6})?$", re.I)
+_SKYPE_LOG_HTML_RE = re.compile(r"\.skypelog(?:\s*\(\d+\))?\.html?$", re.I)
+_FB_THREAD_DIR_RE = re.compile(r"^[a-z0-9._-]+_[0-9a-f]{10}$", re.I)
+_OPENAI_PRIVACY_ZIP_RE = re.compile(r"^conversations__[0-9a-f]+-chatgpt-.*\.zip$", re.I)
+_MANUS_TASK_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9][a-z0-9_-]*$", re.I)
+_TG_TDATA_FILES: frozenset[str] = frozenset({
+    "key_data",
+    "key_datas",
+    "settings0",
+    "settings1",
+    "shortcuts-default.json",
+    "usertag",
+})
 _WA_MEDIA_RE = re.compile(
     r"^(?:\d{8}-(?:PHOTO|VIDEO|AUDIO|PTT|DOC)-\d{4}-\d{2}-\d{2}-|(?:IMG|VID|AUD|PTT)-\d{8}-WA\d+)",
     re.I,
@@ -283,6 +334,7 @@ DATASET_PRIORITY: dict[str, int] = {
     "discord_export": 92,
     "chatgpt_export": 91,
     "claude_export": 90,
+    "manus_export": 89,
     "apple_health_export": 88,
     "whatsapp_export": 87,
     "telegram_export": 86,
@@ -315,6 +367,7 @@ DATASET_PRIORITY: dict[str, int] = {
     "calendar_export": 53,
     "iphone_backup": 52,
     "browser_profile": 50,
+    "electron_app_data": 49,
     "gitlab_project_export": 48,
     "dicom_medical": 46,
     "git_repository": 44,
@@ -528,14 +581,22 @@ def recognize_archive_listing(
     hdt_hits: list[str] = []
     dicom_hits: list[str] = []
     git_markers: list[str] = []
+    git_dir_markers: list[str] = []
     obsidian_dirs: list[str] = []
     obsidian_md_count = 0
     fb_legacy_html_hits: list[str] = []
     fb_legacy_msg_count = 0
     fb_modern_top_hits: set[str] = set()
+    fb_mid_era_top_hits: set[str] = set()
+    fb_thread_dir_hits: list[str] = []
+    fb_stickers_dirs: list[str] = []
     linkedin_csv_hits: list[str] = []
     skype_aux_hits: list[str] = []
     skype_chatsync_count = 0
+    skype_log_html_hits: list[str] = []
+    tg_tdata_hits: list[str] = []
+    openai_privacy_zips: list[str] = []
+    manus_conv_hits: list[str] = []
     confluence_hits: list[str] = []
     onenote_toc_hits: list[str] = []
     onenote_section_hits: list[str] = []
@@ -558,8 +619,18 @@ def recognize_archive_listing(
             depth1_dirs.setdefault(p0_low, {}).setdefault(parts[1].casefold(), parts[1])
         if parts[-1].casefold() == ".obsidian":
             obsidian_dirs.append(d)
+        if len(parts) <= 2 and parts[-1].casefold() == ".git":
+            git_dir_markers.append(d)
         if p0_low in FACEBOOK_MODERN_DIRS:
             fb_modern_top_hits.add(p0_low)
+        if p0_low in FACEBOOK_MID_ERA_DIRS:
+            fb_mid_era_top_hits.add(p0_low)
+        if len(parts) >= 2 and parts[-2].casefold() in ("messages", "photos") and parts[-1].casefold() == "stickers_used":
+            fb_stickers_dirs.append(d)
+        if len(parts) >= 2 and parts[-2].casefold() == "messages" and _FB_THREAD_DIR_RE.match(parts[-1]):
+            fb_thread_dir_hits.append(d)
+        if len(parts) >= 2 and parts[-2].casefold() == "tdata" and parts[-1].casefold() == "d877f783d5d3ef8c":
+            tg_tdata_hits.append(d)
         if any("hearthstone" in seg.casefold() or seg.casefold() in ("hearthsim", "hdt replays") for seg in parts):
             hdt_hits.append(d)
 
@@ -606,8 +677,19 @@ def recognize_archive_listing(
                 tg_preserve_db[stem_key] = path
             else:
                 tg_preserve_html[stem_key] = path
-        if len(parts_low) >= 2 and parts_low[-2] == "downloads" and _TG_DOWNLOAD_RE.match(base):
+        if _TG_DOWNLOAD_RE.match(base) and (
+            (len(parts_low) >= 2 and parts_low[-2] == "downloads")
+            or (len(parts_low) >= 3 and "media" in parts_low[:-1])
+        ):
             tg_downloads.append(path)
+        if "tdata" in parts_low[:-1] and base_low in _TG_TDATA_FILES:
+            tg_tdata_hits.append(path)
+        if _SKYPE_LOG_HTML_RE.search(base):
+            skype_log_html_hits.append(path)
+        if _OPENAI_PRIVACY_ZIP_RE.match(base):
+            openai_privacy_zips.append(path)
+        if base_low == "conversation.md" and len(parts) >= 2 and _MANUS_TASK_DIR_RE.match(parts[-2]):
+            manus_conv_hits.append(path)
 
         # ChatGPT / Claude exports
         if _CONVERSATIONS_ANY_RE.match(base):
@@ -839,13 +921,23 @@ def recognize_archive_listing(
                 member_count=files_count,
             )
         )
-    elif len(fb_modern_top_hits) >= 2 or (has_start_here and len(fb_modern_top_hits) >= 1):
+    elif (
+        "your_facebook_activity" in top_dirs
+        or "your_facebook_activity" in all_dir_segs_low
+        or len(fb_modern_top_hits) >= 2
+        or (has_start_here and len(fb_modern_top_hits) >= 1)
+    ):
         fb_prods_list: list[str] = []
         if "your_facebook_activity" in depth1_dirs:
             fb_prods_list.extend(sorted(depth1_dirs["your_facebook_activity"].values()))
         for k in sorted(fb_modern_top_hits):
             if k != "your_facebook_activity":
                 fb_prods_list.append(top_dirs[k])
+        fb_sigs = [
+            *(["start_here.html"] if has_start_here else []),
+            *(["your_facebook_activity"] if "your_facebook_activity" in all_dir_segs_low else []),
+            *(top_dirs[k] for k in sorted(fb_modern_top_hits)),
+        ]
         datasets.append(
             RecognizedDataset(
                 kind="facebook_export",
@@ -853,7 +945,23 @@ def recognize_archive_listing(
                 label="Facebook Export",
                 confidence="high",
                 products=tuple(dict.fromkeys(fb_prods_list)),
-                signals=_sample([*(["start_here.html"] if has_start_here else []), *(top_dirs[k] for k in sorted(fb_modern_top_hits))]),
+                signals=_sample(fb_sigs),
+                member_count=files_count,
+            )
+        )
+    elif (
+        (len(fb_mid_era_top_hits) >= 4 and len(fb_mid_era_top_hits & FACEBOOK_MID_ERA_DISTINCTIVE) >= 2 and ("index.html" in base_to_paths or "index.htm" in base_to_paths))
+        or (bool(fb_stickers_dirs) and (bool(fb_thread_dir_hits) or "photos/photos.html" in all_file_lows or "photos/your_posts" in {d.casefold() for d in dirs}))
+    ):
+        fb_prods = tuple(sorted(top_dirs[k] for k in fb_mid_era_top_hits))
+        datasets.append(
+            RecognizedDataset(
+                kind="facebook_export",
+                category="social",
+                label="Facebook Export (HTML)",
+                confidence="high",
+                products=fb_prods,
+                signals=_sample([*fb_stickers_dirs[:2], *fb_thread_dir_hits[:2], *(top_dirs[k] for k in sorted(fb_mid_era_top_hits)[:4])]),
                 member_count=files_count,
             )
         )
@@ -902,10 +1010,22 @@ def recognize_archive_listing(
         k for k in ("all", "groups", "supergroups", "users")
         if k in depth1_dirs and ({"formatted", "json", "media"} & set(depth1_dirs[k]))
     ]
-    if len(tg_jsonl_roots) >= 2:
+    tg_single_dump_roots = [
+        k for k, sub in depth1_dirs.items()
+        if ({"formatted", "json"} <= set(sub))
+        or ({"formatted", "media"} <= set(sub) and f"{k}/progress.json" in all_file_lows)
+        or ({"json", "media"} <= set(sub) and f"{k}/progress.json" in all_file_lows)
+        or ("formatted" in sub and f"{k}/formatted/html" in {d.casefold() for d in dirs})
+    ]
+    if len(tg_jsonl_roots) >= 2 or tg_single_dump_roots:
+        matched_tg_roots = tg_jsonl_roots if len(tg_jsonl_roots) >= 2 else tg_single_dump_roots
         tg_subformats.append("telegram_jsonl_dump")
-        tg_signals.extend(f"{k}/json" for k in tg_jsonl_roots[:3])
-        tg_count += sum(1 for f in files if f.split("/", 1)[0].casefold() in tg_jsonl_roots)
+        tg_signals.extend(f"{k}/{next(iter(depth1_dirs[k]))}" for k in matched_tg_roots[:3])
+        tg_count += sum(1 for f in files if f.split("/", 1)[0].casefold() in matched_tg_roots)
+    if tg_tdata_hits or ("tdata" in all_dir_segs_low and "telegram.exe" in base_to_paths):
+        tg_subformats.append("telegram_desktop_tdata")
+        tg_signals.extend(tg_tdata_hits[:3] or base_to_paths.get("telegram.exe", [])[:1])
+        tg_count = max(tg_count, sum(1 for f in files if "tdata/" in f.casefold()) or files_count)
     has_tg_desktop_assets = (
         "style.css" in base_to_paths
         and sum(1 for n in ("media_call.png", "media_contact.png", "media_file.png", "back.png") if n in base_to_paths) >= 2
@@ -979,6 +1099,18 @@ def recognize_archive_listing(
                 products=("classic_db", *(["chatsync"] if skype_chatsync_count else [])),
                 signals=_sample([*base_to_paths["main.db"][:1], *skype_aux_hits[:3], *(["chatsync/*.dat"] if skype_chatsync_count else [])]),
                 member_count=len(skype_aux_hits) + skype_chatsync_count + 1,
+            )
+        )
+    elif skype_log_html_hits:
+        datasets.append(
+            RecognizedDataset(
+                kind="skype_export",
+                category="messages",
+                label="Skype History Export",
+                confidence="high",
+                products=("skypelog_html",),
+                signals=_sample(skype_log_html_hits),
+                member_count=len(skype_log_html_hits),
             )
         )
 
@@ -1058,6 +1190,47 @@ def recognize_archive_listing(
                     member_count=files_count,
                 )
             )
+
+    elif openai_privacy_zips:
+        cg_prods = ["privacy_portal_bundle", f"{len(openai_privacy_zips)} conversation zips"]
+        if "report.html" in base_to_paths:
+            cg_prods.append("report.html")
+        datasets.append(
+            RecognizedDataset(
+                kind="chatgpt_export",
+                category="llm_sessions",
+                label="OpenAI / ChatGPT Export",
+                confidence="high",
+                products=tuple(cg_prods),
+                signals=_sample([*openai_privacy_zips[:3], *(base_to_paths.get("report.html", [])[:1])]),
+                member_count=files_count,
+            )
+        )
+    elif "dalle-generations" in all_dir_segs_low:
+        datasets.append(
+            RecognizedDataset(
+                kind="chatgpt_export",
+                category="llm_sessions",
+                label="ChatGPT Media Export",
+                confidence="high",
+                products=("media_shard", "dalle-generations"),
+                signals=_sample(["dalle-generations", *[d for d in sorted(dirs) if d.startswith("user-")][:2]]),
+                member_count=files_count,
+            )
+        )
+
+    if len(manus_conv_hits) >= 2 or (len(manus_conv_hits) >= 1 and "_index.md" in base_to_paths):
+        datasets.append(
+            RecognizedDataset(
+                kind="manus_export",
+                category="llm_sessions",
+                label="Manus Agent Export",
+                confidence="high",
+                products=(f"{len(manus_conv_hits)} tasks",),
+                signals=_sample([*(base_to_paths.get("_index.md", [])[:1]), *manus_conv_hits[:4]]),
+                member_count=len(manus_conv_hits),
+            )
+        )
 
     if session_harnesses:
         sess_total = sum(len(v) for v in session_harnesses.values())
@@ -1512,14 +1685,35 @@ def recognize_archive_listing(
             )
         )
 
-    if len(git_markers) >= 2 and not any(d.kind == "gitlab_project_export" for d in datasets):
+    elif (
+        {"indexeddb", "local storage"} <= all_dir_segs_low
+        and ("cookies" in base_to_paths or "quotamanager" in base_to_paths or "databases.db" in base_to_paths)
+        and not takeout_products
+    ):
+        el_sigs = [
+            "IndexedDB",
+            "Local Storage",
+            *(base_to_paths.get(k, [k])[0] for k in ("cookies", "quotamanager", "databases.db") if k in base_to_paths),
+        ]
+        datasets.append(
+            RecognizedDataset(
+                kind="electron_app_data",
+                category="device_backup",
+                label="Electron / Chromium App Profile",
+                confidence="high",
+                signals=_sample(el_sigs),
+                member_count=files_count,
+            )
+        )
+
+    if (len(git_markers) >= 2 or git_dir_markers) and not any(d.kind == "gitlab_project_export" for d in datasets):
         datasets.append(
             RecognizedDataset(
                 kind="git_repository",
                 category="code",
                 label="Git Repository Archive",
                 confidence="high",
-                signals=_sample(git_markers),
+                signals=_sample(git_markers or git_dir_markers),
                 member_count=files_count,
             )
         )

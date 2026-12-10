@@ -36,6 +36,7 @@ from uuid import UUID, uuid5
 import yaml
 
 from ..gppu import Path, TimeSpan
+from .identify import IGNORED_DIR_NAMES, IGNORED_DIR_NAMES_FOLD
 
 # .. Times tools write in place of a time: Windows FILETIME zero, Unix epoch zero, DOS zero, and the constant Android build tools stamp on every APK member. Anything at or before DOS zero is not a time either.
 PLACEHOLDER_TIMES = (
@@ -1769,11 +1770,7 @@ _PROBE_CONFIG = {
   "ignored_suffixes": (".tmp", ".bak", ".swp"),
   "ignored_prefixes": ("~$",),
   "ignored_names": ("Thumbs.db", ".DS_Store", "desktop.ini"),
-  "ignored_folders": (
-    ".git", ".svn", "__pycache__", ".venv", "venv", "node_modules", ".idea", ".vscode",
-    ".SynologyWorking Directory", ".SynologyWorkingDirectory", "$RECYCLE.BIN", "RECYCLE.BIN",
-    "System Volume Information", "OneDriveTemp", "Cache", ".cache",
-  ),
+  "ignored_folders": tuple(sorted(IGNORED_DIR_NAMES)),
   "session_folders": (".hermes", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity/brain/*", ".gemini/antigravity-cli/brain/*"),
   "partitioned_folders": {"Work": "WorkFolderHandler", "Projects": "ProjectsFolderHandler", "Projects Everlasting": "ProjectsFolderHandler"},
   "suffix_handlers": {
@@ -1783,6 +1780,12 @@ _PROBE_CONFIG = {
   },
   "named_handlers": {"conversations.json": "ExportHandler", "conversations-*.json": "ExportHandler"},
 }
+_IGNORED_NAMES_FOLD = frozenset(name.casefold() for name in _PROBE_CONFIG["ignored_names"])
+
+
+def is_ignored_folder(name: str) -> bool:
+    """Whether a directory name matches probe's ignored-folder rules (case-insensitive single source of truth)."""
+    return bool(name) and name.casefold() in IGNORED_DIR_NAMES_FOLD
 
 
 def probe_path(path: str | Path) -> dict:
@@ -1809,9 +1812,9 @@ def probe_path(path: str | Path) -> dict:
   result["ignored"] = bool(path.name) and (
     path.suffix.casefold() in _CONFIG["ignored_suffixes"]
     or any(path.name.startswith(p) for p in _CONFIG["ignored_prefixes"])
-    or path.name in _CONFIG["ignored_names"]
+    or path.name.casefold() in _IGNORED_NAMES_FOLD
     or result["folder"] and (
-      path.name in _CONFIG["ignored_folders"]
+      is_ignored_folder(path.name)
       or bool(attributes & 0x4)
     )
   )
@@ -1888,8 +1891,8 @@ def probe_name(name: str, directory: bool, size: int | None = None) -> Record:
     ignored = bool(entry_name) and (
         suffix in cfg["ignored_suffixes"]
         or any(entry_name.startswith(p) for p in cfg["ignored_prefixes"])
-        or entry_name in cfg["ignored_names"]
-        or (directory and entry_name in cfg["ignored_folders"])
+        or entry_name.casefold() in _IGNORED_NAMES_FOLD
+        or (directory and is_ignored_folder(entry_name))
     )
     record = Record(name=entry_name)
     if not directory:

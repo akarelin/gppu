@@ -224,6 +224,7 @@ class ArchiveListing:
     error: str | None = None
     range_requests: int = 0
     range_bytes_fetched: int = 0
+    ignored_members_skipped: int = 0
     content: ArchiveRecognition | None = None
 
     @property
@@ -247,6 +248,8 @@ class ArchiveListing:
             "nested_archives": self.nested_archives_count,
             "truncated": self.truncated,
         }
+        if self.ignored_members_skipped:
+            payload["ignored_members_skipped"] = self.ignored_members_skipped
         if self.skipped_reason:
             payload["archive_skipped_reason"] = self.skipped_reason
         if self.error:
@@ -388,6 +391,63 @@ def _normalize_member_path(raw_name: str) -> str | None:
     return "/".join(parts)
 
 
+def _ignored_dir_prefix(norm_path: str, *, is_dir: bool) -> str | None:
+    """Return the outermost ignored directory prefix in `norm_path` per `handlers.is_ignored_folder`, or None."""
+    parts = norm_path.split("/")
+    limit = len(parts) if is_dir else len(parts) - 1
+    for idx in range(limit):
+        if handlers.is_ignored_folder(parts[idx]):
+            return "/".join(parts[: idx + 1])
+    return None
+
+
+def _prune_member(
+    norm: str,
+    *,
+    is_dir: bool,
+    enclosing_archive_path: str,
+    archive_format: str,
+    depth: int,
+    seen_ignored: dict[str, bool],
+    members: list[ArchiveMember],
+    stats: dict[str, int] | None,
+) -> tuple[bool, Flags]:
+    """Prune descendants inside ignored folders during header walking, recording each boundary once."""
+    ign = _ignored_dir_prefix(norm, is_dir=is_dir)
+    if ign is None:
+        return False, Flags.RO
+    if ign == norm and is_dir:
+        if seen_ignored.get(ign) is True:
+            return True, Flags.RO | Flags.HIDDEN
+        seen_ignored[ign] = True
+        return False, Flags.RO | Flags.HIDDEN
+    if stats is not None:
+        stats["ignored_members_skipped"] = stats.get("ignored_members_skipped", 0) + 1
+    if ign not in seen_ignored:
+        seen_ignored[ign] = False
+        full_ign = f"{enclosing_archive_path}/{ign}" if enclosing_archive_path else ign
+        parent, _, name = full_ign.rpartition("/")
+        members.append(
+            ArchiveMember(
+                member_path=full_ign,
+                parent_path=parent,
+                name=name,
+                is_dir=True,
+                size=0,
+                compressed_size=0,
+                modified_at=None,
+                crc=None,
+                encrypted=False,
+                archive_format=archive_format,
+                depth=depth,
+                enclosing_archive_path=enclosing_archive_path,
+                is_nested_archive=False,
+                flags=Flags.RO | Flags.HIDDEN,
+            )
+        )
+    return True, Flags.RO
+
+
 def _finalize_members(
     raw_members: list[ArchiveMember],
     *,
@@ -398,6 +458,7 @@ def _finalize_members(
     truncated: bool = False,
     range_requests: int = 0,
     range_bytes_fetched: int = 0,
+    ignored_members_skipped: int = 0,
 ) -> ArchiveListing:
     """Synthesize implicit parent directories, deduplicate paths, and compute counts & span."""
     by_path: dict[str, ArchiveMember] = {}
@@ -475,6 +536,7 @@ def _finalize_members(
         truncated=truncated,
         range_requests=range_requests,
         range_bytes_fetched=range_bytes_fetched,
+        ignored_members_skipped=ignored_members_skipped,
         content=content,
     )
 
@@ -724,11 +786,15 @@ def _list_rar5_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     start_offset: int = len(RAR5_MAGIC),
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR5 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
+    seen_ignored: dict[str, bool] = {}
+    scanned = 0
     truncated = False
     stream.seek(start_offset)
 
@@ -793,29 +859,43 @@ def _list_rar5_stream(
             norm = _normalize_member_path(raw_name)
             if norm is not None:
                 is_dir = bool(file_flags & 0x0001)
-                full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
-                parent = PurePosixPath(full_path).parent.as_posix()
-                parent = "" if parent == "." else parent
-                name = PurePosixPath(full_path).name
-                members.append(
-                    ArchiveMember(
-                        member_path=full_path,
-                        parent_path=parent,
-                        name=name,
+                scanned += 1
+                skip_entry = False
+                member_flags = Flags.RO
+                if prune_ignored_dirs:
+                    skip_entry, member_flags = _prune_member(
+                        norm,
                         is_dir=is_dir,
-                        size=0 if is_dir else int(unp_size),
-                        compressed_size=0 if is_dir else int(data_size),
-                        modified_at=mtime,
-                        crc=crc_hex,
-                        encrypted=encrypted,
+                        enclosing_archive_path=enclosing_archive_path,
                         archive_format="rar",
                         depth=depth,
-                        enclosing_archive_path=enclosing_archive_path,
-                        is_nested_archive=(not is_dir) and is_archive_name(name),
-                        raw_name=raw_name,
+                        seen_ignored=seen_ignored,
+                        members=members,
+                        stats=stats,
                     )
-                )
-                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                if not skip_entry:
+                    full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
+                    parent, _, name = full_path.rpartition("/")
+                    members.append(
+                        ArchiveMember(
+                            member_path=full_path,
+                            parent_path=parent,
+                            name=name,
+                            is_dir=is_dir,
+                            size=0 if is_dir else int(unp_size),
+                            compressed_size=0 if is_dir else int(data_size),
+                            modified_at=mtime,
+                            crc=crc_hex,
+                            encrypted=encrypted,
+                            archive_format="rar",
+                            depth=depth,
+                            enclosing_archive_path=enclosing_archive_path,
+                            is_nested_archive=(not is_dir) and is_archive_name(name),
+                            flags=member_flags,
+                            raw_name=raw_name,
+                        )
+                    )
+                if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
                     on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
@@ -900,11 +980,15 @@ def _list_rar4_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     start_offset: int = len(RAR4_MAGIC),
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR4 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
+    seen_ignored: dict[str, bool] = {}
+    scanned = 0
     truncated = False
     stream.seek(start_offset)
 
@@ -964,29 +1048,43 @@ def _list_rar4_stream(
             norm = _normalize_member_path(raw_name)
             if norm is not None:
                 is_dir = (head_flags & 0x00E0) == 0x00E0
-                full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
-                parent = PurePosixPath(full_path).parent.as_posix()
-                parent = "" if parent == "." else parent
-                name = PurePosixPath(full_path).name
-                members.append(
-                    ArchiveMember(
-                        member_path=full_path,
-                        parent_path=parent,
-                        name=name,
+                scanned += 1
+                skip_entry = False
+                member_flags = Flags.RO
+                if prune_ignored_dirs:
+                    skip_entry, member_flags = _prune_member(
+                        norm,
                         is_dir=is_dir,
-                        size=0 if is_dir else int(unp_size),
-                        compressed_size=0 if is_dir else int(pack_size),
-                        modified_at=_dos_datetime(ftime),
-                        crc=f"{file_crc:08x}",
-                        encrypted=bool(head_flags & 0x0004),
+                        enclosing_archive_path=enclosing_archive_path,
                         archive_format="rar",
                         depth=depth,
-                        enclosing_archive_path=enclosing_archive_path,
-                        is_nested_archive=(not is_dir) and is_archive_name(name),
-                        raw_name=raw_name,
+                        seen_ignored=seen_ignored,
+                        members=members,
+                        stats=stats,
                     )
-                )
-                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                if not skip_entry:
+                    full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
+                    parent, _, name = full_path.rpartition("/")
+                    members.append(
+                        ArchiveMember(
+                            member_path=full_path,
+                            parent_path=parent,
+                            name=name,
+                            is_dir=is_dir,
+                            size=0 if is_dir else int(unp_size),
+                            compressed_size=0 if is_dir else int(pack_size),
+                            modified_at=_dos_datetime(ftime),
+                            crc=f"{file_crc:08x}",
+                            encrypted=bool(head_flags & 0x0004),
+                            archive_format="rar",
+                            depth=depth,
+                            enclosing_archive_path=enclosing_archive_path,
+                            is_nested_archive=(not is_dir) and is_archive_name(name),
+                            flags=member_flags,
+                            raw_name=raw_name,
+                        )
+                    )
+                if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
                     on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
@@ -1005,6 +1103,8 @@ def list_rar_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
@@ -1021,6 +1121,8 @@ def list_rar_stream(
                 depth=depth,
                 enclosing_archive_path=enclosing_archive_path,
                 start_offset=len(RAR5_MAGIC),
+                prune_ignored_dirs=prune_ignored_dirs,
+                stats=stats,
                 cancel_check=cancel_check,
                 on_progress=on_progress,
             )
@@ -1031,6 +1133,8 @@ def list_rar_stream(
                 depth=depth,
                 enclosing_archive_path=enclosing_archive_path,
                 start_offset=len(RAR4_MAGIC),
+                prune_ignored_dirs=prune_ignored_dirs,
+                stats=stats,
                 cancel_check=cancel_check,
                 on_progress=on_progress,
             )
@@ -1046,6 +1150,8 @@ def list_rar_stream(
                 depth=depth,
                 enclosing_archive_path=enclosing_archive_path,
                 start_offset=idx5 + len(RAR5_MAGIC),
+                prune_ignored_dirs=prune_ignored_dirs,
+                stats=stats,
                 cancel_check=cancel_check,
                 on_progress=on_progress,
             )
@@ -1056,6 +1162,8 @@ def list_rar_stream(
                 depth=depth,
                 enclosing_archive_path=enclosing_archive_path,
                 start_offset=idx4 + len(RAR4_MAGIC),
+                prune_ignored_dirs=prune_ignored_dirs,
+                stats=stats,
                 cancel_check=cancel_check,
                 on_progress=on_progress,
             )
@@ -1079,11 +1187,15 @@ def _list_zip_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """List ZIP central directory from any seekable stream without extracting files."""
     members: list[ArchiveMember] = []
+    seen_ignored: dict[str, bool] = {}
+    scanned = 0
     truncated = False
     try:
         zf = zipfile.ZipFile(stream, mode="r")
@@ -1098,10 +1210,26 @@ def _list_zip_stream(
             if norm is None:
                 continue
             is_dir = info.is_dir() or info.filename.endswith("/")
+            scanned += 1
+            skip_entry = False
+            member_flags = Flags.RO
+            if prune_ignored_dirs:
+                skip_entry, member_flags = _prune_member(
+                    norm,
+                    is_dir=is_dir,
+                    enclosing_archive_path=enclosing_archive_path,
+                    archive_format="zip",
+                    depth=depth,
+                    seen_ignored=seen_ignored,
+                    members=members,
+                    stats=stats,
+                )
+            if skip_entry:
+                if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
+                    on_progress(len(members))
+                continue
             full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
-            parent = PurePosixPath(full_path).parent.as_posix()
-            parent = "" if parent == "." else parent
-            name = PurePosixPath(full_path).name
+            parent, _, name = full_path.rpartition("/")
             encrypted = bool(info.flag_bits & 0x1)
             nested = (not is_dir) and is_archive_name(name)
             members.append(
@@ -1119,9 +1247,10 @@ def _list_zip_stream(
                     depth=depth,
                     enclosing_archive_path=enclosing_archive_path,
                     is_nested_archive=nested,
+                    flags=member_flags,
                 )
             )
-            if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+            if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
                 on_progress(len(members))
             if max_members > 0 and len(members) >= max_members:
                 truncated = True
@@ -1146,6 +1275,9 @@ def _list_zip_stream(
                         depth=depth + 1,
                         enclosing_archive_path=full_path,
                         allow_streaming_tar=True,
+                        prune_ignored_dirs=prune_ignored_dirs,
+                        stats=stats,
+                        cancel_check=cancel_check,
                     )
                     members.extend(sub_members)
                     if sub_trunc or (max_members > 0 and len(members) >= max_members):
@@ -1173,12 +1305,14 @@ def _list_tar_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     streaming: bool = False,
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """List TAR / TAR.GZ / TAR.BZ2 / TAR.XZ headers without extracting files to disk."""
     comp_map = {
-        "tar": "",
+        "tar": "*",
         "tar_gz": "gz",
         "tar_bz2": "bz2",
         "tar_xz": "xz",
@@ -1195,6 +1329,8 @@ def _list_tar_stream(
     use_streaming = streaming and (not is_seekable)
     mode = f"r|{comp}" if use_streaming else f"r:{comp}"
     members: list[ArchiveMember] = []
+    seen_ignored: dict[str, bool] = {}
+    scanned = 0
     truncated = False
 
     try:
@@ -1211,10 +1347,26 @@ def _list_tar_stream(
                 if norm is None:
                     continue
                 is_dir = ti.isdir()
+                scanned += 1
+                skip_entry = False
+                member_flags = Flags.RO
+                if prune_ignored_dirs:
+                    skip_entry, member_flags = _prune_member(
+                        norm,
+                        is_dir=is_dir,
+                        enclosing_archive_path=enclosing_archive_path,
+                        archive_format=archive_format,
+                        depth=depth,
+                        seen_ignored=seen_ignored,
+                        members=members,
+                        stats=stats,
+                    )
+                if skip_entry:
+                    if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
+                        on_progress(len(members))
+                    continue
                 full_path = f"{enclosing_archive_path}/{norm}" if enclosing_archive_path else norm
-                parent = PurePosixPath(full_path).parent.as_posix()
-                parent = "" if parent == "." else parent
-                name = PurePosixPath(full_path).name
+                parent, _, name = full_path.rpartition("/")
                 nested = (not is_dir) and ti.isfile() and is_archive_name(name)
                 members.append(
                     ArchiveMember(
@@ -1231,9 +1383,10 @@ def _list_tar_stream(
                         depth=depth,
                         enclosing_archive_path=enclosing_archive_path,
                         is_nested_archive=nested,
+                        flags=member_flags,
                     )
                 )
-                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                if on_progress is not None and scanned % _PROGRESS_STRIDE == 0:
                     on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
@@ -1259,6 +1412,9 @@ def _list_tar_stream(
                                 depth=depth + 1,
                                 enclosing_archive_path=full_path,
                                 allow_streaming_tar=True,
+                                prune_ignored_dirs=prune_ignored_dirs,
+                                stats=stats,
+                                cancel_check=cancel_check,
                             )
                             members.extend(sub_members)
                             if sub_trunc or (max_members > 0 and len(members) >= max_members):
@@ -1290,6 +1446,8 @@ def _list_stream_by_format(
     depth: int,
     enclosing_archive_path: str,
     allow_streaming_tar: bool,
+    prune_ignored_dirs: bool = True,
+    stats: dict[str, int] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
@@ -1303,6 +1461,8 @@ def _list_stream_by_format(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            prune_ignored_dirs=prune_ignored_dirs,
+            stats=stats,
             cancel_check=cancel_check,
             on_progress=on_progress,
         )
@@ -1312,6 +1472,8 @@ def _list_stream_by_format(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            prune_ignored_dirs=prune_ignored_dirs,
+            stats=stats,
             cancel_check=cancel_check,
             on_progress=on_progress,
         )
@@ -1327,6 +1489,8 @@ def _list_stream_by_format(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             streaming=allow_streaming_tar and archive_format in STREAM_TAR_FORMATS,
+            prune_ignored_dirs=prune_ignored_dirs,
+            stats=stats,
             cancel_check=cancel_check,
             on_progress=on_progress,
         )
@@ -1346,6 +1510,7 @@ def list_archive(
     max_nested_bytes: int = DEFAULT_MAX_NESTED_BYTES,
     max_stream_bytes: int = 0,
     max_members: int = 0,
+    prune_ignored_dirs: bool = True,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> ArchiveListing:
@@ -1354,6 +1519,9 @@ def list_archive(
     Never hydrates Windows OneDrive offline placeholders. Local archive listing imposes no
     archive size or member count ceiling by default (`max_stream_bytes=0`, `max_members=0`),
     indexing any archive regardless of size unless explicit positive bounds are passed.
+    When `prune_ignored_dirs=True`, ignored directories (`.git`, `node_modules`, `.venv`,
+    `site-packages`, `__pycache__`, `.bun`, `Cache`, etc. per `handlers.is_ignored_folder`)
+    are recorded once as directory boundaries and their descendants are skipped.
     """
     p = Path(path)
     fmt = detect_archive_format(p.name)
@@ -1384,6 +1552,7 @@ def list_archive(
             skipped_reason=f"compressed_tar_exceeds_max_stream_bytes:{archive_size}>{max_stream_bytes}",
         )
 
+    stats: dict[str, int] = {}
     with open(long_p, "rb") as fp:
         reader: Any = _CancellableStream(fp, cancel_check) if cancel_check is not None else fp
         raw_members, truncated = _list_stream_by_format(
@@ -1397,6 +1566,8 @@ def list_archive(
             depth=0,
             enclosing_archive_path="",
             allow_streaming_tar=True,
+            prune_ignored_dirs=prune_ignored_dirs,
+            stats=stats,
             cancel_check=cancel_check,
             on_progress=on_progress,
         )
@@ -1407,6 +1578,7 @@ def list_archive(
         archive_size=archive_size,
         index_source="local",
         truncated=truncated,
+        ignored_members_skipped=stats.get("ignored_members_skipped", 0),
     )
 
 
@@ -1419,11 +1591,13 @@ def list_archive_bytes(
     max_nested_bytes: int = DEFAULT_MAX_NESTED_BYTES,
     max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
     max_members: int = DEFAULT_MAX_MEMBERS,
+    prune_ignored_dirs: bool = True,
 ) -> ArchiveListing:
     """List an in-memory archive buffer without touching disk."""
     fmt = detect_archive_format(name)
     if fmt is None:
         raise ArchiveError(f"{name}: unsupported archive format")
+    stats: dict[str, int] = {}
     raw_members, truncated = _list_stream_by_format(
         io.BytesIO(data),
         fmt,
@@ -1435,6 +1609,8 @@ def list_archive_bytes(
         depth=0,
         enclosing_archive_path="",
         allow_streaming_tar=True,
+        prune_ignored_dirs=prune_ignored_dirs,
+        stats=stats,
     )
     return _finalize_members(
         raw_members,
@@ -1443,6 +1619,7 @@ def list_archive_bytes(
         archive_size=len(data),
         index_source="memory",
         truncated=truncated,
+        ignored_members_skipped=stats.get("ignored_members_skipped", 0),
     )
 
 
@@ -1457,6 +1634,7 @@ def list_remote_archive(
     max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
     max_members: int = DEFAULT_MAX_MEMBERS,
     expand_nested: bool = False,
+    prune_ignored_dirs: bool = True,
 ) -> ArchiveListing:
     """List a remote HTTP / SharePoint archive without extracting files or downloading payloads.
 
@@ -1470,6 +1648,7 @@ def list_remote_archive(
         raise ArchiveError(f"{name}: unsupported archive format")
 
     if fmt in SEEKABLE_FORMATS:
+        stats: dict[str, int] = {}
         with HttpRangeFile(
             url,
             size=size,
@@ -1488,6 +1667,8 @@ def list_remote_archive(
                 depth=0,
                 enclosing_archive_path="",
                 allow_streaming_tar=False,
+                prune_ignored_dirs=prune_ignored_dirs,
+                stats=stats,
             )
             return _finalize_members(
                 raw_members,
@@ -1498,6 +1679,7 @@ def list_remote_archive(
                 truncated=truncated,
                 range_requests=rf.requests_count,
                 range_bytes_fetched=rf.bytes_fetched,
+                ignored_members_skipped=stats.get("ignored_members_skipped", 0),
             )
 
     if fmt in STREAM_TAR_FORMATS:
@@ -1541,12 +1723,15 @@ def list_remote_archive(
                         )
                     buf.write(chunk)
                 buf.seek(0)
+                stats = {}
                 raw_members, truncated = _list_tar_stream(
                     buf,
                     fmt,
                     expand_nested=expand_nested,
                     max_members=max_members,
                     streaming=True,
+                    prune_ignored_dirs=prune_ignored_dirs,
+                    stats=stats,
                 )
                 return _finalize_members(
                     raw_members,
@@ -1557,6 +1742,7 @@ def list_remote_archive(
                     truncated=truncated,
                     range_requests=1,
                     range_bytes_fetched=downloaded,
+                    ignored_members_skipped=stats.get("ignored_members_skipped", 0),
                 )
         finally:
             if owns:
@@ -1574,6 +1760,7 @@ def scan_local_archives(
     max_nested_depth: int = DEFAULT_MAX_NESTED_DEPTH,
     max_stream_bytes: int = 0,
     max_members: int = 0,
+    prune_ignored_dirs: bool = True,
     skip_unchanged: Mapping[str, tuple[int, str | None]] | None = None,
     on_archive: Callable[[ScannedArchive], None] | None = None,
 ) -> list[ScannedArchive]:
@@ -1667,6 +1854,7 @@ def scan_local_archives(
                         max_nested_depth=max_nested_depth,
                         max_stream_bytes=max_stream_bytes,
                         max_members=max_members,
+                        prune_ignored_dirs=prune_ignored_dirs,
                     )
                 except Exception as exc:
                     listing = ArchiveListing(

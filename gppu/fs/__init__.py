@@ -889,7 +889,7 @@ class _RarFileSystem(AbstractArchiveFileSystem):
     """Every member, and every folder above one the listing does not name, read from RAR4/RAR5 headers without unpacking."""
     from .archives import ArchiveError, list_rar_stream
     try:
-      raw_members, _ = list_rar_stream(stream, max_members=0)
+      raw_members, _ = list_rar_stream(stream, max_members=0, prune_ignored_dirs=False)
     except ArchiveError as error:
       raise ValueError(str(error)) from error
     listing: dict[str, dict] = {}
@@ -986,8 +986,10 @@ def _modified(native: dict) -> datetime | None:
 # region - indexing
 
 LEVELS = ('refresh', 'files', 'handlers', 'archives')
-FOLDER_CLASSES = {'.git': '.git', '.svn': '.git', '__pycache__': 'py_cache',
-  '.venv': 'py_cache', 'venv': 'py_cache', 'node_modules': 'npm_cache',
+FOLDER_CLASSES = {'.git': '.git', '.svn': '.git', '.hg': '.git', '__pycache__': 'py_cache',
+  '.venv': 'py_cache', 'venv': 'py_cache', 'site-packages': 'py_cache',
+  'node_modules': 'npm_cache', '.bun': 'npm_cache', '.npm': 'npm_cache',
+  '.pnpm-store': 'npm_cache', '.yarn': 'npm_cache',
   '.idea': 'ide_config', '.vscode': 'ide_config'}
 
 
@@ -1150,8 +1152,9 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
               record, unread = _read(copy, parse)
         row = _walked(name, kind, item.get('size'), _modified(item), record, unread)
         if kind == 'directory':
-          if PurePosixPath(member).name in FOLDER_CLASSES or record.type == 'ignored':
-            row['boundary'] = FOLDER_CLASSES.get(PurePosixPath(member).name, 'Ignored')
+          member_name_fold = PurePosixPath(member).name.casefold()
+          if member_name_fold in FOLDER_CLASSES or record.type == 'ignored':
+            row['boundary'] = FOLDER_CLASSES.get(member_name_fold, 'Ignored')
           elif recursive:
             descend.append((member, name))
         elif archive and not is_rar:
@@ -1198,8 +1201,9 @@ def walk_files(root: Path, path: str, level: str, recursive: bool,
       elif name in boundaries:
         row['boundary'] = 'Location'
       elif entry.is_dir():
-        if entry.name in FOLDER_CLASSES or record.type == 'ignored':
-          row['boundary'] = FOLDER_CLASSES.get(entry.name, 'Ignored')
+        entry_name_fold = entry.name.casefold()
+        if entry_name_fold in FOLDER_CLASSES or record.type == 'ignored':
+          row['boundary'] = FOLDER_CLASSES.get(entry_name_fold, 'Ignored')
         elif recursive:
           descend.append((entry, name))
       elif level == 'archives' and 'archive' in row['handlers']:

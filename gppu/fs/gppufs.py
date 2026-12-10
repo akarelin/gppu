@@ -1113,6 +1113,9 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       metadata['gppu']['members_folders'] = listing.folders_count
       metadata['gppu']['members_bytes'] = listing.uncompressed_bytes
       metadata['gppu']['nested_archives'] = listing.nested_archives_count
+      if listing.ignored_members_skipped:
+        rec_data['ignored_members_skipped'] = listing.ignored_members_skipped
+        metadata['gppu']['ignored_members_skipped'] = listing.ignored_members_skipped
       if listing.content is not None:
         content_dict = listing.content.to_dict()
         rec_data['archive_content'] = content_dict
@@ -1123,10 +1126,16 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         if not relative or relative == '.' or self._index_name.fullmatch(member.name):
           continue
         parent_rel = member.parent_path
-        if ignored_dirs and parent_rel and any(anc in ignored_dirs for anc in (
-          parent_rel, *(p.as_posix() for p in PurePosixPath(parent_rel).parents if p != PurePosixPath('.'))
-        )):
-          continue
+        if ignored_dirs and parent_rel:
+          anc = parent_rel
+          skipped = False
+          while anc:
+            if anc in ignored_dirs:
+              skipped = True
+              break
+            anc, _, _ = anc.rpartition('/')
+          if skipped:
+            continue
         record = _probe_name(member.name, member.is_dir, member.size)
         if member.is_dir and record.type == 'ignored':
           ignored_dirs.add(relative)
