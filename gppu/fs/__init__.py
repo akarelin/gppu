@@ -761,6 +761,41 @@ class FileSystem(Provider):
     yield objects(), commit
 
 
+class SmbFileSystem(FileSystem):
+    """SMB shares reached through OS mounts (`\\\\<host>\\<share>` on Windows, `/mnt/<HOST>/<share>` on POSIX).
+
+    Uses NetBIOS short hostnames on Windows for domain-qualified LAN names (e.g. `smb://s1.karel.in/Archive`
+    -> `//s1/Archive`) while preserving literal IPv4 addresses. Pure path mapping with zero network I/O.
+    """
+
+    scheme = 'smb'
+
+    def local(self, uri: y2uri | str) -> Path:
+        parsed = urlsplit(str(uri))
+        if parsed.scheme != self.scheme:
+            raise ValueError(f'{uri}: SmbFileSystem reaches smb uris')
+        if parsed.query or parsed.fragment:
+            raise ValueError(f'{uri}: an smb uri has no query or fragment')
+        host = (parsed.netloc or '').strip()
+        if not host:
+            raise ValueError(f'{uri}: an smb uri requires a host')
+        path = unquote(parsed.path)
+        if not path or path == '/':
+            raise ValueError(f'{uri}: select a child Location with a share root')
+        if any(part in ('.', '..') for part in path.split('/')):
+            raise ValueError(f'{uri}: an smb uri cannot contain traversal segments')
+        if not path.startswith('/'):
+            path = '/' + path
+        is_ipv4 = bool(re.fullmatch(r'\d+(?:\.\d+){3}', host))
+        short = host if is_ipv4 else host.split('.')[0]
+        if os.name == 'nt':
+            return Path(f'//{short}{path}')
+        for candidate in (f'/mnt/{short.upper()}{path}', f'/mnt/{short.casefold()}{path}', f'/mnt/{host}{path}'):
+            if os.path.exists(candidate):
+                return Path(candidate)
+        return Path(f'/mnt/{short.upper()}{path}')
+
+
 def _extends(new: Path, held: Path) -> bool:
   """Whether new is strictly larger than held and begins with every byte of it."""
   size = held.stat().st_size

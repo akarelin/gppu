@@ -1322,3 +1322,40 @@ def test_gppufs_indexes_tgz_and_tar_archives_without_size_caps(tmp_path):
   assert [r['gppu']['name'] for r in rows] == ['MessagesExport']
   content = fs.info(tgz)['gppu']['record']['data']['archive_content']
   assert content['primary_kind'] == 'imessage_export'
+
+
+def test_smb_filesystem_and_unc_parent_key_and_cached_remote_index(tmp_path, monkeypatch):
+  """SmbFileSystem maps smb:// URIs without network I/O, UNC share roots stop _parent_key traversal,
+  and cache_folder persists a remote share's index in CACHE without ever writing into the share."""
+  from gppu.fs import SmbFileSystem
+
+  smb = SmbFileSystem()
+  if os.name == 'nt':
+    assert smb.local('smb://s1.karel.in/Archive') == Path('//s1/Archive')
+    assert smb.local('smb://s1.karel.in/Archive%20-%20Permafrost/Sub') == Path('//s1/Archive - Permafrost/Sub')
+    assert smb.local('smb://10.172.0.41/Archive') == Path('//10.172.0.41/Archive')
+  for bad in ('smb://s1.karel.in', 'smb://s1.karel.in/Archive/../secret', 'smb://s1.karel.in/Archive?x=1', 'file://s1/Archive'):
+    with pytest.raises(ValueError):
+      smb.local(bad)
+
+  assert GppuFileSystem._parent_key('//s1/Archive') is None
+  assert GppuFileSystem._parent_key('//s1') is None
+  assert GppuFileSystem._parent_key('//s1/Archive/_Alex') == '//s1/Archive'
+  assert GppuFileSystem._parent_key('//s1/Archive/_Alex/big.rar') == '//s1/Archive/_Alex'
+
+  share = tmp_path / 'fake_s1_share'
+  share.mkdir()
+  (share / 'hello.txt').write_text('hi', encoding='utf-8')
+  cache_dir = tmp_path / 'cache_root'
+  monkeypatch.setattr(gppu.fs.gppufs, 'CACHE', cache_dir)
+  monkeypatch.setattr(gppu.fs.gppufs, '_remote', lambda root: True)
+
+  fs = anew()
+  cached_path = fs.cache_folder(share)
+  fs.split(share)
+  rows = fs.ls(share)
+  assert [r['gppu']['name'] for r in rows] == ['hello.txt']
+  assert not (share / f'.{share.name}.gppufs.sqlite').exists(), 'must never write sidecar onto remote share'
+  assert cached_path.is_file() and cached_path.stat().st_size > 0
+  snap = fs.snapshot_index(share)
+  assert snap is not None and snap[0].startswith(b'SQLite format 3\x00')

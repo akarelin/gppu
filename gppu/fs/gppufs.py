@@ -418,7 +418,11 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
 
   @staticmethod
   def _parent_key(key: str) -> str | None:
-    """The folder an entry is in; None for the root of its store."""
+    """The folder an entry is in; None for the root of its store (including a UNC share root //host/share)."""
+    if key.startswith('//'):
+      rest = key[2:].strip('/')
+      if not rest or rest.count('/') <= 1:
+        return None
     parent = PurePosixPath(key).parent.as_posix()
     if re.fullmatch(r'[A-Za-z]:', parent):
       parent += '/'
@@ -458,9 +462,42 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     return self._existing_index(folder) is not None
 
   def _kept_in_cache(self, folder: str) -> bool:
-    """Whether a folder's index is kept in the cache: a folder at or below one the cache option names, on this host's disk."""
-    return (isinstance(self.fs, LocalFileSystem) and any(self._within(folder, kept) for kept in self._cache)
-            and not _remote(folder))
+    """Whether a folder's index is kept in the cache: a folder at or below one the cache option names (including remote
+    shares explicitly registered in cache so their index persists locally without ever writing onto the share)."""
+    return isinstance(self.fs, LocalFileSystem) and any(self._within(folder, kept) for kept in self._cache)
+
+  def cache_folder(self, folder: str | Path) -> Path:
+    """Register folder so its gppufs index is persisted locally in CACHE (never written into folder itself)."""
+    with self._lock:
+      key = self._key(folder)
+      if key not in self._cache:
+        self._cache.append(key)
+        self._cache_held = {held: kept for held, kept in self._cache_held.items() if not self._within(held, key)}
+        self._forget_indexes(key)
+      return self._cache_file(self._path(key))
+
+  def cached_index_path(self, folder: str | Path) -> Path | None:
+    """Local cache SQLite path for folder if kept in cache and present on disk (touches no remote store)."""
+    with self._lock:
+      key = self._key(folder)
+      cached = self._cache_file(self._path(key))
+      return cached if cached.is_file() and cached.stat().st_size > 0 else None
+
+  def snapshot_index(self, folder: str | Path) -> tuple[bytes, float] | None:
+    """Consistent read-only `(sqlite_bytes, mtime)` snapshot of a cached or in-memory index for folder."""
+    with self._lock:
+      key = self._key(folder)
+      if key in self._memory:
+        conn = self._memory[key]
+        conn.commit()
+        payload = conn.serialize()
+        cached = self._cache_file(self._path(key))
+        mtime = cached.stat().st_mtime if cached.is_file() else time.time()
+        return payload, mtime
+      cached = self.cached_index_path(key)
+      if cached is None:
+        return None
+      return cached.read_bytes(), cached.stat().st_mtime
 
   def _cache_file(self, folder: str) -> Path:
     """Where the cache keeps a folder's index."""
@@ -497,10 +534,11 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     only what changed.
     """
     if owner not in self._memory:
-      if isinstance(self.fs, LocalFileSystem) and not _remote(self._path(owner)):
+      if isinstance(self.fs, LocalFileSystem) and (not _remote(self._path(owner)) or self._kept_in_cache(owner)):
         cached = self._cache_file(self._path(owner))
         cached.parent.mkdir(parents=True, exist_ok=True)
         self._memory[owner] = sqlite3.connect(cached, check_same_thread=False)
+        self._cache_held[owner] = True
         return self._memory[owner]
       database = sqlite3.connect(':memory:', check_same_thread=False)
       if self._existing_index(self._path(owner)) is not None:
@@ -1025,7 +1063,9 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       if stored[1] is None:
         self._identify_members(archive)
 
-  def _identify_members(self, key: str, *, replace: bool = False) -> None:
+  def _identify_members(self, key: str, *, replace: bool = False,
+                        cancel_check: Callable[[], bool] | None = None,
+                        on_progress: Callable[[int], None] | None = None) -> None:
     """Identify an archive's members strictly from its header listing without reading or unpacking any member bytes.
     Computes listing-only content recognition (`archive_content`) and stores it on the archive row."""
     metadata = json.loads(json.dumps(self._stored(key)[0], default=_metadata_text))
@@ -1038,14 +1078,25 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         expand_nested=False,
         max_stream_bytes=0,
         max_members=0,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
       )
       if listing.error:
         raise ValueError(f'{key}: {listing.error}')
       if listing.skipped_reason:
         raise OSError(f'{key}: archive skipped ({listing.skipped_reason})')
+      rec_data = metadata['gppu'].setdefault('record', {}).setdefault('data', {})
+      rec_data['archive_format'] = listing.archive_format
+      rec_data['archive_indexed'] = True
+      rec_data['members_files'] = listing.files_count
+      rec_data['members_folders'] = listing.folders_count
+      rec_data['members_bytes'] = listing.uncompressed_bytes
+      metadata['gppu']['members_files'] = listing.files_count
+      metadata['gppu']['members_folders'] = listing.folders_count
+      metadata['gppu']['members_bytes'] = listing.uncompressed_bytes
       if listing.content is not None:
         content_dict = listing.content.to_dict()
-        metadata['gppu'].setdefault('record', {}).setdefault('data', {})['archive_content'] = content_dict
+        rec_data['archive_content'] = content_dict
         metadata['gppu']['archive_content'] = content_dict
       ignored_dirs: set[str] = set()
       for member in listing.members:
@@ -1100,7 +1151,9 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       rows[address] = rows[address][0], listing_children
     self._store(key, rows, members[key], replace_below=replace, update_root=True)
 
-  def index_archive(self, path: str | Path, *, force: bool = False) -> list[dict]:
+  def index_archive(self, path: str | Path, *, force: bool = False,
+                    cancel_check: Callable[[], bool] | None = None,
+                    on_progress: Callable[[int], None] | None = None) -> list[dict]:
     """Index an archive strictly from its header listing (zero extraction, no size or member cap) and return its
     immediate child rows. Re-reads headers when the archive has not been listed yet, changed on disk, lacks
     `archive_content` recognition, or `force=True`."""
@@ -1125,7 +1178,7 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         fresh = self._row(key, item, record, Path(self._path(key)), id=prev[0]['gppu'].get('id'))
         self._store(key, {key: (fresh, None)}, prev[1] or [], update_root=True)
       if needs_index:
-        self._identify_members(key, replace=True)
+        self._identify_members(key, replace=True, cancel_check=cancel_check, on_progress=on_progress)
       return self._listing(path, detail=True, recurse=False, refresh=False, live=False)
 
   def _parse(self, key: str, local: Path) -> None:

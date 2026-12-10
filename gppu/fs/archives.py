@@ -84,6 +84,13 @@ class ArchiveLimitExceededError(ArchiveError):
     """Raised when a safety bound (stream bytes or member count) is exceeded."""
 
 
+class ArchiveCancelledError(ArchiveError):
+    """Raised when an archive listing is cancelled cooperatively by the caller."""
+
+
+_PROGRESS_STRIDE: int = 250
+
+
 @dataclass(frozen=True)
 class ArchiveMember:
     """One normalized file or directory entry inside an archive (or nested archive)."""
@@ -653,6 +660,8 @@ def _list_rar5_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     start_offset: int = len(RAR5_MAGIC),
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR5 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
@@ -660,6 +669,8 @@ def _list_rar5_stream(
     stream.seek(start_offset)
 
     while True:
+        if cancel_check is not None and cancel_check():
+            raise ArchiveCancelledError("Archive listing cancelled")
         crc_raw = stream.read(4)
         if not crc_raw:
             break
@@ -740,6 +751,8 @@ def _list_rar5_stream(
                         raw_name=raw_name,
                     )
                 )
+                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                    on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
                     break
@@ -747,6 +760,8 @@ def _list_rar5_stream(
         next_offset = body_start + head_size + data_size
         stream.seek(next_offset)
 
+    if on_progress is not None and members:
+        on_progress(len(members))
     return members, truncated
 
 
@@ -821,6 +836,8 @@ def _list_rar4_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     start_offset: int = len(RAR4_MAGIC),
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """Walk RAR4 block headers on any seekable binary stream without reading compressed payloads."""
     members: list[ArchiveMember] = []
@@ -828,6 +845,8 @@ def _list_rar4_stream(
     stream.seek(start_offset)
 
     while True:
+        if cancel_check is not None and cancel_check():
+            raise ArchiveCancelledError("Archive listing cancelled")
         block_start = stream.tell()
         hdr = stream.read(7)
         if len(hdr) < 7:
@@ -898,12 +917,16 @@ def _list_rar4_stream(
                         raw_name=raw_name,
                     )
                 )
+                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                    on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
                     break
 
         stream.seek(block_start + head_size + pack_size)
 
+    if on_progress is not None and members:
+        on_progress(len(members))
     return members, truncated
 
 
@@ -913,8 +936,12 @@ def list_rar_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """Detect RAR5 vs RAR4 magic (including SFX preambles up to 1 MiB) and list member headers without extracting payloads."""
+    if cancel_check is not None and cancel_check():
+        raise ArchiveCancelledError("Archive listing cancelled")
     stream.seek(0)
     magic = stream.read(8)
     if magic.startswith(RAR5_MAGIC):
@@ -924,6 +951,8 @@ def list_rar_stream(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             start_offset=len(RAR5_MAGIC),
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     if magic.startswith(RAR4_MAGIC):
         return _list_rar4_stream(
@@ -932,6 +961,8 @@ def list_rar_stream(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             start_offset=len(RAR4_MAGIC),
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     # Check for self-extracting (SFX) RAR stub preamble within the first 1 MiB.
     stream.seek(0)
@@ -945,6 +976,8 @@ def list_rar_stream(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             start_offset=idx5 + len(RAR5_MAGIC),
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     if idx4 != -1:
         return _list_rar4_stream(
@@ -953,6 +986,8 @@ def list_rar_stream(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             start_offset=idx4 + len(RAR4_MAGIC),
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     raise ArchiveError(f"Unrecognized RAR signature: {magic!r}")
 
@@ -972,6 +1007,8 @@ def _list_zip_stream(
     max_members: int = DEFAULT_MAX_MEMBERS,
     depth: int = 0,
     enclosing_archive_path: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """List ZIP central directory from any seekable stream without extracting files."""
     members: list[ArchiveMember] = []
@@ -983,6 +1020,8 @@ def _list_zip_stream(
 
     with zf:
         for info in zf.infolist():
+            if cancel_check is not None and cancel_check():
+                raise ArchiveCancelledError("Archive listing cancelled")
             norm = _normalize_member_path(info.filename)
             if norm is None:
                 continue
@@ -1010,6 +1049,8 @@ def _list_zip_stream(
                     is_nested_archive=nested,
                 )
             )
+            if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                on_progress(len(members))
             if max_members > 0 and len(members) >= max_members:
                 truncated = True
                 break
@@ -1038,9 +1079,13 @@ def _list_zip_stream(
                     if sub_trunc or (max_members > 0 and len(members) >= max_members):
                         truncated = True
                         break
+                except ArchiveCancelledError:
+                    raise
                 except ArchiveError:
                     # Leave nested archive recorded as a member even if unreadable/encrypted
                     pass
+    if on_progress is not None and members:
+        on_progress(len(members))
     return members, truncated
 
 
@@ -1056,6 +1101,8 @@ def _list_tar_stream(
     depth: int = 0,
     enclosing_archive_path: str = "",
     streaming: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     """List TAR / TAR.GZ / TAR.BZ2 / TAR.XZ headers without extracting files to disk."""
     comp_map = {
@@ -1086,6 +1133,8 @@ def _list_tar_stream(
     with tf:
         try:
             for ti in tf:
+                if cancel_check is not None and cancel_check():
+                    raise ArchiveCancelledError("Archive listing cancelled")
                 norm = _normalize_member_path(ti.name)
                 if norm is None:
                     continue
@@ -1112,6 +1161,8 @@ def _list_tar_stream(
                         is_nested_archive=nested,
                     )
                 )
+                if on_progress is not None and len(members) % _PROGRESS_STRIDE == 0:
+                    on_progress(len(members))
                 if max_members > 0 and len(members) >= max_members:
                     truncated = True
                     break
@@ -1141,11 +1192,17 @@ def _list_tar_stream(
                             if sub_trunc or (max_members > 0 and len(members) >= max_members):
                                 truncated = True
                                 break
+                    except ArchiveCancelledError:
+                        raise
                     except (ArchiveError, tarfile.TarError, OSError):
                         pass
+        except ArchiveCancelledError:
+            raise
         except (tarfile.TarError, OSError, EOFError) as exc:
             raise ArchiveError(f"Error reading {archive_format} archive: {exc}") from exc
 
+    if on_progress is not None and members:
+        on_progress(len(members))
     return members, truncated
 
 
@@ -1161,6 +1218,8 @@ def _list_stream_by_format(
     depth: int,
     enclosing_archive_path: str,
     allow_streaming_tar: bool,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[list[ArchiveMember], bool]:
     if archive_format == "zip":
         return _list_zip_stream(
@@ -1172,6 +1231,8 @@ def _list_stream_by_format(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     if archive_format == "rar":
         return list_rar_stream(
@@ -1179,6 +1240,8 @@ def _list_stream_by_format(
             max_members=max_members,
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     if archive_format in ("tar", "tar_gz", "tar_bz2", "tar_xz"):
         return _list_tar_stream(
@@ -1192,6 +1255,8 @@ def _list_stream_by_format(
             depth=depth,
             enclosing_archive_path=enclosing_archive_path,
             streaming=allow_streaming_tar and archive_format in STREAM_TAR_FORMATS,
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     raise ArchiveError(f"Unsupported archive format: {archive_format!r}")
 
@@ -1209,6 +1274,8 @@ def list_archive(
     max_nested_bytes: int = DEFAULT_MAX_NESTED_BYTES,
     max_stream_bytes: int = 0,
     max_members: int = 0,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> ArchiveListing:
     """List a local archive file's members without extracting any files to disk.
 
@@ -1257,6 +1324,8 @@ def list_archive(
             depth=0,
             enclosing_archive_path="",
             allow_streaming_tar=True,
+            cancel_check=cancel_check,
+            on_progress=on_progress,
         )
     return _finalize_members(
         raw_members,

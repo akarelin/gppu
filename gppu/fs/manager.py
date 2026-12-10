@@ -479,7 +479,7 @@ def _location_entry_dict(
         "server_type_id": "local" if is_local else (parsed.scheme or str(row.get("kind") or "remote")),
         "has_child_locations": has_children,
         "has_root_folder": has_direct,
-        "indexable": parsed.scheme == "file" and bool(parsed.path),
+        "indexable": parsed.scheme in ("file", "smb") and bool(parsed.path),
         "summary": {
             "location_id": lid,
             "file_count": file_count,
@@ -510,6 +510,20 @@ def _file_row_to_entry(
     gppu_meta: dict[str, Any] = {"type": rtype}
     if span_pair:
         gppu_meta["span"] = span_pair
+    for extra_key in (
+        "is_archive",
+        "archive_format",
+        "archive_indexed",
+        "archive_content",
+        "recognized_summary",
+        "recognized_datasets",
+        "recognized_categories",
+        "members_files",
+        "members_folders",
+        "members_bytes",
+    ):
+        if extra_key in data and data[extra_key] is not None:
+            gppu_meta[extra_key] = data[extra_key]
 
     if is_folder:
         has_counts = child_agg is not None

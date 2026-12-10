@@ -28,9 +28,10 @@ class ConfirmScreen(ModalScreen[bool]):
         align: center middle;
     }
     #confirm-box {
-        width: 50;
+        width: 68;
+        max-width: 90%;
         height: auto;
-        max-height: 12;
+        max-height: 20;
         border: thick $accent;
         background: $surface;
         padding: 1 2;

@@ -574,3 +574,39 @@ def test_listing_only_archive_content_recognition_exports_and_takeouts():
     )
     assert r_bin.primary_kind == "software_distribution"
     assert all(d.kind != "imessage_export" for d in r_bin.datasets)
+
+
+def test_list_archive_supports_cooperative_cancel_and_progress(tmp_path: Path):
+    """list_archive reports member progress and stops cooperatively on cancel_check across RAR5 and ZIP."""
+    from gppu.fs.archives import ArchiveCancelledError
+
+    entries = [(f"Takeout/Voice/Calls/call_{i:04d}.html", b"x", False) for i in range(600)]
+    rar_path = tmp_path / "many.rar"
+    rar_path.write_bytes(_build_synthetic_rar5(entries))
+
+    seen_counts: list[int] = []
+    listing = list_archive(rar_path, expand_nested=False, on_progress=seen_counts.append)
+    assert listing.files_count == 600
+    assert seen_counts and seen_counts[-1] == 600 and any(c < 600 for c in seen_counts)
+
+    calls = 0
+
+    def cancel_after_three() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls > 3
+
+    with pytest.raises(ArchiveCancelledError):
+        list_archive(rar_path, expand_nested=False, cancel_check=cancel_after_three)
+
+    zip_path = tmp_path / "many.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for i in range(300):
+            zf.writestr(f"items/item_{i:04d}.txt", "y")
+    zip_counts: list[int] = []
+    zlisting = list_archive(zip_path, expand_nested=False, on_progress=zip_counts.append)
+    assert zlisting.files_count == 300
+    assert zip_counts and zip_counts[-1] == 300
+
+    with pytest.raises(ArchiveCancelledError):
+        list_archive(zip_path, expand_nested=False, cancel_check=lambda: True)

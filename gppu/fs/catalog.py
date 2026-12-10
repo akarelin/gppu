@@ -35,7 +35,7 @@ from fsspec.spec import AbstractFileSystem
 from ..gppu import glob
 from ..gppu import TimeSpan, apply_template, full_path, jinja_template, render_template, y2path
 from .uri import y2uri
-from . import CACHE, FileSystem, Location, Provider, _address, _below
+from . import CACHE, FileSystem, Location, Provider, SmbFileSystem, _address, _below
 from .archives import _win_long_path, is_offline_placeholder
 from .gppufs import GppuFileSystem, uuid_create
 
@@ -278,15 +278,17 @@ class GppuCatalog(AsyncFileSystem):
   def location_of(self, uri: y2uri | str) -> tuple[Location, y2path]:
     """The nearest configured Location at or above uri, walking up one segment at a time, and the path below it."""
     by_uri = {self._bare(row['canonical']): uid for uid, row in self.locations.items()}
+    by_unquoted = {self._bare(unquote(row['canonical'])): uid for uid, row in self.locations.items()}
     at, below = self._bare(uri), []
-    while at not in by_uri:
+    while at not in by_uri and self._bare(unquote(at)) not in by_unquoted:
       scheme, _, rest = at.partition('://')
       if not rest:
         raise KeyError(f'{uri}: no configured Location holds this uri')
       head, _, name = rest.rpartition('/')
       at = f'{scheme}://{head}'
       below.insert(0, name)
-    location = self.location(by_uri[at])
+    uid = by_uri.get(at) or by_unquoted[self._bare(unquote(at))]
+    location = self.location(uid)
     if isinstance(location.provider, FileSystem) and not urlsplit(at).path and below:
       # .. A host has no folder of its own: the drive below it is the root of what is listed.
       location = Location({'uid': location.uid, 'canonical': f'{at}/{below.pop(0)}'}, provider=location.provider,
@@ -502,7 +504,7 @@ def catalog(records: list[dict], **location_types: Any) -> GppuCatalog:
                          'parent': r['parent_id'], 'connection': top['id']}
             for r in records.values() if (top := root(r))]
     connections = {r['uid']: {'kind': urlsplit(r['canonical']).scheme} for r in rows if r['connection'] == r['uid']}
-    return GppuCatalog({'locations': rows, 'connections': connections}, location_types=location_types)
+    return GppuCatalog({'locations': rows, 'connections': connections}, location_types={'smb': SmbFileSystem, **location_types})
 
 
 def here(catalog: GppuCatalog, uri: str) -> Path | None:
