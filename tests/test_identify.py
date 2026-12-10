@@ -156,6 +156,20 @@ class TestExtractProjectMetaAndIdentifyFolder:
         claude_child = identify_folder((".claude", "projects", "D--Dev"), ["a.jsonl"])
         assert claude_child.type == "folder"
 
+        # 10. VSCode extensions, third-party JS plugins, tools/archive Work/Projects must NOT false-positive
+        vs_ext = identify_folder((".vscode-server", "bin", "abc123", "extensions", "media-preview"), ["package.json"])
+        assert vs_ext.type == "folder"
+        js_plugin = identify_folder(("Creekview", "graphs", "javascript", "plugins", "export"), ["package.json"])
+        assert js_plugin.type == "folder"
+        arc_work = identify_folder(("Archive", "_Alex", "Work"), [])
+        assert arc_work.type == "folder"
+        tool_proj = identify_folder(("SD.tools", "Tools", "OWLGrEd-1.6.11", "Projects"), [])
+        assert tool_proj.type == "folder"
+        year_proj = identify_folder(("OA", "2018", "Projects"), [])
+        assert year_proj.type == "folder"
+        obs_proj = identify_folder(("Projects",), [], location_kind="obsidian_vault")
+        assert obs_proj.type == "folder"
+
     def test_scan_folder_tree_and_local_repo_subprojects(self, tmp_path: Path):
         dev = tmp_path / "Dev"
         repo = dev / "CRAP"

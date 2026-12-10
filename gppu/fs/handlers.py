@@ -26,7 +26,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -36,7 +36,7 @@ from uuid import UUID, uuid5
 import yaml
 
 from ..gppu import Path, TimeSpan
-from .identify import IGNORED_DIR_NAMES, IGNORED_DIR_NAMES_FOLD
+from .identify import IGNORED_DIR_NAMES, IGNORED_DIR_NAMES_FOLD, NON_PARTITION_ANCESTORS_FOLD
 
 # .. Times tools write in place of a time: Windows FILETIME zero, Unix epoch zero, DOS zero, and the constant Android build tools stamp on every APK member. Anything at or before DOS zero is not a time either.
 PLACEHOLDER_TIMES = (
@@ -1781,11 +1781,68 @@ _PROBE_CONFIG = {
   "named_handlers": {"conversations.json": "ExportHandler", "conversations-*.json": "ExportHandler"},
 }
 _IGNORED_NAMES_FOLD = frozenset(name.casefold() for name in _PROBE_CONFIG["ignored_names"])
+_NON_EMAIL_MSG_DIRS_FOLD = frozenset(
+    {"msgs", "_tcl_data", "_tk_data", "locale", "locales", "i18n", "l10n", "_internal"}
+)
+_LOCALE_MSG_STEM_RE = re.compile(r"^[a-z]{2,3}(?:_[a-z]{2,4})?$", re.I)
+_NON_SESSION_JSONL_NAMES_FOLD = frozenset(
+    {"history.jsonl", "journal.jsonl", "tool-history.jsonl", "relations.jsonl", "metrics.jsonl", "events.jsonl", "test-data.jsonl"}
+)
+_NON_SESSION_JSONL_DIRS_FOLD = frozenset(
+    {"telegram", "whatsapp", "imessage", "sms", "_communication", "communication", "chat_exports"}
+)
+_YEAR_DIR_RE = re.compile(r"^20\d{2}$")
 
 
 def is_ignored_folder(name: str) -> bool:
     """Whether a directory name matches probe's ignored-folder rules (case-insensitive single source of truth)."""
     return bool(name) and name.casefold() in IGNORED_DIR_NAMES_FOLD
+
+
+def is_non_email_msg(parts: Sequence[str], name: str) -> bool:
+    """Whether a `.msg` file is a software localization message catalog (e.g. Tcl `msgs/en_gb.msg`) rather than Outlook email."""
+    low = str(name or "").casefold()
+    if not low.endswith(".msg"):
+        return False
+    stem = low[:-4]
+    if _LOCALE_MSG_STEM_RE.fullmatch(stem):
+        return True
+    for seg in parts[:-1]:
+        s = str(seg).casefold()
+        if s in _NON_EMAIL_MSG_DIRS_FOLD or s.startswith(("tcl", "tk")):
+            return True
+    return False
+
+
+def is_non_session_jsonl(parts: Sequence[str], name: str) -> bool:
+    """Whether a `.jsonl` file is a non-session log/history/chat-export file rather than an AI coding session transcript."""
+    low = str(name or "").casefold()
+    if not low.endswith(".jsonl"):
+        return False
+    if low in _NON_SESSION_JSONL_NAMES_FOLD:
+        return True
+    if low.startswith(("log_", "log-", "test-", "test_")) or low.endswith(
+        ("_log.jsonl", "-log.jsonl", "_history.jsonl", "-history.jsonl")
+    ):
+        return True
+    for seg in parts[:-1]:
+        if str(seg).casefold() in _NON_SESSION_JSONL_DIRS_FOLD:
+            return True
+    return False
+
+
+def _is_partitioned_root_path(parts: Sequence[str], name: str, *, parent_path: Path | None = None) -> bool:
+    """Guard `Work` / `Projects` / `Projects Everlasting` against false hits inside archives, tools, notebooks, or Obsidian vaults."""
+    if name not in _PROBE_CONFIG["partitioned_folders"]:
+        return False
+    ancestors = [str(p).strip("/\\") for p in parts[:-1] if str(p).strip("/\\")]
+    if ancestors and (ancestors[-1].startswith(".") or _YEAR_DIR_RE.fullmatch(ancestors[-1])):
+        return False
+    if any(a.casefold() in NON_PARTITION_ANCESTORS_FOLD for a in ancestors):
+        return False
+    if parent_path is not None and os.path.isdir(parent_path / ".obsidian"):
+        return False
+    return True
 
 
 def probe_path(path: str | Path) -> dict:
@@ -1835,7 +1892,7 @@ def probe_path(path: str | Path) -> dict:
         handler = "SessionFolderHandler"
       elif os.path.lexists(path / ".git"):
         handler = "RepoHandler"
-      elif path.name in _CONFIG["partitioned_folders"]:
+      elif _is_partitioned_root_path(path.parts, path.name, parent_path=path.parent):
         handler = _CONFIG["partitioned_folders"][path.name]
       else:
         from .identify import identify_folder
@@ -1843,11 +1900,18 @@ def probe_path(path: str | Path) -> dict:
         ident = identify_folder(path.parts, (), repo_root_parts=repo_root)
         handler = "ProjectFolderHandler" if ident.type == "project_folder" else "FolderHandler"
     elif result["file"]:
-      handler = (
-        next((h for name, h in _CONFIG["named_handlers"].items() if path.match(name)),
-             _CONFIG["suffix_handlers"].get(path.suffix.casefold(), "FileHandler"))
-        if stat.st_size else "FileHandler"
-      )
+      if stat.st_size:
+        suf = path.suffix.casefold()
+        handler = next((h for name, h in _CONFIG["named_handlers"].items() if path.match(name)), None)
+        if handler is None:
+          if suf == ".jsonl" and is_non_session_jsonl(path.parts, path.name):
+            handler = "FileHandler"
+          elif suf == ".msg" and is_non_email_msg(path.parts, path.name):
+            handler = "FileHandler"
+          else:
+            handler = _CONFIG["suffix_handlers"].get(suf, "FileHandler")
+      else:
+        handler = "FileHandler"
 
   result.update(
     handler=handler,
@@ -1882,12 +1946,13 @@ def probe(path: str | Path) -> Record:
     return record
 
 
-def probe_name(name: str, directory: bool, size: int | None = None) -> Record:
+def probe_name(name: str, directory: bool, size: int | None = None, *, parent_parts: Sequence[str] = ()) -> Record:
     """In-memory equivalent of `probe()` for an entry known only by name, kind, and size (zero disk I/O)."""
     cfg = _PROBE_CONFIG
     entry_name = str(name or "").strip() or "entry"
     dot_pos = entry_name.rfind(".")
     suffix = entry_name[dot_pos:].casefold() if dot_pos > 0 else ""
+    parts = (*parent_parts, entry_name)
     ignored = bool(entry_name) and (
         suffix in cfg["ignored_suffixes"]
         or any(entry_name.startswith(p) for p in cfg["ignored_prefixes"])
@@ -1904,19 +1969,27 @@ def probe_name(name: str, directory: bool, size: int | None = None) -> Record:
     if directory:
         if any(fnmatch.fnmatch(entry_name.casefold(), pat.casefold()) for pat in cfg["session_folders"] if "/" not in pat):
             handler_name = "SessionFolderHandler"
-        elif entry_name in cfg["partitioned_folders"]:
+        elif parent_parts and _is_partitioned_root_path(parts, entry_name):
             handler_name = cfg["partitioned_folders"][entry_name]
         else:
             from .identify import identify_folder
-            ident = identify_folder((entry_name,), ())
+            ident = identify_folder(parts, ())
             handler_name = "ProjectFolderHandler" if ident.type == "project_folder" else "FolderHandler"
     else:
         if size:
             low_name = entry_name.casefold()
-            handler_name = next(
+            matched = next(
                 (h for pat, h in cfg["named_handlers"].items() if fnmatch.fnmatch(low_name, pat.casefold())),
-                cfg["suffix_handlers"].get(suffix, "FileHandler"),
+                None,
             )
+            if matched is not None:
+                handler_name = matched
+            elif suffix == ".jsonl" and is_non_session_jsonl(parts, entry_name):
+                handler_name = "FileHandler"
+            elif suffix == ".msg" and is_non_email_msg(parts, entry_name):
+                handler_name = "FileHandler"
+            else:
+                handler_name = cfg["suffix_handlers"].get(suffix, "FileHandler")
         else:
             handler_name = "FileHandler"
     handler = next(h for h in HANDLERS.values() if h.__name__ == handler_name)

@@ -66,6 +66,9 @@ IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         ".yarn",
         ".idea",
         ".vscode",
+        ".vscode-server",
+        ".vscode-insiders",
+        ".antigravity-server",
         ".ruff_cache",
         ".pytest_cache",
         ".mypy_cache",
@@ -81,9 +84,43 @@ IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         "Cache",
         ".cache",
         "__MACOSX",
+        "_tcl_data",
+        "_tk_data",
     }
 )
 IGNORED_DIR_NAMES_FOLD: frozenset[str] = frozenset(name.casefold() for name in IGNORED_DIR_NAMES)
+NON_PROJECT_ANCESTORS_FOLD: frozenset[str] = frozenset(
+    {
+        "extensions",
+        "plugins",
+        "vendor",
+        "third_party",
+        "third-party",
+        "libs",
+        "lib",
+        "packages",
+        "dist",
+        "build",
+        "_internal",
+        "portableapps",
+        "tools",
+        "graphs",
+        "assets",
+        "static",
+    }
+)
+NON_PARTITION_ANCESTORS_FOLD: frozenset[str] = frozenset(
+    {
+        *ARCHIVE_DIR_NAMES,
+        "tools",
+        "portableapps",
+        "_internal",
+        "notebooks",
+        "archived notes",
+        "sd",
+    }
+)
+_YEAR_DIR_RE = re.compile(r"^20\d{2}$")
 
 STRONG_PROJECT_MARKER_FILES: frozenset[str] = frozenset(
     {
@@ -544,14 +581,20 @@ def identify_folder(
     # 2b. Check `Projects`, `Projects Everlasting`, and `Work` folder hierarchies (local or M365)
     lower_parts = [p.casefold() for p in norm_parts]
 
-    if not is_project_folder and not inside_repo_rel:
-        # Locate last occurrence of `Projects`, `Projects Everlasting`, or `Work` whose direct parent is not a dot-directory (e.g., not `.claude/projects`)
+    if not is_project_folder and not inside_repo_rel and not in_archive and (location_kind or "").casefold() not in ("obsidian", "obsidian_vault"):
+        # Locate last occurrence of `Projects`, `Projects Everlasting`, or `Work` whose ancestors are not dot-dirs,
+        # archives, software/tools folders, notebooks, or bare year folders.
+        def _valid_partition_root(idx: int) -> bool:
+            if idx > 0 and (norm_parts[idx - 1].startswith(".") or _YEAR_DIR_RE.fullmatch(norm_parts[idx - 1])):
+                return False
+            return not any(p in NON_PARTITION_ANCESTORS_FOLD for p in lower_parts[:idx])
+
         proj_idx = next(
             (
                 i
                 for i in range(len(norm_parts) - 1, -1, -1)
                 if norm_parts[i] in ("Projects", "Projects Everlasting")
-                and not (i > 0 and norm_parts[i - 1].startswith("."))
+                and _valid_partition_root(i)
             ),
             None,
         )
@@ -560,7 +603,7 @@ def identify_folder(
                 i
                 for i in range(len(norm_parts) - 1, -1, -1)
                 if norm_parts[i] == "Work"
-                and not (i > 0 and norm_parts[i - 1].startswith("."))
+                and _valid_partition_root(i)
             ),
             None,
         )
@@ -639,7 +682,9 @@ def identify_folder(
             if _has_strong_project_marker(markers) and len(inside_repo_rel) <= 2:
                 is_project_folder = True
                 project_kind = "marker_project"
-        else:
+        elif _has_strong_project_marker(markers) and not any(
+            p.startswith(".") or p in NON_PROJECT_ANCESTORS_FOLD for p in lower_parts[:-1]
+        ):
             is_project_folder = True
             project_kind = "marker_project"
 

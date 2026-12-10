@@ -1149,3 +1149,50 @@ def test_probe_path_and_probe_name_share_case_insensitive_ignored_folders(tmp_pa
         assert not handlers_module.is_ignored_folder(kept)
         assert probe(folder).type != 'ignored'
         assert handlers_module.probe_name(kept, True).type != 'ignored'
+
+
+def test_probe_avoids_false_positive_sessions_emails_and_partitioned_roots(tmp_path: Path) -> None:
+    """Guard probe_path and probe_name against common false positives:
+    - non-session `.jsonl` logs/history/chat exports must not become `session`
+    - Tcl/locale `.msg` files must not become `email`
+    - `Work`/`Projects` inside Archive, Tools, Notebooks, or Obsidian vaults must not become `work`/`projects`.
+    """
+    # Non-session .jsonl files -> file
+    for rel in (
+        'Work/LOG_mouse-device-watch.codex.jsonl',
+        '.claude/history.jsonl',
+        '.claude-server-commander/tool-history.jsonl',
+        'Y/test-data.jsonl',
+        '_Communication/Telegram/groups/json/team_chat.jsonl',
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"x": 1}\n', encoding='utf-8')
+        assert probe(p).type == 'file', rel
+        assert handlers_module.probe_name(p.name, False, 10, parent_parts=p.parent.parts).type == 'file', rel
+
+    # Tcl locale .msg -> file; real Outlook .msg -> email
+    tcl_msg = tmp_path / 'Tools' / '_tcl_data' / 'msgs' / 'en_gb.msg'
+    tcl_msg.parent.mkdir(parents=True)
+    tcl_msg.write_text('mcset en_gb ok OK\n', encoding='utf-8')
+    assert probe(tcl_msg).type == 'file'
+    assert handlers_module.probe_name('af.msg', False, 100).type == 'file'
+    outlook_msg = tmp_path / 'Downloads' / '170907.125255 - IM - Alex Karelin.msg'
+    outlook_msg.parent.mkdir(parents=True)
+    outlook_msg.write_bytes(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1outlook')
+    assert probe(outlook_msg).type == 'email'
+
+    # False Work/Projects folders inside Archive, Tools, Obsidian vault -> folder
+    arc_work = tmp_path / 'Archive' / '_Alex' / 'Work'
+    arc_work.mkdir(parents=True)
+    assert probe(arc_work).type == 'folder'
+    assert handlers_module.probe_name('Work', True, parent_parts=('Archive', '_Alex')).type == 'folder'
+
+    tools_proj = tmp_path / 'Tools' / 'OWLGrEd-1.6.11' / 'Projects'
+    tools_proj.mkdir(parents=True)
+    assert probe(tools_proj).type == 'folder'
+
+    vault = tmp_path / '_'
+    (vault / '.obsidian').mkdir(parents=True)
+    (vault / 'Projects').mkdir()
+    assert probe(vault / 'Projects').type == 'folder'

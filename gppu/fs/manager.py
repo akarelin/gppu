@@ -629,7 +629,7 @@ def _location_entry_dict(
         "type": "location",
         "location_kind": str(row.get("kind") or ""),
         "special_kind": special_kind,
-        "is_cloud_synced": bool(sync_provider),
+        "is_cloud_synced": bool(sync_provider and sync_provider.casefold() != "obsidian"),
         "sync_provider": sync_provider,
         "synced_to": sync_payload,
         "synced_to_id": sync_payload["id"] if sync_payload else None,
@@ -667,13 +667,17 @@ def _file_row_to_entry(
     data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
     meta = row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
     rtype = str(row.get("type") or "file")
+    rkind = str(row.get("kind") or "").strip()
+    display_type = "video" if (rtype == "photo" and rkind.casefold() == "lrc_video") else rtype
     is_folder = rtype in FOLDER_TYPES or bool(data.get("is_folder"))
     uri = str(row.get("uri") or meta.get("uri") or "")
     name = str(row.get("title") or PurePosixPath(unquote(urlsplit(uri).path)).name or fid)
     span_lo = _iso_or_none(row.get("span_start"))
     span_hi = _iso_or_none(row.get("span_end")) or span_lo
     span_pair = [span_lo, span_hi] if span_lo and span_hi else None
-    gppu_meta: dict[str, Any] = {"type": rtype}
+    gppu_meta: dict[str, Any] = {"type": display_type}
+    if rkind:
+        gppu_meta["kind"] = rkind
     if span_pair:
         gppu_meta["span"] = span_pair
     for extra_key in (
@@ -705,8 +709,8 @@ def _file_row_to_entry(
             "type": "folder",
             "name": name,
             "uri": uri,
-            "path": str(data.get("rel_path") or name),
-            "inside": str(data.get("rel_path") or name),
+            "path": str(data.get("rel_path") or ""),
+            "inside": str(data.get("rel_path") or ""),
             "container": "",
             "file_location_id": location_id,
             "folder_class_id": None,

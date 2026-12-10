@@ -70,6 +70,39 @@ def test_hydrate_span_handles_none_dict_and_existing_range() -> None:
     assert hydrate_span(r) is r
 
 
+def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> None:
+    from gppu.fs.manager import _file_row_to_entry
+
+    vid = _file_row_to_entry(
+        {
+            "id": "10020101-a255-0000-0000-000000000001",
+            "type": "photo",
+            "kind": "lrc_video",
+            "title": "00000.MTS",
+            "uri": "file://alex-pc/E:/Photos/Photos/2008/00000.MTS",
+            "data": {"size": 12345},
+            "meta": {"uri": "file://alex-pc/E:/Photos/Photos/2008/00000.MTS"},
+        },
+        location_id="loc-photos",
+    )
+    assert vid["metadata"]["type"] == "video"
+    assert vid["metadata"]["kind"] == "lrc_video"
+
+    fld = _file_row_to_entry(
+        {
+            "id": "10020101-a255-0000-0000-000000000002",
+            "type": "folder",
+            "kind": None,
+            "title": "12",
+            "uri": "smb://s1.karel.in/SD/2026.projects/12",
+            "data": {"is_folder": True},
+            "meta": {"uri": "smb://s1.karel.in/SD/2026.projects/12"},
+        },
+        location_id="loc-projects",
+    )
+    assert fld["inside"] == ""
+
+
 def test_fileindexer_api_and_client_over_live_d26() -> None:
     dsn = _d26_dsn()
     app = build_fileindexer_app(dsn)
