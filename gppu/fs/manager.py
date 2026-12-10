@@ -146,29 +146,142 @@ def _load_locations_rows(con: Any) -> list[dict[str, Any]]:
     )
 
 
+def _sync_provider_for(target_uri: str | None, link_kind: str | None) -> str:
+    low = str(target_uri or "").casefold()
+    lk = str(link_kind or "").casefold()
+    if low.startswith("m365://"):
+        return "OneDrive" if "/personal/" in low else "SharePoint"
+    if low.startswith("smb://") or lk == "synology_drive":
+        return "Synology Drive"
+    if low.startswith("obsidian://") or lk == "obsidian_vault":
+        return "Obsidian"
+    if low.startswith("google://") or lk == "google_drive":
+        return "Google Drive"
+    return str(link_kind or "Cloud")
+
+
+def _load_synced_links(con: Any) -> dict[str, dict[str, Any]]:
+    """Load active `synced_to` links from `fs.links`, keyed by source `from_id` location UUID."""
+    rows = _exec_rows(
+        con,
+        """
+        SELECT l.from_id::text AS from_id,
+               l.to_id::text AS to_id,
+               l.kind AS link_kind,
+               coalesce(NULLIF(lt.title, ''), NULLIF(lt.meta->>'display_name', ''), lt.meta->>'uri', l.to_id::text) AS to_title,
+               coalesce(lt.meta->>'uri', l.data->>'remote_uri') AS to_uri
+        FROM ONLY fs.links l
+        LEFT JOIN ONLY fs.locations lt ON lt.id = l.to_id
+        WHERE l.type = 'synced_to'
+          AND l.status IS DISTINCT FROM 'rejected'
+          AND (coalesce(l.flags, 0) & %s) = 0
+        ORDER BY l.updated DESC, l.id ASC
+        """,
+        (OUT_OF_SIGHT_MASK,),
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        fid = str(r["from_id"])
+        if fid in out:
+            continue
+        to_uri = str(r.get("to_uri") or "").rstrip("/") or None
+        lk = str(r.get("link_kind") or "") or None
+        out[fid] = {
+            "id": str(r["to_id"]) if r.get("to_id") else None,
+            "uri": to_uri,
+            "title": str(r.get("to_title") or ""),
+            "kind": lk,
+            "provider": _sync_provider_for(to_uri, lk),
+        }
+    return out
+
+
+def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None = None) -> str:
+    """Resolve canonical special-folder / location kind for UI display."""
+    kind = str(row.get("kind") or "").strip().casefold()
+    rtype = str(row.get("type") or "").strip().casefold()
+    data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+    service = str(data.get("service") or "").strip().casefold()
+    root_key = str(data.get("root_key") or "").strip().casefold()
+    uri = str(row.get("uri") or (row.get("meta") or {}).get("uri") or "").rstrip("/")
+    tail = unquote(urlsplit(uri).path).rstrip("/").rsplit("/", 1)[-1].casefold() if uri else ""
+
+    if rtype == "host" or kind == "host":
+        return "host"
+    if kind in (
+        "data",
+        "drive",
+        "home",
+        "repos",
+        "projects",
+        "work",
+        "obsidian_vault",
+        "sessionfolder",
+        "photos",
+        "google_drive",
+        "m365_onedrive",
+        "m365_sharepoint_drive",
+        "m365_site",
+        "m365_tenant",
+        "lightroom_catalog",
+        "openviking",
+        "openviking_root",
+        "synology_drive_share",
+        "synology_drive_folder",
+    ):
+        return kind
+    if service == "obsidian" or uri.casefold().startswith("obsidian://"):
+        return "obsidian_vault"
+    if service == "google_drive":
+        return "google_drive"
+    if data.get("catalog_uri") or service == "lightroom":
+        return "photos"
+    if root_key == "dev":
+        return "repos"
+    if root_key == "projects" or tail in ("projects", "projects everlasting"):
+        return "projects"
+    if root_key == "work" or tail == "work":
+        return "work"
+    if root_key in ("antigravity", "antigravity_cli"):
+        return "sessionfolder"
+    if rtype in ("share", "drive", "site"):
+        return rtype
+    if synced and synced.get("provider"):
+        return kind or "local_folder"
+    return kind or rtype or "location"
+
+
 def list_fs_locations(con: Any) -> dict[str, Any]:
     """Return visible `fs.locations` records in LD 0.4.0 shape (`{items: [...]}`) for `gppu.fs.catalog.catalog()`."""
     rows = _load_locations_rows(con)
+    synced_map = _load_synced_links(con)
     items: list[dict[str, Any]] = []
     for r in rows:
+        lid = str(r["id"])
         meta = dict(r.get("meta") or {})
         if r.get("uri") and not meta.get("uri"):
             meta["uri"] = r["uri"]
         if r.get("title") and not meta.get("display_name"):
             meta["display_name"] = r["title"]
-        items.append({
-            "id": str(r["id"]),
+        sync_info = synced_map.get(lid)
+        item: dict[str, Any] = {
+            "id": lid,
             "parent_id": str(r["parent_id"]) if r.get("parent_id") else None,
             "type": str(r.get("type") or "location"),
             "kind": r.get("kind"),
             "status": str(r.get("status") or "active"),
             "flags": int(r.get("flags") or 0),
-            "title": str(r.get("title") or r["id"]),
+            "title": str(r.get("title") or lid),
             "data": dict(r.get("data") or {}),
             "meta": meta,
             "created": _iso_or_none(r.get("created")),
             "updated": _iso_or_none(r.get("updated")),
-        })
+        }
+        if sync_info is not None:
+            item["synced_to_id"] = sync_info["id"]
+            item["synced_to_uri"] = sync_info["uri"]
+            item["sync_provider"] = sync_info["provider"]
+        items.append(item)
     return {"total": len(items), "items": items}
 
 
@@ -283,16 +396,27 @@ def _subtree_location_aggs(
     con: Any,
     loc_by_id: Mapping[str, Mapping[str, Any]],
     target_loc_ids: Sequence[str],
+    synced_by_from: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Aggregate folders, files, bytes, sessions, span, and direct-child presence across each location's full subtree."""
+    """Aggregate folders, files, bytes, sessions, span, and direct-child presence across each location's full subtree,
+    following `synced_to` links to canonical remote targets without double-counting."""
     if not target_loc_ids:
         return {}
+    synced_map = synced_by_from or {}
     desc_by_target: dict[str, set[str]] = {
         tid: _descendant_location_ids(loc_by_id, tid)
         for tid in target_loc_ids
         if tid in loc_by_id
     }
-    all_loc_ids = sorted({lid for dset in desc_by_target.values() for lid in dset})
+    query_ids: set[str] = set()
+    for dset in desc_by_target.values():
+        query_ids.update(dset)
+        for lid in dset:
+            sinfo = synced_map.get(lid)
+            sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+            if sid and sid in loc_by_id:
+                query_ids.update(_descendant_location_ids(loc_by_id, sid))
+    all_loc_ids = sorted(query_ids)
     if not all_loc_ids:
         return {}
 
@@ -365,12 +489,33 @@ def _subtree_location_aggs(
 
     rolled: dict[str, dict[str, Any]] = {}
     for tid, dset in desc_by_target.items():
-        parts = [per_loc[lid] for lid in dset if lid in per_loc]
+        # For each descendant location, prefer its canonical `synced_to` target when that target holds indexed rows
+        # so local synced copies don't show 0/Not indexed and don't double-count against their canonical remote.
+        counted_ids: set[str] = set()
+        for lid in dset:
+            sinfo = synced_map.get(lid)
+            sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+            if sid and sid in loc_by_id:
+                remote_desc = _descendant_location_ids(loc_by_id, sid)
+                remote_has_rows = any(
+                    per_loc.get(rid, {}).get("files", 0) > 0 or per_loc.get(rid, {}).get("folders", 0) > 0
+                    for rid in remote_desc
+                )
+                if remote_has_rows:
+                    counted_ids.update(remote_desc)
+                    continue
+            counted_ids.add(lid)
+        parts = [per_loc[cid] for cid in counted_ids if cid in per_loc]
         own = per_loc.get(tid)
+        own_sync = synced_map.get(tid)
+        own_sync_id = str(own_sync["id"]) if own_sync and own_sync.get("id") else None
+        own_remote = per_loc.get(own_sync_id) if own_sync_id else None
         starts = [p["span_start"] for p in parts if p.get("span_start") is not None]
         ends = [p["span_end"] for p in parts if p.get("span_end") is not None]
         rolled[tid] = {
-            "has_direct_children": bool(own and own["direct_count"] > 0),
+            "has_direct_children": bool(
+                (own and own["direct_count"] > 0) or (own_remote and own_remote["direct_count"] > 0)
+            ),
             "folders": sum(p["folders"] for p in parts),
             "files": sum(p["files"] for p in parts),
             "bytes": sum(p["bytes"] for p in parts),
@@ -432,6 +577,7 @@ def _location_entry_dict(
     has_children: bool,
     agg: Mapping[str, Any] | None,
     host_name: str,
+    synced: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     lid = str(row["id"])
     canonical = str(row.get("uri") or "")
@@ -445,6 +591,18 @@ def _location_entry_dict(
         agg and (agg.get("files", 0) > 0 or agg.get("folders", 0) > 0)
     )
     is_indexed = bool(has_direct or file_count > 0 or folder_count > 0)
+    special_kind = _special_kind_for(row, synced)
+    sync_payload: dict[str, Any] | None = dict(synced) if synced else None
+    if sync_payload is None and special_kind == "google_drive":
+        sync_payload = {
+            "id": None,
+            "uri": None,
+            "title": "Google Drive",
+            "kind": "google_drive",
+            "provider": "Google Drive",
+        }
+    sync_provider = str(sync_payload["provider"]) if sync_payload and sync_payload.get("provider") else None
+    span_obj = _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end"))
     root_folder = (
         {
             "id": lid,
@@ -459,8 +617,8 @@ def _location_entry_dict(
             "child_folder_count": folder_count,
             "child_file_count": file_count,
             "total_size": total_size,
-            "span": _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end")),
-            "metadata": {"type": str(row.get("type") or "location")},
+            "span": span_obj,
+            "metadata": {"type": special_kind},
         }
         if has_direct
         else None
@@ -469,6 +627,13 @@ def _location_entry_dict(
         "id": lid,
         "uid": lid,
         "type": "location",
+        "location_kind": str(row.get("kind") or ""),
+        "special_kind": special_kind,
+        "is_cloud_synced": bool(sync_provider),
+        "sync_provider": sync_provider,
+        "synced_to": sync_payload,
+        "synced_to_id": sync_payload["id"] if sync_payload else None,
+        "synced_to_uri": sync_payload["uri"] if sync_payload else None,
         "name": str(row.get("title") or lid),
         "canonical": canonical,
         "parent": str(row["parent_id"]) if row.get("parent_id") else None,
@@ -480,6 +645,7 @@ def _location_entry_dict(
         "has_child_locations": has_children,
         "has_root_folder": has_direct,
         "indexable": parsed.scheme in ("file", "smb") and bool(parsed.path),
+        "span": span_obj,
         "summary": {
             "location_id": lid,
             "file_count": file_count,
@@ -627,6 +793,7 @@ def fileindexer_children(
     host_name = _local_host(host)
     locs = _load_locations_rows(con)
     loc_by_id = {str(r["id"]): r for r in locs}
+    synced_map = _load_synced_links(con)
     children_of: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
     for r in locs:
         children_of[r.get("parent_id")].append(r)
@@ -666,17 +833,26 @@ def fileindexer_children(
     if location:
         loc_id = _resolve_location_id(loc_by_id, location)
         child_locs = children_of.get(loc_id, [])
-        loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs])
+        loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs], synced_map)
         entries: list[dict[str, Any]] = [
             _location_entry_dict(
                 r,
                 has_children=bool(children_of.get(str(r["id"]))),
                 agg=loc_aggs.get(str(r["id"])),
                 host_name=host_name,
+                synced=synced_map.get(str(r["id"])),
             )
             for r in child_locs
         ]
-        loc_uris = {str(r.get("uri") or "").rstrip("/") for r in locs if r.get("uri")}
+        loc_uris = {str(r.get("uri") or "").rstrip("/").casefold() for r in locs if r.get("uri")}
+        child_loc_names = {
+            unquote(urlsplit(str(r.get("uri") or "")).path).rstrip("/").rsplit("/", 1)[-1].casefold()
+            for r in child_locs
+            if r.get("uri")
+        }
+        sync_target = synced_map.get(loc_id)
+        sync_target_id = str(sync_target["id"]) if sync_target and sync_target.get("id") in loc_by_id else None
+        parent_query_ids = [loc_id] + ([sync_target_id] if sync_target_id and sync_target_id != loc_id else [])
         frows = _exec_rows(
             con,
             """
@@ -684,16 +860,38 @@ def fileindexer_children(
                    meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
                    data, meta, updated
             FROM ONLY fs.files
-            WHERE parent_id = %s::uuid
+            WHERE parent_id = ANY(%s::uuid[])
               AND status IS DISTINCT FROM 'rejected'
               AND (coalesce(flags, 0) & %s) = 0
-            ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
+            ORDER BY (parent_id = %s::uuid) DESC,
+                     (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
                      title ASC, id ASC
             LIMIT %s
             """,
-            (loc_id, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+            (parent_query_ids, OUT_OF_SIGHT_MASK, loc_id, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
         )
-        filtered = [r for r in frows if str(r.get("uri") or "").rstrip("/") not in loc_uris]
+        # Prefer canonical synced target rows when both local & remote hold the same name (deduplicate by kind+name)
+        seen_keys: set[tuple[bool, str]] = set()
+        filtered: list[dict[str, Any]] = []
+        # Sort so canonical target rows win over stale local duplicates when synced
+        ordered_frows = (
+            sorted(frows, key=lambda r: (str(r.get("parent_id")) != sync_target_id, str(r.get("title") or "").casefold()))
+            if sync_target_id
+            else frows
+        )
+        for r in ordered_frows:
+            r_uri = str(r.get("uri") or "").rstrip("/").casefold()
+            if r_uri in loc_uris:
+                continue
+            r_is_dir = str(r.get("type") or "") in FOLDER_TYPES or bool((r.get("data") or {}).get("is_folder"))
+            r_name = str(r.get("title") or PurePosixPath(unquote(urlsplit(str(r.get("uri") or "")).path)).name or r["id"]).casefold()
+            if r_is_dir and r_name in child_loc_names:
+                continue
+            k = (r_is_dir, r_name)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            filtered.append(r)
         sub_folder_ids = [
             str(r["id"])
             for r in filtered
@@ -715,13 +913,14 @@ def fileindexer_children(
     else:
         selected = tops
 
-    sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected])
+    sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected], synced_map)
     return [
         _location_entry_dict(
             r,
             has_children=bool(children_of.get(str(r["id"]))),
             agg=sel_aggs.get(str(r["id"])),
             host_name=host_name,
+            synced=synced_map.get(str(r["id"])),
         )
         for r in selected
     ]
@@ -732,11 +931,19 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
     host_name = _local_host(host)
     locs = _load_locations_rows(con)
     loc_by_id = {str(r["id"]): r for r in locs}
+    synced_map = _load_synced_links(con)
     lid = _resolve_location_id(loc_by_id, location_id)
     row = loc_by_id[lid]
     has_children = any(r.get("parent_id") == lid for r in locs)
-    desc_ids = sorted(_descendant_location_ids(loc_by_id, lid))
-    agg_summary = _subtree_location_aggs(con, loc_by_id, [lid]).get(lid) or {
+    desc_set = _descendant_location_ids(loc_by_id, lid)
+    all_desc_ids: set[str] = set(desc_set)
+    for d in desc_set:
+        sinfo = synced_map.get(d)
+        sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+        if sid and sid in loc_by_id:
+            all_desc_ids.update(_descendant_location_ids(loc_by_id, sid))
+    desc_ids = sorted(all_desc_ids)
+    agg_summary = _subtree_location_aggs(con, loc_by_id, [lid], synced_map).get(lid) or {
         "has_direct_children": False,
         "folders": 0,
         "files": 0,
@@ -774,7 +981,13 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
         """,
         (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), OUT_OF_SIGHT_MASK, OUT_OF_SIGHT_MASK),
     )
-    entry = _location_entry_dict(row, has_children=has_children, agg=agg_summary, host_name=host_name)
+    entry = _location_entry_dict(
+        row,
+        has_children=has_children,
+        agg=agg_summary,
+        host_name=host_name,
+        synced=synced_map.get(lid),
+    )
     entry["details"] = {
         "span": _serialize_span(agg_summary["span_start"], agg_summary["span_end"]),
         "folder_count": agg_summary["folders"],
@@ -782,6 +995,9 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
         "total_size": agg_summary["bytes"],
         "session_count": agg_summary["sessions"],
         "recognized_sets": [f"{r['kind']}  {int(r['cnt']):,}" for r in type_rows],
+        "special_kind": entry["special_kind"],
+        "sync_provider": entry["sync_provider"],
+        "synced_to": entry["synced_to"],
     }
     return entry
 

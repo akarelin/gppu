@@ -95,6 +95,21 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
         assert len(host_roots) >= 3
         assert all(row["type"] == "location" for row in host_roots)
         assert all("summary" in row and "is_indexed" in row["summary"] for row in host_roots)
+        assert all("special_kind" in row and "is_cloud_synced" in row for row in host_roots)
+
+        # Disk/special roots on alex-pc: data (D:), E:, home (C:/Users/Alex)
+        data_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/D:"), None)
+        if data_loc is not None:
+            assert data_loc["special_kind"] == "data"
+            data_children = cli.file_indexer_children(location=data_loc["id"])
+            od_loc = next((r for r in data_children if r.get("canonical") == "file://alex-pc/D:/OneDrive - Karelin"), None)
+            assert od_loc is not None and od_loc["is_cloud_synced"] is True and od_loc["sync_provider"] == "OneDrive"
+            assert od_loc["summary"]["is_indexed"] is True and od_loc["summary"]["file_count"] > 100
+            obs_loc = next((r for r in data_children if r.get("canonical") == "file://alex-pc/D:/_"), None)
+            assert obs_loc is not None and obs_loc["special_kind"] == "obsidian_vault" and obs_loc["sync_provider"] == "Obsidian"
+            dev_loc = next((r for r in data_children if r.get("canonical") == "file://alex-pc/D:/Dev"), None)
+        else:
+            dev_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/D:/Dev"), None)
 
         cat_roots = cli.file_indexer_children(view="catalog")
         assert len(cat_roots) >= 3
@@ -114,7 +129,6 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
         if details["span"] is not None:
             assert isinstance(details["span"], SpanRange)
 
-        dev_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/D:/Dev"), None)
         if dev_loc is not None:
             assert dev_loc["summary"]["file_count"] > 100
             dev_detail = cli.file_indexer_location(dev_loc["id"])
@@ -123,28 +137,24 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
 
         # 5. Drill into a location -> folder -> nested subfolder and verify file_indexer_folder preserves owning location_id
         nested_checked = False
-        for row in host_roots:
-            if row.get("canonical") != "file://alex-pc/D:/Dev":
-                continue
-            kids = cli.file_indexer_children(location=row["id"])
+        if dev_loc is not None:
+            kids = cli.file_indexer_children(location=dev_loc["id"])
             for fld in (k for k in kids if k["type"] == "folder" and k.get("child_folder_count", 0) > 0):
                 sub_kids = cli.file_indexer_children(folder=fld["id"])
                 sub_fld = next((s for s in sub_kids if s["type"] == "folder"), None)
                 if sub_fld is not None:
-                    assert sub_fld["file_location_id"] == row["id"]
+                    assert sub_fld["file_location_id"] == dev_loc["id"]
                     fetched = cli.file_indexer_folder(sub_fld["id"])
                     assert fetched["id"] == sub_fld["id"]
-                    assert fetched["file_location_id"] == row["id"], "nested folder lost owning location_id on refresh"
+                    assert fetched["file_location_id"] == dev_loc["id"], "nested folder lost owning location_id on refresh"
                     if sub_fld.get("uri"):
                         by_uri = cli.file_indexer_folder(sub_fld["uri"])
-                        assert by_uri["file_location_id"] == row["id"]
+                        assert by_uri["file_location_id"] == dev_loc["id"]
                     # Must be resolvable via file_indexer_location without 404
                     owner = cli.file_indexer_location(fetched["file_location_id"])
-                    assert owner["id"] == row["id"]
+                    assert owner["id"] == dev_loc["id"]
                     nested_checked = True
                     break
-            if nested_checked:
-                break
         assert nested_checked, "expected a nested folder under file://alex-pc/D:/Dev in d26.fs"
 
         # 6. Error paths: missing location & missing folder return 404
