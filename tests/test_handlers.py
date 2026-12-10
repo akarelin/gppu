@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 import gppu.fs.handlers as handlers_module
+from gppu import Flags
 from gppu.gppu import TimeSpan
 
 from gppu.fs.handlers import (
@@ -238,7 +239,8 @@ unknown:
 
   markdown = MarkdownHandler.parse(path)
 
-  assert markdown.status == 'parsed'
+  assert markdown.status == 'active'
+  assert markdown.meta['indexed_at']
   assert markdown.data['frontmatter'] == {
     'name': 'Display name',
     'tags': ['meta', 'handlers'],
@@ -288,7 +290,8 @@ def test_csv_handler_reads_header_and_every_row(tmp_path: Path) -> None:
 
   table = CSVHandler.parse(path)
 
-  assert table.status == 'parsed'
+  assert table.status == 'active'
+  assert table.meta['indexed_at']
   assert table.data['header'] == ['title', 'tags']
   assert table.data['rows'] == 2
   assert (table.meta['size'], table.span) == (path.stat().st_size, None)
@@ -389,7 +392,8 @@ def test_email_handler_derives_filename_metadata_without_parsing_message(
 
   email = EmailHandler.parse(path)
 
-  assert email.status == 'parsed'
+  assert email.status == 'active'
+  assert email.meta['indexed_at']
   assert email.data['subject'] == subject
   assert email.data['party'] == party
   assert email.data.get('collision') == collision
@@ -488,7 +492,8 @@ def test_session_folder_supports_nested_codex_logs_and_state_markers(tmp_path: P
   _jsonl(codex / '2026' / '08' / '20' / 'rollout.jsonl', CODEX)
   sessions = SessionFolderHandler.parse(codex)
 
-  assert sessions.status == 'parsed'
+  assert sessions.status == 'active'
+  assert sessions.meta['indexed_at']
   assert probe(codex).type == 'folder'
   assert (sessions.type, sessions.data['harness'], sessions.data['sessions'], sessions.data['uid']) == (
     'sessionfolder', 'cx', 1, 'codex-one'
@@ -767,7 +772,8 @@ def test_an_agy_transcript_and_its_session_folder_are_identified(tmp_path: Path)
   assert _iso(session.span) == [datetime.fromisoformat(value) for value in ['2026-08-29T14:35:31+00:00', '2026-08-29T14:49:31+00:00']]
 
   folder = SessionFolderHandler.parse(path.parents[2])
-  assert folder.status == 'parsed'
+  assert folder.status == 'active'
+  assert folder.meta['indexed_at']
   assert (folder.data['harness'], folder.data['uid'], folder.data['sessions']) == ('agy', AGY_UID, 1)
 
 
@@ -1123,7 +1129,9 @@ def test_repo_and_project_folder_handlers_probe_and_parse(tmp_path: Path) -> Non
 
     proj_rec = handlers_module.ProjectFolderHandler.parse(proj)
     assert proj_rec.type == 'project_folder'
-    assert proj_rec.meta['kind'] == 'dated_project'
+    assert proj_rec.kind == 'dated_project'
+    assert proj_rec.status == 'active'
+    assert proj_rec.meta['indexed_at']
     assert proj_rec.data['tags'] == ['ai']
     assert proj_rec.data['date_prefix'] == '261208'
 
@@ -1143,8 +1151,10 @@ def test_probe_path_and_probe_name_share_case_insensitive_ignored_folders(tmp_pa
         folder = tmp_path / name
         folder.mkdir()
         assert handlers_module.is_ignored_folder(name)
-        assert probe(folder).type == 'ignored'
-        assert handlers_module.probe_name(name, True).type == 'ignored'
+        probed_dir = probe(folder)
+        assert probed_dir.type == 'ignored' and probed_dir.flags & int(Flags.HIDDEN)
+        probed_mem = handlers_module.probe_name(name, True)
+        assert probed_mem.type == 'ignored' and probed_mem.flags & int(Flags.HIDDEN)
 
     hermes = tmp_path / '.hermes'
     hermes.mkdir()

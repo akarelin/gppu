@@ -3,7 +3,7 @@
 Verifies exact conformance to:
 - UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
 - Time.md v0.2.0 (Span / TimeSpan / tstzrange)
-- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
+- Linked Data.md v0.4.1 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from gppu import (
     Type,
     uuid_create,
 )
-from gppu.core import UUID_V8_PATTERN
+from gppu.core import INACTIVE, OUT_OF_SIGHT, READ_ONLY, STATUS_FLAGS_MASK, UNSEEN, UUID_V8_PATTERN
 
 
 class TestShardUUID:
@@ -85,6 +85,7 @@ class TestShardUUID:
         assert Shard.make(SchemaShard.LD, DataShard.INSTANCES) == Shard.LD_INSTANCES
         assert Shard.make(SchemaShard.FS, DataShard.INSTANCES) == Shard.FS_INSTANCES
         assert Shard.split(Shard.SESSIONS_MESSAGES) == (0x20, 0x02)
+        assert not hasattr(Shard, "LD_RULES")
         with pytest.raises(ValueError):
             ShardUUID.create(0x10000)
         with pytest.raises(ValueError):
@@ -163,27 +164,53 @@ class TestSpanAndTimeSpan:
 
 
 class TestFlagsStatusSlugAndRecords:
-    def test_flags_visibility_ro_and_transitions(self):
-        assert Flags.NONE.is_visible and not Flags.NONE.is_read_only
-        assert not Flags.HIDDEN.is_visible and not Flags.HIDDEN.is_read_only
-        assert Flags.RO.is_visible and Flags.RO.is_read_only
-        assert not Flags.DELETED.is_visible and Flags.DELETED.is_read_only
-        assert not Flags.ARCHIVED.is_visible and Flags.ARCHIVED.is_read_only
-        assert not Flags.SYSTEM.is_visible and Flags.SYSTEM.is_read_only
+    def test_flags_visibility_ro_effect_and_transitions(self):
+        assert int(OUT_OF_SIGHT) == 0x1E == 30
+        assert UNSEEN == OUT_OF_SIGHT
+        assert int(READ_ONLY) == 0x17 == 23
+        assert int(INACTIVE) == 0x14 == 20
+        assert int(STATUS_FLAGS_MASK) == 0x1C == 28
+
+        assert Flags.NONE.is_visible and not Flags.NONE.is_read_only and Flags.NONE.has_full_effect
+        assert not Flags.HIDDEN.is_visible and not Flags.HIDDEN.is_read_only and Flags.HIDDEN.has_full_effect
+        assert Flags.RO.is_visible and Flags.RO.is_read_only and Flags.RO.has_full_effect
+        assert not Flags.SYSTEM.is_visible and Flags.SYSTEM.is_read_only and Flags.SYSTEM.has_full_effect and Flags.SYSTEM.is_fixed
+        assert not Flags.DELETED.is_visible and Flags.DELETED.is_read_only and not Flags.DELETED.has_full_effect
+        assert not Flags.ARCHIVED.is_visible and Flags.ARCHIVED.is_read_only and not Flags.ARCHIVED.has_full_effect
 
         assert Flags.NONE.transition_to(Flags.DELETED) == Flags.DELETED
         assert Flags.DELETED.transition_to(Flags.NONE) == Flags.NONE
         with pytest.raises(ValueError, match="cannot transition"):
             Flags.SYSTEM.transition_to(Flags.NONE)
         with pytest.raises(ValueError, match="cannot transition"):
+            (Flags.SYSTEM | Flags.RO).transition_to(Flags.SYSTEM)
+        with pytest.raises(ValueError, match="cannot transition"):
             Flags.NONE.transition_to(Flags.RO | Flags.DELETED)
 
-    def test_status_flags_and_slug(self):
+    def test_status_universal_five_states_coupling_and_slug(self):
+        assert [s.value for s in Status] == ["new", "active", "archived", "deleted", "rejected"]
         assert Status.NEW.flag == Flags.HIDDEN
         assert Status.ACTIVE.flag == Flags.NONE
         assert Status.ARCHIVED.flag == Flags.ARCHIVED
+        assert Status.DELETED.flag == Flags.DELETED
         assert Status.REJECTED.flag == Flags.DELETED
-        assert Status.COMPLETED.flag == Flags.ARCHIVED
+
+        # Non-spec workflow/processing statuses are rejected
+        for bad in ("planned", "suspended", "abandoned", "completed", "parsed", "proposed", "superseded", "candidate", "approved"):
+            with pytest.raises(ValueError):
+                Status(bad)
+
+        # 1:1 status-to-flag coupling clears prior status bit while preserving orthogonal bits (RO)
+        assert Status.ACTIVE.apply_flags(Flags.HIDDEN | Flags.RO, previous=Status.NEW) == Flags.RO
+        assert Status.REJECTED.apply_flags(Flags.HIDDEN, previous=Status.NEW) == Flags.DELETED
+        assert Status.NEW.apply_flags(Flags.ARCHIVED | Flags.RO, previous=Status.ARCHIVED) == (Flags.HIDDEN | Flags.RO)
+        assert Status.ARCHIVED.apply_flags(Flags.HIDDEN) == Flags.ARCHIVED
+
+        # Record construction auto-couples status -> flag
+        rec_new = Record(id=ShardUUID.create(Shard.LD_NODES), type=Slug("note"), status=Status.NEW)
+        assert rec_new.flags == Flags.HIDDEN
+        rec_rej = Record(id=ShardUUID.create(Shard.LD_LINKS), type=Slug("link"), status=Status.REJECTED)
+        assert rec_rej.flags == Flags.DELETED
 
         assert Slug("contact_link") == "contact_link"
         assert Slug.from_name("M365 Contact!") == "m365_contact"
@@ -254,9 +281,9 @@ class TestFlagsStatusSlugAndRecords:
             id=sess_id,
             type=Slug("session"),
             kind=Slug("cc"),
-            status=Status.COMPLETED,
+            status=Status.ACTIVE,
             span=span,
-            data={"cwd": "D:/Projects", "turns": 4},
+            data={"cwd": "D:/Projects", "turns": 4, "state": "completed"},
             meta={"display_name": "Test session", "harness": "cc", "uid": "u-1", "parent_uid": "p-0"},
         )
         assert isinstance(sess, Activity)

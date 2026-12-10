@@ -99,6 +99,92 @@ def test_work_ancestry_and_format_label_edge_cases() -> None:
     assert cyc["task_name"] == "CycleB"
 
 
+def test_session_manager_ld_041_flags_and_status_offline() -> None:
+    """Offline unit test (no live DB) verifying LD 0.4.1 masks, status='new' proposals, and 1:1 status<->flag coupling."""
+    from gppu.core import INACTIVE, STATUS_FLAGS_MASK
+    from gppu.sessions.manager import (
+        CLEAR_STATUS_MASK,
+        INACTIVE_MASK,
+        load_session_work_links,
+        load_work_by_uid,
+    )
+
+    assert INACTIVE_MASK == int(INACTIVE) == 20
+    assert CLEAR_STATUS_MASK == ~int(STATUS_FLAGS_MASK)
+
+    calls: list[tuple[str, tuple]] = []
+    responses: list[list[dict]] = []
+
+    class _FakeCursor:
+        description: list[tuple[str]] = []
+        def __init__(self): self._rows: list[dict] = []
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params=()):
+            calls.append((sql, tuple(params)))
+            self._rows = responses.pop(0) if responses else []
+        def fetchall(self): return list(self._rows)
+        def fetchone(self): return self._rows[0] if self._rows else None
+
+    class _FakeConn:
+        def cursor(self): return _FakeCursor()
+
+    con = _FakeConn()
+    sid = str(ShardUUID.create(0x2001))
+    wid = str(ShardUUID.create(0x0003))
+    lid = str(ShardUUID.create(0x2010))
+
+    # 1. Operational link lookups exclude INACTIVE (20 = DELETED | ARCHIVED), NOT hidden (8)
+    load_session_work_links(con, [sid])
+    assert calls[-1][1] == ([sid], 20)
+    load_work_by_uid(con)
+    assert calls[-1][1] == (20, int(Flags.DELETED))
+
+    # 2. Pending proposals query strictly `status = 'new'` (never non-spec 'proposed') with INACTIVE (20)
+    responses.extend([[], [{"c": 0}], []])
+    list_pending_session_proposals(con)
+    assert "'proposed'" not in calls[-1][0]
+    assert "l.status = 'new'" in calls[-1][0]
+    assert calls[-1][1][:2] == (20, int(Flags.DELETED))
+
+    # 3. link_session_to_work clears all STATUS_FLAGS_MASK bits (deleted | hidden | archived)
+    responses.extend([[{"id": sid}], [{"id": wid}], [{"id": lid, "status": "active", "flags": 0, "from_id": sid, "to_id": wid}]])
+    link_session_to_work(con, sid, wid)
+    assert calls[-1][1][4] == ~int(Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED)
+
+    # 4. rule_session_link clears all STATUS_FLAGS_MASK bits before setting active (0) or rejected (DELETED)
+    responses.append([{"id": lid, "status": "active", "flags": 0, "from_id": sid, "to_id": wid}])
+    rule_session_link(con, lid, decision="approve")
+    assert calls[-1][1][0] == "active" and calls[-1][1][1] == CLEAR_STATUS_MASK
+
+    responses.append([{"id": lid, "status": "rejected", "flags": int(Flags.DELETED), "from_id": sid, "to_id": wid}])
+    rule_session_link(con, lid, decision="reject")
+    assert calls[-1][1][0] == "rejected" and calls[-1][1][1] == CLEAR_STATUS_MASK and calls[-1][1][2] == int(Flags.DELETED)
+
+    # 5. archive_session couples status<->flags 1:1 and never restores legacy non-spec statuses like 'completed'
+    responses.extend([
+        [{"id": sid, "status": "new", "prev_status": None}],
+        [{"id": sid, "status": "archived", "flags": int(Flags.ARCHIVED)}],
+    ])
+    archive_session(con, sid, archived=True)
+    assert calls[-1][1][:3] == ("archived", CLEAR_STATUS_MASK, int(Flags.ARCHIVED))
+    assert calls[-1][1][6] == '"new"'
+
+    responses.extend([
+        [{"id": sid, "status": "archived", "prev_status": "new"}],
+        [{"id": sid, "status": "new", "flags": int(Flags.HIDDEN)}],
+    ])
+    archive_session(con, sid, archived=False)
+    assert calls[-1][1][:3] == ("new", CLEAR_STATUS_MASK, int(Flags.HIDDEN))
+
+    responses.extend([
+        [{"id": sid, "status": "archived", "prev_status": "completed"}],
+        [{"id": sid, "status": "active", "flags": 0}],
+    ])
+    archive_session(con, sid, archived=False)
+    assert calls[-1][1][:3] == ("active", CLEAR_STATUS_MASK, 0)
+
+
 def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
     dsn = _d26_dsn()
     app = build_session_manager_app(dsn)
@@ -272,7 +358,7 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert len(page0["items"]) == 2 and len(page1["items"]) == 2
             assert page0["items"][1]["id"] == page1["items"][0]["id"]
 
-            # 6. Archive & unarchive session (restores prior non-archived status: 'active' and 'completed')
+            # 6. Archive & unarchive session (couples status<->flags 1:1 across 'active' and 'new')
             arc = cli.archive_session(sid, archived=True, why="done")
             assert arc["status"] == "archived"
             assert (int(arc["flags"]) & int(Flags.ARCHIVED)) != 0
@@ -285,11 +371,11 @@ def test_session_manager_api_and_client_end_to_end_over_d26() -> None:
             assert cli.list_sessions_with_work(q=token, status="active")["total"] == 1
 
             with psycopg.connect(dsn, autocommit=True) as con:
-                con.execute("UPDATE ONLY sessions.sessions SET status = 'completed' WHERE id = %s::uuid", (sid,))
-            arc2 = cli.archive_session(sid, archived=True, why="archive completed")
-            assert arc2["status"] == "archived"
-            unarc2 = cli.archive_session(sid, archived=False, why="restore completed")
-            assert unarc2["status"] == "completed"
+                con.execute("UPDATE ONLY sessions.sessions SET status = 'new', flags = %s WHERE id = %s::uuid", (int(Flags.HIDDEN), sid))
+            arc2 = cli.archive_session(sid, archived=True, why="archive new")
+            assert arc2["status"] == "archived" and int(arc2["flags"]) == int(Flags.ARCHIVED)
+            unarc2 = cli.archive_session(sid, archived=False, why="restore new")
+            assert unarc2["status"] == "new" and int(unarc2["flags"]) == int(Flags.HIDDEN)
 
             # 7. Error paths: malformed UUID -> 422, nonexistent ID -> 404, bad decision -> 422
             assert tc.get("/api/sessions/manager/sessions/not-a-uuid/messages").status_code == 422

@@ -28,7 +28,7 @@ from urllib.parse import unquote, urlparse, urlunparse
 from uuid import uuid5
 from zoneinfo import ZoneInfo
 
-from ..core import Flags, Shard, ShardUUID, Span, Status
+from ..core import Flags, READ_ONLY, Shard, ShardUUID, Span, Status
 from ..fs.archives import (
     DEFAULT_MAX_MEMBERS,
     DEFAULT_MAX_STREAM_BYTES,
@@ -841,8 +841,9 @@ def discover_fileindexer_archive_candidates(
                 """
                 SELECT lower(meta->>'uid')
                 FROM ONLY sessions.sessions
-                WHERE meta->>'uid' IS NOT NULL AND (coalesce(flags, 0) & 4) = 0
-                """
+                WHERE meta->>'uid' IS NOT NULL AND (coalesce(flags, 0) & %s) = 0
+                """,
+                (int(Flags.DELETED),),
             )
             existing_uids = {str(r[0]) for r in cur.fetchall() if r[0]}
 
@@ -857,7 +858,8 @@ def discover_fileindexer_archive_candidates(
                             count(*) AS hit_cnt,
                             min(coalesce(data->>'member_path', title)) AS sample_member
                         FROM ONLY fs.files
-                        WHERE coalesce((data->>'is_archive_member')::boolean, false)
+                        WHERE (coalesce(flags, 0) & %s) = 0
+                          AND coalesce((data->>'is_archive_member')::boolean, false)
                           AND (
                               lower(coalesce(data->>'member_path', title, '')) LIKE '%.jsonl'
                               OR lower(coalesce(data->>'member_path', title, '')) ~ '(^|/)conversations(-[0-9]+)?\\.json$'
@@ -874,12 +876,14 @@ def discover_fileindexer_archive_candidates(
                     FROM ONLY fs.files f
                     FULL OUTER JOIN member_hits mh
                         ON lower(rtrim(f.meta->>'uri', '/')) = lower(rtrim(mh.archive_uri, '/'))
-                    WHERE (
+                    WHERE (f.id IS NULL OR (coalesce(f.flags, 0) & %s) = 0)
+                      AND (
                         mh.archive_uri IS NOT NULL
                         OR f.type = 'archive'
                         OR coalesce((f.data->>'is_archive')::boolean, false)
                     )
-                    """
+                    """,
+                    (int(Flags.DELETED), int(Flags.DELETED)),
                 )
                 for uri, sz, mod_at, hit_cnt, sample_m in cur.fetchall():
                     if not uri:
@@ -1415,6 +1419,8 @@ def backfill_archive_to_d26(
                         data_obj["copy_status"] = "ready"
                     if "canonical_source" not in data_obj:
                         data_obj["canonical_source"] = member_key
+                    if "state" not in data_obj:
+                        data_obj["state"] = "completed"
 
                     merged_files = dict((old_meta or {}).get("files") or {})
                     merged_files[member_key] = {
@@ -1442,6 +1448,7 @@ def backfill_archive_to_d26(
                         p_hit = by_key.get((h, eff_parent_uid)) or by_uid.get(eff_parent_uid.lower())
                         if p_hit:
                             parent_id = p_hit[0]
+                    eff_status = old_status if old_status in Status else str(Status.ACTIVE)
                     span_str = _to_span_str(reconstructed["span_start"], reconstructed["span_end"])
                     new_row = (
                         session_id,
@@ -1450,7 +1457,7 @@ def backfill_archive_to_d26(
                         old_flags,
                         data_obj,
                         meta_obj,
-                        old_status or str(Status.COMPLETED),
+                        eff_status,
                         reconstructed["span_start"],
                         reconstructed["span_end"],
                         parent_id,
@@ -1467,7 +1474,7 @@ def backfill_archive_to_d26(
                         session_id,
                         "session",
                         h,
-                        old_status or str(Status.COMPLETED),
+                        eff_status,
                         old_flags,
                         parent_id,
                         span_str,
@@ -1643,10 +1650,11 @@ def backfill_archive_to_d26(
                             )
                             VALUES %s
                             ON CONFLICT (id) DO UPDATE SET
-                                kind = EXCLUDED.kind,
-                                status = EXCLUDED.status,
-                                parent_id = coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id),
+                                kind = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.kind ELSE sessions.sessions.kind END,
+                                status = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.status ELSE sessions.sessions.status END,
+                                parent_id = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id) ELSE sessions.sessions.parent_id END,
                                 span = CASE
+                                    WHEN (sessions.sessions.flags & {int(READ_ONLY)}) <> 0 THEN sessions.sessions.span
                                     WHEN sessions.sessions.span IS NULL THEN EXCLUDED.span
                                     WHEN EXCLUDED.span IS NULL THEN sessions.sessions.span
                                     ELSE tstzrange(
@@ -1655,8 +1663,8 @@ def backfill_archive_to_d26(
                                         '[]'
                                     )
                                 END,
-                                data = CASE WHEN (sessions.sessions.flags & {int(Flags.RO)}) = 0 THEN EXCLUDED.data ELSE sessions.sessions.data END,
-                                meta = CASE WHEN (sessions.sessions.flags & {int(Flags.RO)}) = 0 THEN EXCLUDED.meta ELSE sessions.sessions.meta END,
+                                data = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.data ELSE sessions.sessions.data END,
+                                meta = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.meta ELSE sessions.sessions.meta END,
                                 updated = now()
                             """,
                             list(session_upserts.values()),
@@ -1759,7 +1767,7 @@ def backfill_archive_to_d26(
                     FROM mc
                     WHERE s.id = mc.parent_id AND (s.flags & %s) = 0
                     """,
-                    (sorted(touched_session_ids), int(Flags.RO)),
+                    (sorted(touched_session_ids), int(READ_ONLY)),
                 )
             if owns_conn:
                 pg.commit()

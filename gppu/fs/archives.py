@@ -1,4 +1,4 @@
-"""Source-agnostic, zero-extraction archive listing and scanning for LD 0.4.0 `fs` (`0x10`).
+"""Source-agnostic, zero-extraction archive listing and scanning for LD 0.4.1 `fs` (`0x10`).
 
 Lists directory trees and member metadata inside `.zip`, `.rar` (RAR4 & RAR5), `.tar`, `.tar.gz`,
 `.tgz`, `.tar.bz2`, and `.tar.xz` archives without extracting files to disk.
@@ -176,7 +176,7 @@ class ArchiveMember:
     raw_name: str = ""
 
     def to_data(self, archive_uri: str) -> dict[str, Any]:
-        """Serialize operational fields for LD 0.4.0 `fs.files.data`."""
+        """Serialize operational fields for LD 0.4.1 `fs.files.data`."""
         payload: dict[str, Any] = {
             "is_folder": self.is_dir,
             "is_container": self.is_dir or self.is_nested_archive,

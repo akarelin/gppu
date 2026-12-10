@@ -24,8 +24,8 @@ def ld(ld):
                                           ('work', 'data', 'location', 'file://alex-pc/D:/Work', 'Work'),
                                           ('tenant', None, 'location', 'm365://karelin', 'Karelin'),
                                           ('library', 'tenant', 'location', 'm365://karelin/sharepoint/Statements', 'Statements')):
-        r = ld.post('/fs/locations', json={'type': type, 'parent_id': made.get(parent), 'data': {},
-                                           'meta': {'uri': uri, 'display_name': name, 'status': 'active'}})
+        r = ld.post('/fs/locations', json={'type': type, 'status': 'active', 'parent_id': made.get(parent), 'data': {},
+                                           'meta': {'uri': uri, 'display_name': name}})
         assert r.status_code == 200, r.text
         made[key] = r.json()['id']
     ld.made = made
@@ -166,8 +166,8 @@ def test_every_hosts_synced_copy_is_an_instance_of_the_cloud_folders_file(ld, tm
                                           ('cloud', 's1', 'location', 'smb://s1.karel.in/SD/2026.work', 'Work'),
                                           ('here', 'data', 'location', 'file://alex-pc/D:/Synced', 'Synced'),
                                           ('there', 'laptop', 'location', 'file://alex-laptop/C:/Synced', 'Synced')):
-        r = ld.post('/fs/locations', json={'type': type, 'parent_id': made.get(parent, ld.made.get(parent)), 'data': {},
-                                           'meta': {'uri': uri, 'display_name': name, 'status': 'active'}})
+        r = ld.post('/fs/locations', json={'type': type, 'status': 'active', 'parent_id': made.get(parent, ld.made.get(parent)), 'data': {},
+                                           'meta': {'uri': uri, 'display_name': name}})
         made[key] = r.json()['id']
     for local in ('here', 'there'):
         assert ld.post('/fs/links', json={'type': 'link', 'from_id': made[local], 'to_id': made['cloud']}).status_code == 200

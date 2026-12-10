@@ -35,6 +35,7 @@ from uuid import UUID, uuid5
 
 import yaml
 
+from ..core import Flags, Status
 from ..gppu import Path, TimeSpan
 from .identify import IGNORED_DIR_NAMES, IGNORED_DIR_NAMES_FOLD, NON_PARTITION_ANCESTORS_FOLD
 
@@ -172,13 +173,14 @@ SESSION_UID = re.compile(
 @dataclass
 class Record:
     """A record as gppu.ld holds it (_Standards/Linked Data/Linked Data.md, # Records): id, flags, type,
-    status, name, parent_id, span, data, meta, created and updated; ts is the start of its span. Handlers import neither
+    kind, status, name, parent_id, span, data, meta, created and updated; ts is the start of its span. Handlers import neither
     Postgres nor gppu.ld, so this is its shape without the store; a record read from disk has no id until it is stored, so
     nothing read carries a parent_id."""
 
     id: UUID | None = None
     flags: int = 0
     type: str | None = None
+    kind: str | None = None
     status: str | None = None
     name: str | None = None
     parent_id: UUID | None = None
@@ -216,12 +218,13 @@ class Handler:
 
     @classmethod
     def parse(cls, path: str | Path) -> Record:
-        """The record of the path: what probe gives, with the handler's type and status `parsed`, and what the handler
-        reads. A handler's parse adds to its base's.
+        """The record of the path: what probe gives, with the handler's type, universal status `active`,
+        `meta.indexed_at` timestamp, and what the handler reads. A handler's parse adds to its base's.
 
-        Returns: what probe gives, with the handler's type and status `parsed`."""
+        Returns: what probe gives, with the handler's type, universal status `active`, and `meta.indexed_at`."""
         record = probe(path)
-        record.type, record.status = cls.type, "parsed"
+        record.type, record.status = cls.type, str(Status.ACTIVE)
+        record.meta["indexed_at"] = datetime.now(timezone.utc).isoformat()
         return record
 
     @staticmethod
@@ -409,7 +412,7 @@ class RepoHandler(FolderHandler):
         identity = identify_local_folder(path)
         record.data.update(identity.to_data())
         if identity.kind:
-            record.meta["kind"] = identity.kind
+            record.kind = identity.kind
         if identity.flags:
             record.flags |= int(identity.flags)
         return record
@@ -420,7 +423,7 @@ class ProjectFolderHandler(FolderHandler):
     `Projects`/`Systems`/`Processes` directory, or marked by `PLAN_*.md` / `SPEC*.md` / project files).
 
     Returns: FolderHandler's record with type `project_folder`; data.project_name, data.date_prefix,
-    data.tags, data.project_markers, data.signals, and meta.kind.
+    data.tags, data.project_markers, data.signals, and kind.
     """
 
     type = "project_folder"
@@ -433,7 +436,7 @@ class ProjectFolderHandler(FolderHandler):
         identity = identify_local_folder(path)
         record.data.update(identity.to_data())
         if identity.kind:
-            record.meta["kind"] = identity.kind
+            record.kind = identity.kind
         if identity.flags:
             record.flags |= int(identity.flags)
         return record
@@ -1969,6 +1972,8 @@ def probe(path: str | Path) -> Record:
         record.type = handler.type
     else:
         record.type = probed["status"]
+        if record.type == "ignored":
+            record.flags |= int(Flags.HIDDEN)
     return record
 
 
@@ -2004,6 +2009,7 @@ def probe_name(
         record.meta["size"] = int(size or 0)
     if ignored:
         record.type = "ignored"
+        record.flags |= int(Flags.HIDDEN)
         return record
     handler_name: str
     if directory:

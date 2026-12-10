@@ -20,19 +20,21 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .. import Flags, ShardUUID
+from ..core import Flags, INACTIVE, STATUS_FLAGS_MASK, Shard, ShardUUID, Status
 from .registry import HARNESS_ALIASES, normalize_harness
 
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/sessions/manager"
 
-SHARD_SESSIONS_LINKS = 0x2010
+SHARD_SESSIONS_LINKS = Shard.SESSIONS_LINKS
 HUMAN_ACTOR = "human:alex"
 ZONE = "America/Los_Angeles"
 
 FLAG_DELETED = int(Flags.DELETED)
 FLAG_HIDDEN = int(Flags.HIDDEN)
 FLAG_ARCHIVED = int(Flags.ARCHIVED)
+INACTIVE_MASK = int(INACTIVE)                  # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
+CLEAR_STATUS_MASK = ~int(STATUS_FLAGS_MASK)    # clears deleted | hidden | archived while preserving orthogonal bits (ro)
 
 _WORK_TYPE_ORDER: dict[str, int] = {
     "task": 0,
@@ -172,6 +174,7 @@ def load_work_map(con: Any) -> dict[str, dict[str, Any]]:
         SELECT id::text AS id,
                type,
                status,
+               coalesce(flags, 0) AS flags,
                parent_id::text AS parent_id,
                coalesce(meta->>'display_name', data->>'title', title, id::text) AS name,
                coalesce(updated, created) AS updated
@@ -187,6 +190,7 @@ def load_work_map(con: Any) -> dict[str, dict[str, Any]]:
             "id": wid,
             "type": str(r.get("type") or "task"),
             "status": str(r.get("status") or ""),
+            "flags": int(r.get("flags") or 0),
             "parent_id": str(r["parent_id"]) if r.get("parent_id") else None,
             "name": str(r.get("name") or wid),
             "updated": _iso_or_none(r.get("updated")),
@@ -195,7 +199,10 @@ def load_work_map(con: Any) -> dict[str, dict[str, Any]]:
 
 
 def load_session_work_links(con: Any, session_ids: Sequence[str] | None = None) -> dict[str, tuple[str, str]]:
-    """Return `{session_id: (work_id, status)}` choosing the strongest non-deleted `sessions.links` row per session."""
+    """Return `{session_id: (work_id, status)}` choosing the strongest operationally active `sessions.links` row per session.
+
+    Excludes `deleted | archived` (`INACTIVE_MASK = 20`), keeping `new` (`hidden`, `effect = Full`).
+    """
     if session_ids is not None:
         if not session_ids:
             return {}
@@ -216,7 +223,7 @@ def load_session_work_links(con: Any, session_ids: Sequence[str] | None = None) 
                      (l.meta->'verified' IS NOT NULL) DESC,
                      l.updated DESC NULLS LAST
             """,
-            (list(session_ids), FLAG_DELETED),
+            (list(session_ids), INACTIVE_MASK),
         )
     else:
         rows = _exec_rows(
@@ -235,7 +242,7 @@ def load_session_work_links(con: Any, session_ids: Sequence[str] | None = None) 
                      (l.meta->'verified' IS NOT NULL) DESC,
                      l.updated DESC NULLS LAST
             """,
-            (FLAG_DELETED,),
+            (INACTIVE_MASK,),
         )
     return {str(r["from_id"]): (str(r["to_id"]), str(r["status"])) for r in rows}
 
@@ -262,7 +269,7 @@ def load_work_by_uid(con: Any) -> dict[str, dict[str, Any]]:
                  (l.meta->'verified' IS NOT NULL) DESC,
                  l.updated DESC NULLS LAST
         """,
-        (FLAG_DELETED, FLAG_DELETED),
+        (INACTIVE_MASK, FLAG_DELETED),
     )
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -329,8 +336,8 @@ def list_sessions_with_work(
 
     norm_status = str(status or "active").strip().lower()
     if norm_status == "active":
-        conds.append("(coalesce(s.flags, 0) & %s) = 0 AND coalesce(s.status, '') NOT IN ('archived', 'rejected')")
-        params.append(FLAG_DELETED | FLAG_ARCHIVED)
+        conds.append("(coalesce(s.flags, 0) & %s) = 0 AND coalesce(s.status, '') NOT IN ('archived', 'deleted', 'rejected')")
+        params.append(INACTIVE_MASK)
     elif norm_status == "archived":
         conds.append("(coalesce(s.flags, 0) & %s) = 0 AND (s.status = 'archived' OR (coalesce(s.flags, 0) & %s) <> 0)")
         params.extend([FLAG_DELETED, FLAG_ARCHIVED])
@@ -360,7 +367,7 @@ def list_sessions_with_work(
             "WHERE l.from_id = s.id AND l.type = 'link' "
             "AND (coalesce(l.flags, 0) & %s) = 0 AND coalesce(l.status, '') <> 'rejected')"
         )
-        params.append(FLAG_DELETED)
+        params.append(INACTIVE_MASK)
     if q and q.strip():
         like = f"%{q.strip()}%"
         work_hits = _matching_work_ids(work_by_id, q)
@@ -376,7 +383,7 @@ def list_sessions_with_work(
                 "AND (coalesce(l.flags, 0) & %s) = 0 AND coalesce(l.status, '') <> 'rejected' "
                 "AND l.to_id = ANY(%s::uuid[])))"
             )
-            params.extend([like, like, like, like, FLAG_DELETED, work_hits])
+            params.extend([like, like, like, like, INACTIVE_MASK, work_hits])
         else:
             conds.append(
                 "(coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', '') ILIKE %s "
@@ -454,12 +461,12 @@ def list_sessions_with_work(
             """
             SELECT from_id::text AS from_id,
                    count(*) FILTER (WHERE status = 'active' AND (coalesce(flags, 0) & %s) = 0)::int AS approved_links,
-                   count(*) FILTER (WHERE status IN ('new', 'proposed') AND (coalesce(flags, 0) & %s) = 0)::int AS proposed_links
+                   count(*) FILTER (WHERE status = 'new' AND (coalesce(flags, 0) & %s) = 0)::int AS proposed_links
             FROM ONLY sessions.links
             WHERE type = 'link' AND from_id = ANY(%s::uuid[])
             GROUP BY from_id
             """,
-            (FLAG_DELETED, FLAG_DELETED, page_ids),
+            (INACTIVE_MASK, INACTIVE_MASK, page_ids),
         )
         link_counts = {
             str(r["from_id"]): (int(r["approved_links"] or 0), int(r["proposed_links"] or 0))
@@ -654,7 +661,7 @@ def list_work_choices_for_session(con: Any, uid_or_id: str) -> dict[str, Any]:
               AND (coalesce(flags, 0) & %s) = 0
               AND coalesce(status, '') <> 'rejected'
             """,
-            (session_id, FLAG_DELETED),
+            (session_id, INACTIVE_MASK),
         )
         for lr in lrows:
             tid = str(lr["to_id"])
@@ -674,7 +681,8 @@ def list_work_choices_for_session(con: Any, uid_or_id: str) -> dict[str, Any]:
         for w in work_by_id.values()
         if w["id"] not in linked
         and w["type"] in _WORK_TYPE_ORDER
-        and w["status"] not in ("rejected", "archived")
+        and not (w["flags"] & INACTIVE_MASK)
+        and w["status"] not in ("deleted", "rejected", "archived")
     ]
     # Group by type (task -> project -> epic), newest updated first within each type, then alphabetical.
     for wtype in ("task", "project", "epic"):
@@ -711,7 +719,7 @@ def link_session_to_work(
     meta_json = json.dumps({"verified": [approval]}, ensure_ascii=False)
     append_json = json.dumps([approval], ensure_ascii=False)
     link_id = str(ShardUUID.create(SHARD_SESSIONS_LINKS))
-    clear_mask = ~(FLAG_DELETED | FLAG_HIDDEN)
+    clear_mask = CLEAR_STATUS_MASK
     verified_sql = _VERIFIED_APPEND_SQL.format(col="sessions.links.meta")
 
     row = _exec_one(
@@ -736,7 +744,7 @@ def link_session_to_work(
 
 
 def list_pending_session_proposals(con: Any, *, limit: int = 200, offset: int = 0) -> dict[str, Any]:
-    """List pending (`status IN ('new', 'proposed')`) session-to-work link proposals in `d26`."""
+    """List pending (`status = 'new'`, `flags = hidden`) session-to-work link proposals in `d26`."""
     work_by_id = load_work_map(con)
     safe_limit = max(1, min(1000, int(limit)))
     safe_offset = max(0, int(offset))
@@ -747,11 +755,11 @@ def list_pending_session_proposals(con: Any, *, limit: int = 200, offset: int = 
         FROM ONLY sessions.links l
         JOIN ONLY sessions.sessions s ON s.id = l.from_id
         WHERE l.type = 'link'
-          AND l.status IN ('new', 'proposed')
+          AND l.status = 'new'
           AND (coalesce(l.flags, 0) & %s) = 0
           AND (coalesce(s.flags, 0) & %s) = 0
         """,
-        (FLAG_DELETED, FLAG_DELETED),
+        (INACTIVE_MASK, FLAG_DELETED),
     )
     total = int((total_row or {}).get("c") or 0)
     rows = _exec_rows(
@@ -772,13 +780,13 @@ def list_pending_session_proposals(con: Any, *, limit: int = 200, offset: int = 
         FROM ONLY sessions.links l
         JOIN ONLY sessions.sessions s ON s.id = l.from_id
         WHERE l.type = 'link'
-          AND l.status IN ('new', 'proposed')
+          AND l.status = 'new'
           AND (coalesce(l.flags, 0) & %s) = 0
           AND (coalesce(s.flags, 0) & %s) = 0
         ORDER BY coalesce(l.updated, l.created) DESC NULLS LAST, l.id ASC
         LIMIT %s OFFSET %s
         """,
-        (FLAG_DELETED, FLAG_DELETED, safe_limit, safe_offset),
+        (INACTIVE_MASK, FLAG_DELETED, safe_limit, safe_offset),
     )
     items: list[dict[str, Any]] = []
     for r in rows:
@@ -827,7 +835,7 @@ def rule_session_link(
     if norm not in ("approve", "reject"):
         raise ValueError(f"invalid decision {decision!r}; expected 'approve' or 'reject'")
     state = "approved" if norm == "approve" else "rejected"
-    new_status = "active" if norm == "approve" else "rejected"
+    new_status = str(Status.ACTIVE if norm == "approve" else Status.REJECTED)
     entry: dict[str, str] = {"by": by, "state": state, "at": _now_la_iso()}
     if why.strip():
         entry["why"] = why.strip()
@@ -836,10 +844,10 @@ def rule_session_link(
 
     if norm == "approve":
         flags_sql = "(coalesce(flags, 0)::int & %s)::smallint"
-        flag_params: tuple[Any, ...] = (~(FLAG_DELETED | FLAG_HIDDEN),)
+        flag_params: tuple[Any, ...] = (CLEAR_STATUS_MASK,)
     else:
-        flags_sql = "((coalesce(flags, 0)::int | %s) & %s)::smallint"
-        flag_params = (FLAG_DELETED, ~FLAG_HIDDEN)
+        flags_sql = "((coalesce(flags, 0)::int & %s) | %s)::smallint"
+        flag_params = (CLEAR_STATUS_MASK, FLAG_DELETED)
 
     row = _exec_one(
         con,
@@ -879,12 +887,12 @@ def archive_session(
         raise LookupError(f"session {sid} not found")
 
     if archived:
-        new_status = "archived"
+        target_status = Status.ARCHIVED
         prev_status = str(cur_row.get("status") or "").strip()
-        save_prev = prev_status if prev_status and prev_status != "archived" else (cur_row.get("prev_status") or "active")
+        save_prev = str(Status.NEW) if prev_status == str(Status.NEW) else str(Status.ACTIVE)
     else:
         restored = str(cur_row.get("prev_status") or "").strip()
-        new_status = restored if restored and restored != "archived" else "active"
+        target_status = Status.NEW if restored == str(Status.NEW) else Status.ACTIVE
         save_prev = None
 
     entry: dict[str, str] = {"by": by, "state": "archived" if archived else "unarchived", "at": _now_la_iso()}
@@ -892,8 +900,8 @@ def archive_session(
         entry["why"] = why.strip()
     append_json = json.dumps([entry], ensure_ascii=False)
     verified_sql = _VERIFIED_APPEND_SQL.format(col="meta")
-    flags_sql = "(coalesce(flags, 0)::int | %s)::smallint" if archived else "(coalesce(flags, 0)::int & %s)::smallint"
-    flag_val = FLAG_ARCHIVED if archived else ~FLAG_ARCHIVED
+    flags_sql = "((coalesce(flags, 0)::int & %s) | %s)::smallint"
+    flag_params = (CLEAR_STATUS_MASK, int(target_status.flag))
 
     if archived:
         meta_sql = f"jsonb_set({verified_sql}, '{{archived_prev_status}}', %s::jsonb, true)"
@@ -913,7 +921,7 @@ def archive_session(
         WHERE id = %s::uuid
         RETURNING id::text AS id, status, flags
         """,
-        (new_status, flag_val, *meta_params, sid),
+        (str(target_status), *flag_params, *meta_params, sid),
     )
     if row is None:
         raise LookupError(f"session {sid} not found")

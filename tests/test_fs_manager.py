@@ -135,6 +135,35 @@ def test_file_row_to_entry_maps_lrc_video_to_video_and_preserves_rel_path() -> N
     assert fld["total_size"] is None  # unsized indexed files don't lie as 0 B
 
 
+def test_fs_manager_flag_masks_respect_ld_041_effect_and_visibility() -> None:
+    from gppu.core import INACTIVE, OUT_OF_SIGHT
+    from gppu.fs.manager import INACTIVE_MASK, OUT_OF_SIGHT_MASK, _load_locations_rows, _load_synced_links
+
+    assert INACTIVE_MASK == int(INACTIVE) == 20
+    assert OUT_OF_SIGHT_MASK == int(OUT_OF_SIGHT) == 30
+
+    recorded: list[tuple[str, tuple]] = []
+
+    class _FakeCursor:
+        description = []
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params=()): recorded.append((sql, tuple(params)))
+        def fetchall(self): return []
+
+    class _FakeConn:
+        def cursor(self): return _FakeCursor()
+
+    con = _FakeConn()
+    _load_synced_links(con)
+    _load_locations_rows(con)
+
+    # Operational synced_to link lookup excludes DELETED | ARCHIVED (20), keeping hidden & system (effect=Full)
+    assert recorded[0][1] == (20,)
+    # Default UI location listing excludes OUT_OF_SIGHT (30)
+    assert recorded[1][1] == (30,)
+
+
 def test_fileindexer_api_and_client_over_live_d26() -> None:
     dsn = _d26_dsn()
     app = build_fileindexer_app(dsn)

@@ -117,7 +117,7 @@ def _build_ld_fs_app(
             'web_url': 'https://karelin.sharepoint.com/teams/AKIBA/Shared%20Documents/Creekview',
         },
         {
-            'id': '1002-zip', 'parent_id': '1002-folder', 'type': 'archive', 'kind': 'zip', 'status': 'parsed', 'flags': 0,
+            'id': '1002-zip', 'parent_id': '1002-folder', 'type': 'archive', 'kind': 'zip', 'status': 'active', 'flags': 0,
             'display_name': 'map.zip', 'uri': f'{base}/Creekview/map.zip', 'is_location': False, 'is_folder': False,
             'is_archive': True, 'is_container': True, 'in_archive': False, 'is_archive_member': False,
             'archive_format': 'zip', 'archive_indexed': True, 'size': 14289,

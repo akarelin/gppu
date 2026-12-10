@@ -22,13 +22,13 @@ from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from .. import Flags
+from ..core import INACTIVE, OUT_OF_SIGHT
 
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 
-FLAG_DELETED = int(Flags.DELETED)
-OUT_OF_SIGHT_MASK = int(Flags.SYSTEM | Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED)  # 30
+INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
+OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
 FOLDER_TYPES: tuple[str, ...] = ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
 _PLACEHOLDER_DATES: frozenset[tuple[int, int, int]] = frozenset({
     (1601, 1, 1),
@@ -193,7 +193,10 @@ def _sync_provider_for(target_uri: str | None, link_kind: str | None) -> str:
 
 
 def _load_synced_links(con: Any) -> dict[str, dict[str, Any]]:
-    """Load active `synced_to` links from `fs.links`, keyed by source `from_id` location UUID."""
+    """Load operationally active `synced_to` links from `fs.links`, keyed by source `from_id` location UUID.
+
+    Excludes `deleted | archived` (`INACTIVE_MASK = 20`), respecting `hidden` and `system` (`effect = Full`).
+    """
     rows = _exec_rows(
         con,
         """
@@ -209,7 +212,7 @@ def _load_synced_links(con: Any) -> dict[str, dict[str, Any]]:
           AND (coalesce(l.flags, 0) & %s) = 0
         ORDER BY l.updated DESC, l.id ASC
         """,
-        (OUT_OF_SIGHT_MASK,),
+        (INACTIVE_MASK,),
     )
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -284,7 +287,7 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
 
 
 def list_fs_locations(con: Any) -> dict[str, Any]:
-    """Return visible `fs.locations` records in LD 0.4.0 shape (`{items: [...]}`) for `gppu.fs.catalog.catalog()`."""
+    """Return visible `fs.locations` records in LD 0.4.1 shape (`{items: [...]}`) for `gppu.fs.catalog.catalog()`."""
     rows = _load_locations_rows(con)
     synced_map = _load_synced_links(con)
     items: list[dict[str, Any]] = []

@@ -3,7 +3,7 @@
 Implements Alex's active Obsidian specifications:
 - UUID.md v0.2.0 (RFC 9562 shard-aware UUIDv8)
 - Time.md v0.2.0 (Span / tstzrange and ts)
-- Linked Data.md v0.4.0 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
+- Linked Data.md v0.4.1 (Flags, Status, Slug, Record, Type, Link, Node, Entity, Event, Activity, Table; ld.instances 0x000A)
 """
 
 from __future__ import annotations
@@ -61,13 +61,12 @@ class DataShard(IntEnum):
 
 
 class Shard:
-    """Two-byte storage shard constants (schema << 8 | data) from UUID.md & Linked Data.md 0.4.0."""
+    """Two-byte storage shard constants (schema << 8 | data) from UUID.md & Linked Data.md 0.4.1."""
 
     LD_TYPES = 0x0000
     LD_NODES = 0x0001
     LD_ENTITIES = 0x0002
     LD_WORK = 0x0003
-    LD_RULES = 0x0004
     LD_INSTANCES = 0x000A
     LD_LINKS = 0x0010
     LD_EVENTS = 0x0020
@@ -316,7 +315,7 @@ class Span(TimeSpan):
 
 
 class Flags(IntFlag):
-    """Bitfield flags on a Record matching Linked Data.md v0.4.0."""
+    """Bitfield flags on a Record matching Linked Data.md v0.4.1."""
 
     NONE = 0x00
     RO = 0x01
@@ -331,9 +330,20 @@ class Flags(IntFlag):
 
     @property
     def is_visible(self) -> bool:
-        return not bool(self & UNSEEN)
+        return not bool(self & OUT_OF_SIGHT)
+
+    @property
+    def is_fixed(self) -> bool:
+        return bool(self & Flags.SYSTEM)
+
+    @property
+    def has_full_effect(self) -> bool:
+        """True when operationally active (`effect = Full`): excludes `deleted` and `archived`, keeps `hidden` and `system`."""
+        return not bool(self & INACTIVE)
 
     def transitions(self) -> dict[Flags, str]:
+        if self & Flags.SYSTEM:
+            return {}
         if not self:
             return dict(NONE_SET)
         return {flag: name for flag, name in OWN.items() if self & flag}
@@ -354,7 +364,10 @@ class Flags(IntFlag):
 
 
 READ_ONLY = Flags.RO | Flags.SYSTEM | Flags.DELETED | Flags.ARCHIVED
-UNSEEN = Flags.SYSTEM | Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED
+OUT_OF_SIGHT = Flags.SYSTEM | Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED
+INACTIVE = Flags.DELETED | Flags.ARCHIVED
+STATUS_FLAGS_MASK = Flags.DELETED | Flags.HIDDEN | Flags.ARCHIVED
+UNSEEN = OUT_OF_SIGHT
 NONE_SET: dict[Flags, str] = {
     Flags.DELETED: "delete",
     Flags.ARCHIVED: "archive",
@@ -370,25 +383,26 @@ OWN: dict[Flags, str] = {
 
 
 class Status(StrEnum):
-    """Canonical Record status vocabulary from Linked Data.md v0.4.0."""
+    """Universal Record lifecycle statuses coupled 1:1 with `Flags` (Linked Data.md v0.4.1).
+
+    Domain workflow states (e.g. work/activity planned, suspended, abandoned, completed) live in `data`.
+    """
 
     NEW = "new"
     ACTIVE = "active"
     ARCHIVED = "archived"
     DELETED = "deleted"
     REJECTED = "rejected"
-    PLANNED = "planned"
-    SUSPENDED = "suspended"
-    ABANDONED = "abandoned"
-    COMPLETED = "completed"
 
     @property
     def flag(self) -> Flags:
         return _STATUS_FLAGS[self]
 
-    @property
-    def applies_to(self) -> str:
-        return _STATUS_SCOPE[self]
+    def apply_flags(self, flags: int | Flags = Flags.NONE, previous: Status | str | None = None) -> Flags:
+        """Clear `previous` status's flag bit (or all status-coupled bits if unknown) and set `self.flag`."""
+        base = Flags(flags)
+        clear = _STATUS_FLAGS[Status(previous)] if previous is not None else STATUS_FLAGS_MASK
+        return (base & ~clear) | self.flag
 
 
 _STATUS_FLAGS: dict[Status, Flags] = {
@@ -397,27 +411,11 @@ _STATUS_FLAGS: dict[Status, Flags] = {
     Status.ARCHIVED: Flags.ARCHIVED,
     Status.DELETED: Flags.DELETED,
     Status.REJECTED: Flags.DELETED,
-    Status.PLANNED: Flags.HIDDEN,
-    Status.SUSPENDED: Flags.NONE,
-    Status.ABANDONED: Flags.ARCHIVED,
-    Status.COMPLETED: Flags.ARCHIVED,
-}
-
-_STATUS_SCOPE: dict[Status, str] = {
-    Status.NEW: "record",
-    Status.ACTIVE: "record",
-    Status.ARCHIVED: "record",
-    Status.DELETED: "record",
-    Status.REJECTED: "record",
-    Status.PLANNED: "work",
-    Status.SUSPENDED: "work",
-    Status.ABANDONED: "work",
-    Status.COMPLETED: "activity",
 }
 
 
 class Slug(str):
-    """Validated lowercase slug matching `[0-9a-z_-]+` (Linked Data.md v0.4.0)."""
+    """Validated lowercase slug matching `[0-9a-z_-]+` (Linked Data.md v0.4.1)."""
 
     def __new__(cls, value: str) -> Self:
         if not isinstance(value, str) or not SLUG_PATTERN.match(value):
@@ -434,7 +432,7 @@ class Slug(str):
 
 @dataclass
 class Record:
-    """Base Linked Data 0.4.0 Record (specialized by domain tables)."""
+    """Base Linked Data 0.4.1 Record (specialized by domain tables)."""
 
     id: ShardUUID
     type: Slug
@@ -456,6 +454,8 @@ class Record:
         if self.status is not None and not isinstance(self.status, Status):
             self.status = Status(self.status)
         self.flags = Flags(self.flags)
+        if self.status is not None:
+            self.flags |= self.status.flag
         if self.parent_id is not None:
             self.parent_id = ShardUUID.parse(self.parent_id)
         if self.span is not None and not isinstance(self.span, Span):
@@ -490,7 +490,7 @@ class Record:
 
 @dataclass
 class Type(Record):
-    """Linked Data 0.4.0 Type metadata record."""
+    """Linked Data 0.4.1 Type metadata record."""
 
     @property
     def iri(self) -> str | None:
@@ -505,7 +505,7 @@ class Type(Record):
 
 @dataclass
 class Link(Record):
-    """Linked Data 0.4.0 Link record connecting two ShardUUIDs across any schema."""
+    """Linked Data 0.4.1 Link record connecting two ShardUUIDs across any schema."""
 
     from_id: ShardUUID | None = None
     to_id: ShardUUID | None = None
@@ -526,32 +526,32 @@ class Link(Record):
 
 @dataclass
 class Node(Record):
-    """Linked Data 0.4.0 Node record."""
+    """Linked Data 0.4.1 Node record."""
 
 
 @dataclass
 class Entity(Node):
-    """Linked Data 0.4.0 canonical Entity record (Person, Org, named entities in ld.entities)."""
+    """Linked Data 0.4.1 canonical Entity record (Person, Org, named entities in ld.entities)."""
 
 
 @dataclass
 class Event(Node):
-    """Linked Data 0.4.0 Event record (something that happened at one moment)."""
+    """Linked Data 0.4.1 Event record (something that happened at one moment)."""
 
 
 @dataclass
 class Activity(Event):
-    """Linked Data 0.4.0 Activity record (an Event with duration)."""
+    """Linked Data 0.4.1 Activity record (an Event with duration)."""
 
 
 @dataclass
 class Table(Record):
-    """Linked Data 0.4.0 Table reference record."""
+    """Linked Data 0.4.1 Table reference record."""
 
 
 @dataclass
 class Session(Activity):
-    """Linked Data 0.4.0 Session record (sessions.sessions, shard 0x2001)."""
+    """Linked Data 0.4.1 Session record (sessions.sessions, shard 0x2001)."""
 
     @property
     def harness(self) -> str | None:
@@ -573,7 +573,7 @@ class Session(Activity):
 
 @dataclass
 class Message(Record):
-    """Linked Data 0.4.0 Session Message record (sessions.messages, shard 0x2002)."""
+    """Linked Data 0.4.1 Session Message record (sessions.messages, shard 0x2002)."""
 
     @property
     def uid(self) -> str | None:
@@ -588,7 +588,7 @@ class Message(Record):
 
 @dataclass
 class FsLocation(Node):
-    """Linked Data 0.4.0 filesystem Location record (fs.locations, shard 0x1001)."""
+    """Linked Data 0.4.1 filesystem Location record (fs.locations, shard 0x1001)."""
 
     @property
     def uri(self) -> str | None:
@@ -618,7 +618,7 @@ class FsLocation(Node):
 
 @dataclass
 class FsFile(Node):
-    """Linked Data 0.4.0 canonical File/Folder record (fs.files, shard 0x1002)."""
+    """Linked Data 0.4.1 canonical File/Folder record (fs.files, shard 0x1002)."""
 
     @property
     def uri(self) -> str | None:
@@ -649,7 +649,7 @@ class FsFile(Node):
 
 @dataclass
 class FsInstance(Node):
-    """Linked Data 0.4.0 File/Folder copy Instance record (fs.instances, shard 0x100A)."""
+    """Linked Data 0.4.1 File/Folder copy Instance record (fs.instances, shard 0x100A)."""
 
     @property
     def uri(self) -> str | None:
@@ -689,7 +689,7 @@ class FsInstance(Node):
 
 @dataclass
 class FsEvent(Event):
-    """Linked Data 0.4.0 filesystem history Event record (fs.events, shard 0x1020)."""
+    """Linked Data 0.4.1 filesystem history Event record (fs.events, shard 0x1020)."""
 
     @property
     def uri(self) -> str | None:

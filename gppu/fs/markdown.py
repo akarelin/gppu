@@ -1,4 +1,4 @@
-"""Markdown (.md) frontmatter, OpenViking metadata, and Obsidian vault primitives for LD 0.4.0 `d26.fs`.
+"""Markdown (.md) frontmatter, OpenViking metadata, and Obsidian vault primitives for LD 0.4.1 `d26.fs`.
 
 Follows Alex's Markdown frontmatter contract:
 - YAML frontmatter is optional; begins when line 1 strips to `---` and closes at a later line stripping to `---`.
@@ -526,7 +526,7 @@ def build_markdown_ld_meta(
     extra_tags: Sequence[str] = (),
     include_frontmatter_key: bool = True,
 ) -> dict[str, Any]:
-    """Assemble LD 0.4.0 `fs.files.meta` with complete frontmatter + direct top-level query keys.
+    """Assemble LD 0.4.1 `fs.files.meta` with complete frontmatter + direct top-level query keys.
 
     - `meta["frontmatter"]` always preserves the exact, complete frontmatter mapping verbatim.
     - Non-reserved frontmatter keys (plus OV `tag_kv` and scalar `memory_fields` identity keys) are

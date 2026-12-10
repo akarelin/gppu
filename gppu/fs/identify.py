@@ -1,4 +1,4 @@
-"""Source-agnostic folder identification for Linked Data 0.4.0 `fs` (`0x10`).
+"""Source-agnostic folder identification for Linked Data 0.4.1 `fs` (`0x10`).
 
 Identifies Git repositories (`repo`), project folders (`project_folder`), partitioned roots
 (`projects`, `work`), session folders (`sessionfolder`), and plain folders (`folder`) from path
@@ -6,7 +6,7 @@ segments and direct child names alone — working identically over local filesys
 and Microsoft 365 (OneDrive / SharePoint) Graph drive item trees.
 
 Conventions followed:
-- `_Standards/Linked Data/Linked Data.md` v0.4.0 (# fs: `0x1000..0x1010`, archive -> `RO`, ignored -> `HIDDEN`)
+- `_Standards/Linked Data/Linked Data.md` v0.4.1 (# fs: `0x1000..0x1010`, archive -> `RO`, ignored -> `HIDDEN`)
 - `_Standards/Conventions/Repositories.md` (top-level `Projects`, `Processes`, `Systems`, `Services`, `Scripts`, `archive`, `docs`, `shared`, `_config`)
 - `_Projects/FileIndexer/Locations to index.md` (`m365://<tenant>/sharepoint[/<site>]/files/<drive>[/<rel>]`)
 """
@@ -229,7 +229,7 @@ class FolderIdentity:
     project_markers: tuple[str, ...] = ()
 
     def to_data(self) -> dict[str, Any]:
-        """Serialize operational folder classification fields for LD 0.4.0 `fs.files.data`."""
+        """Serialize operational folder classification fields for LD 0.4.1 `fs.files.data`."""
         payload: dict[str, Any] = {
             "is_folder": True,
             "is_repo": self.is_repo,
@@ -1053,7 +1053,7 @@ class SessionFileIdentity:
         return self.sessions[0] if self.sessions else None
 
     def to_data(self) -> dict[str, Any]:
-        """Serialize operational session-file metadata for LD 0.4.0 `fs.files.data`."""
+        """Serialize operational session-file metadata for LD 0.4.1 `fs.files.data`."""
         payload: dict[str, Any] = {
             "is_folder": False,
             "is_session_file": True,

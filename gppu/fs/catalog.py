@@ -32,6 +32,7 @@ from fsspec.asyn import AsyncFileSystem
 from fsspec.core import split_protocol
 from fsspec.spec import AbstractFileSystem
 
+from ..core import Flags, Shard, Status
 from ..gppu import glob
 from ..gppu import TimeSpan, apply_template, full_path, jinja_template, render_template, y2path
 from .uri import y2uri
@@ -581,7 +582,7 @@ def resolve(folders: dict[str, dict[str, str]], address: str) -> str:
 # region - what is in the locations
 
 PAGE = 1000   # ^^ the records a listing asks Linked Data for at a time, so a folder of any size is never held whole
-DELETED = 0x04   # .. the flag deleted (Linked Data.md # Flags): a record kept, read only and out of sight until it is un-deleted
+DELETED = int(Flags.DELETED)   # .. the flag deleted (Linked Data.md # Flags): a record kept, read only and out of sight until it is un-deleted
 IDS = 120   # ^^ ids to one read of what is inside them, so its address, escaped, stays under the 8 kB request line a proxy takes
 
 
@@ -639,7 +640,7 @@ def where(tree: dict[str, dict[str, Any]], path: str) -> tuple[dict[str, Any] | 
     return None, path
 
 
-INSTANCE_KINDS = ('symlink', 'junction', 'offline')   # .. what a copy is when nothing is read from it, its instance's meta.kind (Linked Data.md # FS)
+INSTANCE_KINDS = ('symlink', 'junction', 'offline')   # .. what a copy is when nothing is read from it, its instance's kind (Linked Data.md # FS)
 
 
 def _earliest(*times: str | None) -> str | None:
@@ -791,9 +792,9 @@ class Catalog:
         """A file or an instance written by its id, inside its parent under its name, its address its parent's and its name: only
         one with no parent keeps its address. One flagged deleted, a copy of it back in an index or the Lake, is un-deleted first
         (# Flags), so it keeps its id, its links and its place on a timeline."""
-        meta = {'display_name': _name(uri) if name is None else name, 'status': 'active'} | ({'kind': kind} if kind else {}) \
-            | ({} if parent else {'uri': uri})
-        body = {'type': type, 'parent_id': parent, 'data': data, 'span': span, 'meta': meta}
+        meta = {'display_name': _name(uri) if name is None else name} | ({} if parent else {'uri': uri})
+        body = {'type': type, 'status': str(Status.ACTIVE), 'parent_id': parent, 'data': data, 'span': span, 'meta': meta} \
+            | ({'kind': kind} if kind else {})
         r = self.ld.put(f'/fs/{table}/{id}', json=body)
         if r.status_code == 422 and (held := self.ld.get(f'/fs/{table}/{id}')).is_success and held.json()['flags'] & DELETED:
             self.ld.put(f'/fs/{table}/{id}', json={'flags': held.json()['flags'] & ~DELETED}).raise_for_status()   # .. un-delete: only its flags
@@ -837,9 +838,9 @@ class Catalog:
         if (found := self._at(table, above, flagged=True, places=places)) is not None:
             if found['flags'] & DELETED:
                 self._put(table, found['id'], found['type'], found['parent_id'], above, found['data'], span=found['span'],
-                          kind=found['meta'].get('kind'), name=found['meta']['display_name'])
+                          kind=found.get('kind'), name=found['meta']['display_name'])
             return found['id']
-        made = str(uuid_create(0x1002 if table == 'files' else 0x100A))
+        made = str(uuid_create(Shard.FS_FILES if table == 'files' else Shard.FS_INSTANCES))
         self._put(table, made, 'folder' if table == 'files' else 'instance', self._inside_of(table, above), above,
                   {'kind': 'folder'} if table == 'files' else {})
         return made
@@ -906,7 +907,7 @@ class Catalog:
             path = row['path']
             uri, at = _address(top, path), _address(folder, path)
             found = files.get(uri)
-            ids[path] = found['id'] if found else str(uuid_create(0x1002))
+            ids[path] = found['id'] if found else str(uuid_create(Shard.FS_FILES))
             start = _earliest(row['created'], ((found or {}).get('span') or {}).get('start'))
             above = path.rpartition('/')[0] if path else None
             parent = ids[above] if above in ids else self._parent(uri)   # .. a row whose folder the index holds no row for: that folder's file
@@ -919,7 +920,7 @@ class Catalog:
         for at, inner in deeper.items():   # .. an index inside this one stays inside its folder's instance, under its id in this copy
             above = _below(folder, at).rpartition('/')[0]
             if above in copies and inner['parent_id'] != copies[above] and not inner['flags'] & DELETED:
-                self._put('instances', inner['id'], inner['type'], copies[above], at, inner['data'], kind=inner['meta'].get('kind'),
+                self._put('instances', inner['id'], inner['type'], copies[above], at, inner['data'], kind=inner.get('kind'),
                           name=inner['meta']['display_name'])
         kept, left = {row['id'] for row in held}, set()
         for at, instance in instances.items():
@@ -937,9 +938,9 @@ class Catalog:
         """A file the Lake holds at uri recorded as what its handler read, type and data: its file and its instance, each keeping
         the record the catalog has for it; the file as the catalog lists it."""
         file, instance = self._at('files', uri, flagged=True), self._at('instances', uri, flagged=True)
-        id = file['id'] if file else str(uuid_create(0x1002))
+        id = file['id'] if file else str(uuid_create(Shard.FS_FILES))
         self._put('files', id, type, file['parent_id'] if file else self._parent(uri), uri, data)
-        self._put('instances', instance['id'] if instance else str(uuid_create(0x100A)), 'instance',
+        self._put('instances', instance['id'] if instance else str(uuid_create(Shard.FS_INSTANCES)), 'instance',
                   instance['parent_id'] if instance else self._inside_of('instances', uri), uri,
                   {'size': data.get('size'), 'modified': data.get('modified')})
         return self.info(uri)
@@ -1024,7 +1025,7 @@ class Catalog:
     def entry(self, uid: UUID) -> dict[str, Any]:
         """One file by its id, with its uri, the id of what it is inside and its handler's type."""
         r = self.ld.get(f'/fs/files/{uid}')
-        if r.status_code == 404 or (r.is_success and r.json()['flags'] & 4):
+        if r.status_code == 404 or (r.is_success and r.json()['flags'] & DELETED):
             raise LookupError(f'entry {uid}: the catalog holds no such entry')
         r.raise_for_status()
         file = r.json()
@@ -1047,7 +1048,7 @@ class Catalog:
         """The copies of the file a copy at uri is an instance of: each its id, uri and kind."""
         linked = self._linked()
         self._held(uri)
-        return [{'id': r['id'], 'uri': copy, 'kind': r['meta'].get('kind')}
+        return [{'id': r['id'], 'uri': copy, 'kind': r.get('kind')}
                 for copy in self._copies(self._file_of(uri, linked), linked) if (r := self._at('instances', copy))]
 
     def loaded(self, folder: str) -> dict[str, Any]:
@@ -1232,7 +1233,7 @@ def _local_root_for_location(loc: Mapping[str, Any], host: str) -> str | None:
 
 
 class CatalogFileSystem(AbstractFileSystem):
-    """Read-only fsspec catalog filesystem backed by LD 0.4.0 `/ld/v1/fs` (`d26.fs.*`).
+    """Read-only fsspec catalog filesystem backed by LD 0.4.1 `/ld/v1/fs` (`d26.fs.*`).
 
     Replaces both dead `/lake/catalog` and `d26fs.py` with one unified catalog backend for `gppufs`:
     - Browses locations, folders, files, and indexed archive contents (including SharePoint/OneDrive

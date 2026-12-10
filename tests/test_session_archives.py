@@ -110,6 +110,52 @@ def test_inspect_and_selective_stage_zip_and_tar_gz(tmp_path: Path) -> None:
         assert json.loads(staged["export/conversations.json"].read_text(encoding="utf-8"))[0]["id"] == "c1"
 
 
+def test_backfill_archive_uses_ld_041_active_status_and_read_only_guard(tmp_path: Path, monkeypatch) -> None:
+    """Offline test (no live DB) verifying archive backfill writes status='active', data.state='completed', and guards with READ_ONLY (23)."""
+    import psycopg2.extras
+    from gppu.core import READ_ONLY
+
+    cc_uid = "22222222-3333-4444-8555-666666666666"
+    cc_line = json.dumps({"type": "user", "sessionId": cc_uid, "uuid": "m1", "timestamp": "2026-12-06T10:00:00Z", "message": {"role": "user", "content": "hi"}}) + "\n"
+    zpath = tmp_path / "prsvtr_20261206_ld041.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr(f"alex-pc/.claude/projects/D--Dev-RAN/{cc_uid}.jsonl", cc_line)
+
+    executed: list[tuple[str, tuple]] = []
+    ev_calls: list[tuple[str, list]] = []
+
+    class _FakeCursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params=()): executed.append((sql, tuple(params)))
+        def fetchall(self): return []
+
+    class _FakeConn:
+        def cursor(self): return _FakeCursor()
+
+    def _fake_execute_values(cur, sql, argslist, **kwargs):
+        ev_calls.append((sql, list(argslist)))
+
+    monkeypatch.setattr(psycopg2.extras, "execute_values", _fake_execute_values)
+
+    res = backfill_archive_to_d26(
+        zpath,
+        "postgresql://unused",
+        dry_run=False,
+        locations={},
+        stage_root=tmp_path / "stage",
+        pg_conn=_FakeConn(),
+    )
+    assert res["sessions_inserted"] == 1
+    assert len(ev_calls) >= 1
+    sess_sql, sess_rows = ev_calls[0]
+    assert f"& {int(READ_ONLY)}" in sess_sql
+    assert sess_rows[0][3] == "active"
+    assert json.loads(sess_rows[0][7])["state"] == "completed"
+    # Message count refresh also guards on full READ_ONLY (23), not just Flags.RO (1)
+    assert any(params and params[-1] == int(READ_ONLY) for _, params in executed)
+
+
 def test_parse_hermes_session_json_and_rollback_isolated_d26_backfill(tmp_path: Path) -> None:
     import uuid
     import psycopg2

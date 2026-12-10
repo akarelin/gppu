@@ -2,7 +2,7 @@
 
 Consolidates canonical session identity normalization, multi-store provenance merging,
 time validation, path-derived cwd/host extraction, and multi-copy transcript comparison
-for Linked Data 0.4.0 (`sessions.sessions` 0x2001).
+for Linked Data 0.4.1 (`sessions.sessions` 0x2001).
 """
 
 from __future__ import annotations
@@ -204,7 +204,7 @@ def first_line(text: str | None, limit: int = NAME_LIMIT) -> str:
 
 
 def normalize_harness(raw: str | None) -> str | None:
-    """Normalize legacy and short harness spellings to canonical LD 0.4.0 slugs."""
+    """Normalize legacy and short harness spellings to canonical LD 0.4.1 slugs."""
     if raw is None:
         return None
     cleaned = str(raw).strip().lower()
@@ -615,7 +615,7 @@ def reconstruct_session(
     known_hosts: Mapping[str, str] | Iterable[str] = (),
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Reconstruct canonical LD 0.4.0 session fields from existing state + all observations.
+    """Reconstruct canonical LD 0.4.1 session fields from existing state + all observations.
 
     Rules preserved from SessionManager's Registry:
       - Trust-ordered ownership (`sd_agents` > `hook` > `api` > `files`/`index` > `timeline` > `textlake` > `sessioner` > `everything` > `openviking`).

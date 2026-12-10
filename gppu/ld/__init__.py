@@ -1,13 +1,13 @@
-"""Linked Data: records and the links between them, on Postgres (_Standards/Linked Data/Linked Data.md), schema `ld`, and what
-another schema's API is built from. `_Record`, every record's columns and its operations (create, read, update, delete, list,
-search), with no table; `_Type` and `_Link`, the columns a type and a link add; and each table's class, which only defines its table
+"""Linked Data 0.4.1: records and the links between them, on Postgres (_Standards/Linked Data/Linked Data.md), schema `ld`, and what
+another schema's API is built from. `_Record`, every record's 13 core columns and its operations (create, read, update, delete, list,
+search), with no table; `_Type` and `_Link`, the record shapes a type and a link take; and each table's class, which only defines its table
 and the shard its ids start with (`__shard__`), shard1 its schema and shard2 the table (# UUID): `ld.types` 0x0000,
-`ld.nodes` 0x0001, `ld.links` 0x0010, `ld.events` 0x0020.
-A record's `flags` say what can change it and whether it is in sight (`Flags`). `operations()` gives a path its table's create, read,
-update, delete and search; `app` is the core, each table at its own path, `/types`, `/nodes`, `/links` and `/events`; `api_at()`, another schema's API with its own
-documentation; `serve()`, the APIs at one address, on the store of the app that serves them. The tables are made by gppu's
-SQL, `tests/ld.sql`, each table on its own. The store is the app's: a `gppu.data._SQABase` gives the engine and each request's database
-session.
+`ld.nodes` 0x0001, `ld.entities` 0x0002, `ld.work` 0x0003, `ld.instances` 0x000A, `ld.links` 0x0010, `ld.events` 0x0020, `ld.tables` 0x0030.
+A record's universal `status` (`new`, `active`, `archived`, `deleted`, `rejected`) couples 1:1 with `flags`, which say what can change it
+and whether it is in sight (`Flags`). `operations()` gives a path its table's create, read, update, delete and search; `app` is the core;
+`api_at()`, another schema's API with its own documentation; `serve()`, the APIs at one address, on the store of the app that serves them.
+The tables are made by gppu's SQL, `tests/ld.sql`, each table on its own. The store is the app's: a `gppu.data._SQABase` gives the engine
+and each request's database session.
 
 Needs the `ld` extra, and fastapi-querybuilder installed with `--no-deps`: its metadata lists poetry, uvicorn and aiosqlite as runtime
 dependencies."""
@@ -31,7 +31,7 @@ from psycopg.errors import UndefinedFunction
 from pydantic import ConfigDict, GetCoreSchemaHandler, GetJsonSchemaHandler, TypeAdapter, ValidationError
 from pydantic_core import core_schema
 from sqlakeyset import custom_bookmark_type
-from sqlalchemy import Computed, DateTime, FetchedValue, Float, Integer, SmallInteger, String, TypeDecorator, and_, case, literal, or_
+from sqlalchemy import Computed, DateTime, FetchedValue, Float, SmallInteger, String, TypeDecorator, and_, case, literal, or_
 from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE, Range
 from sqlalchemy.exc import DataError, IntegrityError, StatementError
 from sqlalchemy.sql.elements import UnaryExpression
@@ -39,16 +39,15 @@ from sqlalchemy.sql.sqltypes import NullType
 from sqlalchemy.sql.visitors import iterate
 from sqlmodel import Column, Field, SQLModel, func, select
 
-from ..core import Flags, NONE_SET, OWN, READ_ONLY, UNSEEN, ShardUUID, Slug, Span as CoreSpan, Status
+from ..core import Flags, OUT_OF_SIGHT, READ_ONLY, Shard, Span as CoreSpan, Status
 from ..data import _SQABase
-from ..gppu import TimeSpan
 
 T = TypeVar('T')
 
 LIST = 1000   # ^^ the most records a list sends: the older data's largest list of like records is a folder's 585 files (work 15, a location's runs 16, 2026-10-17)
 LIST_BYTES = 1_000_000   # ^^ and the most data it sends, `data` and `meta` as Postgres stores them: that folder's are 187 kB (work 45 kB; a session's messages up to 145 MB, so they are read a page at a time)
 DATETIME, DURATION = TypeAdapter(datetime), TypeAdapter(timedelta)
-STORE = ('id', 'status', 'kind', 'ts', 'created', 'updated')   # .. the columns Postgres fills: a caller does not send them
+STORE = ('id', 'title', 'ts', 'created', 'updated')   # .. the columns Postgres fills: a caller does not send them
 
 
 async def transaction():
@@ -173,17 +172,17 @@ class _Record(SQLModel):
     flags: int = Field(0, sa_type=SmallInteger, description='ro 1, system 2, deleted 4, hidden 8, archived 16.')
     # .. String, not SQLModel's own AutoString: search looks for its text only in String columns
     type: str | None = Field(None, sa_type=String, description='Slug of its type.')
-    status: str | None = Field(None, sa_type=String, sa_column_args=[Computed("meta->>'status'", persisted=True)],
-                               description='`meta.status`, the slug of its status. Read only.')
-    kind: str | None = Field(None, sa_type=String, sa_column_args=[Computed("meta->>'kind'", persisted=True)],
-                             description='`meta.kind`, the slug of its kind. Read only.')
+    status: Status | None = Field(None, sa_type=String, description='Universal lifecycle status: new, active, archived, deleted, rejected.')
+    kind: str | None = Field(None, sa_type=String, description='Slug of its kind.')
+    title: str | None = Field(None, sa_type=String, sa_column_args=[Computed("meta->>'display_name'", persisted=True)],
+                              description='`meta.display_name`, materialized. Read only.')
     parent_id: UUID | None = Field(None, description='The record it belongs to.')
     span: Span | None = Field(None, sa_type=SpanColumn, description='Its timespan: `start` and `end`; `date` and `duration`; a `date` alone, one day; a `ts` alone, one second.')
     # .. DateTime, not SQLModel's own: filters read a time they are given only for DateTime columns
     ts: datetime | None = Field(None, sa_type=DateTime(timezone=True), sa_column_args=[Computed('lower(span)', persisted=True)],
                                 description='The start of `span`. Read only.')
-    data: dict = Field(default_factory=dict, sa_type=JSONB, description='The data recorded. On update, merged into what is there; a null removes a key.')
-    meta: dict = Field(default_factory=dict, sa_type=JSONB, description='Metadata about the data: `display_name`, `status`, `kind`, `uri`. Merged on update as `data` is.')
+    data: dict = Field(default_factory=dict, sa_type=JSONB, description='The data recorded and domain state. On update, merged into what is there; a null removes a key.')
+    meta: dict = Field(default_factory=dict, sa_type=JSONB, description='Metadata about the record in Linked Data: `display_name`, `uri`, `iri`, `stored_as`, lineage, `indexed_at`. Merged on update as `data` is.')
     created: datetime | None = Field(None, sa_type=DateTime(timezone=True), sa_column_kwargs={'server_default': FetchedValue(), 'nullable': False}, description='When the record was made.')
     updated: datetime | None = Field(None, sa_type=DateTime(timezone=True), sa_column_kwargs={'server_onupdate': FetchedValue()}, description='When the record was last changed.')
 
@@ -211,27 +210,35 @@ class _Record(SQLModel):
     @classmethod
     async def update(cls, id: UUID | None, sent: '_Record') -> Self:
         """Merged into the record of that id when it is there, `data` and `meta` merged and a null removing a key; created with that id
-        when it is not: an insert is an upsert. A read-only record (# Flags) changes only its `flags`, and flags change only by
-        their transitions. Written at once, so what
-        Postgres fills comes back, and stored at the commit. The columns Postgres fills and a field its table has not are refused;
-        Postgres refuses an id of another table."""
+        when it is not: an insert is an upsert. A `system` record is immutable; a read-only record (# Flags) changes only its `flags` or
+        `status`; direct `flags` changes follow their transitions, while writing `status` couples 1:1 with `flags` (`Status.apply_flags`).
+        Written at once, so what Postgres fills comes back, and stored at the commit. The columns Postgres fills and a field its table has
+        not are refused; Postgres refuses an id of another table."""
         if filled := sent.model_fields_set & set(STORE):
             raise HTTPException(422, f'{", ".join(sorted(filled))}: the store fills them')
         if extra := sent.model_fields_set - cls.model_fields.keys():
             raise HTTPException(422, f'a record in {cls.__tablename__} has no {", ".join(sorted(extra))}')
         if id and (row := await cls.db().get(cls, id)):
             change = {k: getattr(sent, k) for k in sent.model_fields_set}   # .. what was sent, a span still a Span
-            if row.flags & READ_ONLY and change.keys() - {'flags'}:
-                raise HTTPException(422, f'{id} is read only ({Flags(row.flags & READ_ONLY)!r}): only its flags change')
-            if 'flags' in change:
+            if row.flags & Flags.SYSTEM:
+                raise HTTPException(422, f"{id}'s flags, {Flags(row.flags).name or 'none'}, change only by no transition")
+            if row.flags & READ_ONLY and change.keys() - {'flags', 'status'}:
+                raise HTTPException(422, f'{id} is read only ({Flags(row.flags & READ_ONLY)!r}): only its flags or status change')
+            if 'flags' in change and (int(change['flags']) & int(Flags.SYSTEM)) != (row.flags & int(Flags.SYSTEM)):
+                raise HTTPException(422, 'system flag cannot be changed by update')
+            if 'status' in change and change['status'] is not None:
+                base_flags = change['flags'] if 'flags' in change else row.flags
+                change['flags'] = int(Status(change['status']).apply_flags(base_flags, previous=row.status))
+            elif 'flags' in change:
                 flagged(id, row.flags, change['flags'])
             for key in ('data', 'meta'):
                 if key in change:
                     change[key] = {k: v for k, v in (getattr(row, key) | change[key]).items() if v is not None}
             row = row.sqlmodel_update(change)
         else:
-            while True:   # .. an id the store makes has two random bytes in its millisecond (# UUID): one already taken is made again
-                row = cls.model_validate(sent, update={'id': id})
+            initial_flags = int(Status(sent.status).apply_flags(sent.flags)) if sent.status is not None else int(sent.flags)
+            while True:   # .. an id the store makes has random bits in its millisecond (# UUID): one already taken is made again
+                row = cls.model_validate(sent, update={'id': id, 'flags': initial_flags})
                 try:
                     async with cls.db().begin_nested():
                         cls.db().add(row)
@@ -240,8 +247,6 @@ class _Record(SQLModel):
                     if id or e.orig.diag.constraint_name != f'{cls.__tablename__}_pkey':
                         raise
         await cls.db().flush()
-        if 'status' in sent.meta:
-            await cls.db().refresh(row, ['flags'])   # .. the flag a status comes with (# Flags), which the store sets
         return row
 
     @classmethod
@@ -256,7 +261,7 @@ class _Record(SQLModel):
     async def list(cls, *where, order: tuple, what: str) -> Sequence[Self]:
         """A `list`, not paged: every record in sight of its table `where` selects, in `order`; refused with 422 naming their count and
         size, `what` they are, when they are more than a list sends, `LIST` rows or `LIST_BYTES` of their `data` and `meta` as stored."""
-        query = select(cls).where(cls.flags.op('&')(int(UNSEEN)) == 0, *where)
+        query = select(cls).where(cls.flags.op('&')(int(OUT_OF_SIGHT)) == 0, *where)
         found = query.subquery()
         n, size = (await cls.db().exec(select(func.count(), func.coalesce(func.sum(func.pg_column_size(found.c.data) + func.pg_column_size(found.c.meta)), 0)))).one()
         if n > LIST or size > LIST_BYTES:
@@ -303,7 +308,7 @@ class _Record(SQLModel):
         then by the id, which no two rows share; every match when no limit is given. A key of `meta` is filtered, sorted and
         searched as a column is, `meta.{key}`."""
         filters = parse_filter_query(conditions.filters) if conditions else None
-        seen = () if filters and cls._asks(filters, 'flags') else (cls.flags.op('&')(int(UNSEEN)) == 0,)   # .. out of sight when asked for
+        seen = () if filters and cls._asks(filters, 'flags') else (cls.flags.op('&')(int(OUT_OF_SIGHT)) == 0,)   # .. out of sight when asked for
         query, sort = select(cls).where(*seen, *where), []
         if conditions:
             if filters:
@@ -338,13 +343,8 @@ class _Record(SQLModel):
 
 
 class _Type(_Record):
-    """A type's columns (# Record): its slug, and the shard of the table its records are in, the two bytes of that table, shard1 its
-    schema and shard2 the table (# UUID); a type with no records of its own, an abstract type, a vocabulary or a value, has the shard
-    of its types table. A value's parent is its vocabulary and its `kind` the type the value applies to; a slug is one under its parent.
-    Each schema's types are a table of its own."""
-    # .. required to make a type, which its table refuses without them, not to change one: an update takes only what changes
-    slug: str | None = Field(None, sa_type=String, sa_column_kwargs={'nullable': False}, description='Its slug, one under its parent.')
-    shard: int | None = Field(None, sa_type=Integer, sa_column_kwargs={'nullable': False}, description='The shard of the table its records are in, two bytes: shard1 its schema, shard2 the table.')
+    """A type record (# Type): pure 13-column `Record` shape with `meta.iri`, optional `meta.stored_as` (`schema.table`),
+    and optional `meta.flag`. Each schema keeps its own `types` table."""
 
 
 class _Link(_Record):
@@ -357,22 +357,42 @@ class _Link(_Record):
 
 class Type(_Type, table=True):
     """What a record is, the vocabularies and their values."""
-    __tablename__, __table_args__, __shard__ = 'types', {'schema': 'ld'}, 0x0000
+    __tablename__, __table_args__, __shard__ = 'types', {'schema': 'ld'}, Shard.LD_TYPES
 
 
 class Node(_Record, table=True):
     """A node (vertex) or a row; most belong to a container, their `parent_id`."""
-    __tablename__, __table_args__, __shard__ = 'nodes', {'schema': 'ld'}, 0x0001
+    __tablename__, __table_args__, __shard__ = 'nodes', {'schema': 'ld'}, Shard.LD_NODES
+
+
+class Entity(_Record, table=True):
+    """Canonical named entities (Person, Org, etc.) merged from instances."""
+    __tablename__, __table_args__, __shard__ = 'entities', {'schema': 'ld'}, Shard.LD_ENTITIES
+
+
+class Work(_Record, table=True):
+    """Structured work / activities (epics, projects, tasks)."""
+    __tablename__, __table_args__, __shard__ = 'work', {'schema': 'ld'}, Shard.LD_WORK
+
+
+class Instance(_Record, table=True):
+    """Raw source captures before entity merge."""
+    __tablename__, __table_args__, __shard__ = 'instances', {'schema': 'ld'}, Shard.LD_INSTANCES
 
 
 class Link(_Link, table=True):
     """An edge that links two records."""
-    __tablename__, __table_args__, __shard__ = 'links', {'schema': 'ld'}, 0x0010
+    __tablename__, __table_args__, __shard__ = 'links', {'schema': 'ld'}, Shard.LD_LINKS
 
 
 class Event(_Record, table=True):
     """Something that happened: an `event` at one moment, an `activity` over its span."""
-    __tablename__, __table_args__, __shard__ = 'events', {'schema': 'ld'}, 0x0020
+    __tablename__, __table_args__, __shard__ = 'events', {'schema': 'ld'}, Shard.LD_EVENTS
+
+
+class Table(_Record, table=True):
+    """Reference to an internal or external database table."""
+    __tablename__, __table_args__, __shard__ = 'tables', {'schema': 'ld'}, Shard.LD_TABLES
 
 
 def operations(path: str, body: type[_Record], name: str, table: type[_Record]) -> APIRouter:
@@ -382,7 +402,7 @@ def operations(path: str, body: type[_Record], name: str, table: type[_Record]) 
 
     @routes.post(path, response_model=table, summary=f'Create {a} {name}')
     async def create(record: body):
-        """It comes back with the `id`, `status`, `kind`, `ts` and `created` the store gave it."""
+        """It comes back with the `id`, `title`, `ts` and `created` the store gave it."""
         return await table.create(record)
 
     @routes.get(path + '/{id}', response_model=table, summary=f'Read {a} {name}')
@@ -427,9 +447,13 @@ router = APIRouter()
 
 
 router.include_router(operations('/nodes', _Record, 'node', Node))
+router.include_router(operations('/entities', _Record, 'entity', Entity))
+router.include_router(operations('/work', _Record, 'work', Work))
+router.include_router(operations('/instances', _Record, 'instance', Instance))
 router.include_router(operations('/events', _Record, 'event', Event))
 router.include_router(operations('/types', _Type, 'type', Type))
 router.include_router(operations('/links', _Link, 'link', Link))
+router.include_router(operations('/tables', _Record, 'table', Table))
 
 
 async def _refusal(request: Request, e: StatementError):
@@ -448,8 +472,12 @@ app = FastAPI(
     openapi_tags=[
         {'name': 'type', 'description': 'What a record can be, the vocabularies and their values.'},
         {'name': 'node', 'description': 'Nodes (vertices) or rows; most belong to a container, their `parent_id`.'},
+        {'name': 'entity', 'description': 'Canonical named entities merged from instances.'},
+        {'name': 'work', 'description': 'Structured work and activities (epics, projects, tasks).'},
+        {'name': 'instance', 'description': 'Raw source captures before entity merge.'},
         {'name': 'link', 'description': 'The links between records.'},
-        {'name': 'event', 'description': 'What happened: an `event` at one moment, an `activity` over its span.'}],
+        {'name': 'event', 'description': 'What happened: an `event` at one moment, an `activity` over its span.'},
+        {'name': 'table', 'description': 'References to internal or external database tables.'}],
 )
 app.include_router(router)
 

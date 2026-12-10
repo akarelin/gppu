@@ -398,7 +398,7 @@ class ExternalDataCandidate:
         return payload
 
     def to_fs_data(self) -> dict[str, Any]:
-        """Operational payload for LD 0.4.0 `fs.files.data`."""
+        """Operational payload for LD 0.4.1 `fs.files.data`."""
         payload: dict[str, Any] = {
             "is_folder": False,
             "is_external_data_candidate": True,
