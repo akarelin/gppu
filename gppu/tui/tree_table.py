@@ -12,6 +12,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -20,6 +21,32 @@ from textual.widget import Widget
 from textual.widgets import DataTable
 
 from .tree import TreeAdapter, TreeEntry
+
+# .. Subtle dark-mode section palettes: (expanded_header_bg, even_row_bg, odd_row_bg)
+SECTION_PALETTES: tuple[tuple[str, str, str], ...] = (
+    ('#1a2636', '#121b27', '#162130'),   # slate-blue
+    ('#1b2b22', '#131f18', '#17261e'),   # forest-green
+    ('#282033', '#1d1726', '#231c2e'),   # plum-violet
+    ('#2d2518', '#201a11', '#272015'),   # warm-amber
+    ('#182a2c', '#111e20', '#152527'),   # deep-teal
+    ('#2e1e26', '#21151b', '#281a21'),   # muted-rose
+)
+
+
+class _TreeDataTable(DataTable):
+    """DataTable subclass applying subtle per-section background tints across full row width."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._row_bg: list[str | None] = []
+
+    def _get_row_style(self, row_index: int, base_style: Style) -> Style:
+        style = super()._get_row_style(row_index, base_style)
+        if 0 <= row_index < len(self._row_bg):
+            bg = self._row_bg[row_index]
+            if bg:
+                return style + Style(bgcolor=bg)
+        return style
 
 
 @dataclass(frozen=True)
@@ -102,7 +129,7 @@ class TreeTable(Widget):
         self._visible: list[_Node] = []
 
     def compose(self) -> ComposeResult:
-        yield DataTable(cursor_type='row', zebra_stripes=True)
+        yield _TreeDataTable(cursor_type='row', zebra_stripes=True)
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
@@ -225,6 +252,34 @@ class TreeTable(Widget):
         prefix.append_text(label.copy() if isinstance(label, Text) else Text(str(label)))
         return prefix
 
+    def _row_backgrounds(self) -> list[str | None]:
+        """Assign each expanded depth-1 section its own subtle background palette (header + zebra rows)."""
+        section_index_by_id = {
+            child.entry.id: idx
+            for idx, child in enumerate(self._root.children)
+        }
+        bgs: list[str | None] = []
+        section_row_counters: dict[int, int] = {}
+        for node in self._visible:
+            if node.depth == 0:
+                bgs.append(None)
+                continue
+            top = node
+            while top.parent is not None and top.parent is not self._root:
+                top = top.parent
+            if not top.expanded:
+                bgs.append(None)
+                continue
+            sec_idx = section_index_by_id.get(top.entry.id, 0)
+            header_bg, even_bg, odd_bg = SECTION_PALETTES[sec_idx % len(SECTION_PALETTES)]
+            if node is top or (node.entry.is_container and node.expanded):
+                bgs.append(header_bg)
+            else:
+                pos = section_row_counters.get(sec_idx, 0)
+                section_row_counters[sec_idx] = pos + 1
+                bgs.append(odd_bg if pos % 2 else even_bg)
+        return bgs
+
     def _rebuild(self, *, preferred_id: str | None = None) -> None:
         table = self.query_one(DataTable)
         prev_scroll_x, prev_scroll_y = table.scroll_x, table.scroll_y
@@ -233,6 +288,7 @@ class TreeTable(Widget):
         prev_selected_id = selected.entry.id if selected is not None else None
         selected_id = preferred_id or prev_selected_id
         self._visible = self._visible_nodes()
+        row_bgs = self._row_backgrounds()
         target = 0
         if self._visible:
             target = next(
@@ -246,6 +302,8 @@ class TreeTable(Widget):
 
         def _apply() -> None:
             with table.prevent(DataTable.RowHighlighted):
+                if isinstance(table, _TreeDataTable):
+                    table._row_bg = row_bgs
                 table.clear()
                 for node in self._visible:
                     values: list[Any] = [self._tree_cell(node)]

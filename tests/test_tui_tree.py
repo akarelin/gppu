@@ -158,3 +158,48 @@ def test_tree_table_rebuild_suppresses_spurious_highlights_and_preserves_scroll(
             assert highlights == [], f'spurious highlights during collapse: {highlights}'
 
     asyncio.run(exercise())
+
+
+def test_tree_table_expanded_sections_have_distinct_backgrounds():
+    class _SectionAdapter:
+        def root(self):
+            return TreeEntry(id='root', label='Locations', is_container=True)
+
+        def children(self, entry):
+            if entry.id == 'root':
+                return [
+                    TreeEntry(id='data', label='data', is_container=True),
+                    TreeEntry(id='drive-e', label='E:', is_container=True),
+                    TreeEntry(id='home', label='home', is_container=True),
+                ]
+            return [
+                TreeEntry(id=f'{entry.id}-a', label='a'),
+                TreeEntry(id=f'{entry.id}-b', label='b'),
+            ]
+
+    async def exercise():
+        app = _TableApp(_SectionAdapter())
+        async with app.run_test(size=(80, 24)) as pilot:
+            tree = app.query_one('#tree-table', TreeTable)
+            table = tree.query_one(DataTable)
+
+            # Collapsed sections stay on default background
+            assert table._row_bg == [None, None, None, None]
+
+            tree.expand('data')
+            tree.expand('drive-e')
+            tree.expand('home')
+            await pilot.pause()
+
+            bg_by_id = {
+                node.entry.id: table._row_bg[idx]
+                for idx, node in enumerate(tree._visible)
+            }
+            assert bg_by_id['root'] is None
+            assert bg_by_id['data'] and bg_by_id['drive-e'] and bg_by_id['home']
+            assert len({bg_by_id['data'], bg_by_id['drive-e'], bg_by_id['home']}) == 3
+            assert len({bg_by_id['data-a'], bg_by_id['drive-e-a'], bg_by_id['home-a']}) == 3
+            # Zebra contrast inside an expanded section
+            assert bg_by_id['data-a'] != bg_by_id['data-b']
+
+    asyncio.run(exercise())
