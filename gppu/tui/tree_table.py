@@ -230,25 +230,41 @@ class TreeTable(Widget):
         prev_scroll_x, prev_scroll_y = table.scroll_x, table.scroll_y
         previous_index = table.cursor_row if self._visible else 0
         selected = self._selected_node()
-        selected_id = preferred_id or (selected.entry.id if selected is not None else None)
+        prev_selected_id = selected.entry.id if selected is not None else None
+        selected_id = preferred_id or prev_selected_id
         self._visible = self._visible_nodes()
-        table.clear()
-        for node in self._visible:
-            values: list[Any] = [self._tree_cell(node)]
-            values.extend(node.entry.meta.get(column.key, '') for column in self.columns)
-            table.add_row(*values, key=node.entry.id)
-        if not self._visible:
-            return
-        target = next(
-            (
-                index
-                for index, node in enumerate(self._visible)
-                if node.entry.id == selected_id
-            ),
-            min(previous_index, len(self._visible) - 1),
-        )
-        table.move_cursor(row=target, animate=False, scroll=False)
-        table.scroll_to(prev_scroll_x, prev_scroll_y, animate=False, immediate=True)
+        target = 0
+        if self._visible:
+            target = next(
+                (
+                    index
+                    for index, node in enumerate(self._visible)
+                    if node.entry.id == selected_id
+                ),
+                min(previous_index, len(self._visible) - 1),
+            )
+
+        def _apply() -> None:
+            with table.prevent(DataTable.RowHighlighted):
+                table.clear()
+                for node in self._visible:
+                    values: list[Any] = [self._tree_cell(node)]
+                    values.extend(node.entry.meta.get(column.key, '') for column in self.columns)
+                    table.add_row(*values, key=node.entry.id)
+                if self._visible:
+                    table.move_cursor(row=target, animate=False, scroll=False)
+                    table.scroll_to(prev_scroll_x, prev_scroll_y, animate=False, immediate=True)
+
+        if self.is_mounted:
+            with self.app.batch_update():
+                _apply()
+        else:
+            _apply()
+
+        if self._visible:
+            new_entry = self._visible[target].entry
+            if new_entry.id != prev_selected_id:
+                self.post_message(self.EntryHighlighted(new_entry))
 
     def _selected_node(self) -> _Node | None:
         if not self._visible:

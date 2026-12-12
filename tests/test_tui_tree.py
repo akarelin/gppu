@@ -104,3 +104,57 @@ def test_tree_table_expands_without_empty_rows_and_preserves_selection():
             assert {'root', 'host', 'folder'} <= tree.expanded_ids
 
     asyncio.run(exercise())
+
+
+def test_tree_table_rebuild_suppresses_spurious_highlights_and_preserves_scroll():
+    class _ManyAdapter:
+        def root(self):
+            return TreeEntry(id='root', label='Root', is_container=True)
+
+        def children(self, entry):
+            if entry.id == 'root':
+                return [
+                    TreeEntry(id=f'item-{i}', label=f'Item {i}', is_container=True)
+                    for i in range(60)
+                ]
+            if entry.id.startswith('item-'):
+                return [TreeEntry(id=f'{entry.id}-child-{j}', label=f'Child {j}') for j in range(5)]
+            return []
+
+    highlights: list[str] = []
+
+    class _TrackingApp(_TableApp):
+        def on_tree_table_entry_highlighted(self, event: TreeTable.EntryHighlighted) -> None:
+            highlights.append(event.entry.id)
+
+    async def exercise():
+        app = _TrackingApp(_ManyAdapter())
+        async with app.run_test(size=(80, 20)) as pilot:
+            tree = app.query_one('#tree-table', TreeTable)
+            table = tree.query_one(DataTable)
+            tree.select('item-30')
+            await pilot.pause()
+            table.scroll_to(0, 20, animate=False, immediate=True)
+            await pilot.pause()
+            scroll_before = table.scroll_y
+            highlights.clear()
+
+            tree.expand('item-30')
+            await pilot.pause()
+            assert tree.selected_entry.id == 'item-30'
+            assert table.scroll_y == scroll_before
+            assert highlights == [], f'spurious highlights during expand: {highlights}'
+
+            tree.refresh_entry('item-30')
+            await pilot.pause()
+            assert tree.selected_entry.id == 'item-30'
+            assert table.scroll_y == scroll_before
+            assert highlights == [], f'spurious highlights during refresh: {highlights}'
+
+            tree.collapse('item-30')
+            await pilot.pause()
+            assert tree.selected_entry.id == 'item-30'
+            assert table.scroll_y == scroll_before
+            assert highlights == [], f'spurious highlights during collapse: {highlights}'
+
+    asyncio.run(exercise())
