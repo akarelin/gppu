@@ -705,16 +705,23 @@ def recognize_archive_listing(
             claude_uuid_dirs.add(parts_low[-2])
             claude_comp_hits.append(path)
 
-        # LLM coding sessions
-        if ext == ".jsonl":
+        # LLM coding sessions (including zstd-compressed .jsonl.zst / rotated .jsonl.deleted.*.zst)
+        is_jsonl_like = ext == ".jsonl" or (
+            ext == ".zst" and ".jsonl" in base_low
+        )
+        if is_jsonl_like:
             if any(seg in (".claude", "dotclaude") or _CLAUDE_HOST_DIR_RE.match(seg) for seg in parts_low[:-1]):
                 session_harnesses.setdefault("cc", []).append(path)
-            elif any(seg in (".codex", "dotcodex") or _CODEX_HOST_DIR_RE.match(seg) for seg in parts_low[:-1]) or _ROLLOUT_JSONL_RE.match(base):
+            elif any(seg in (".codex", "dotcodex") or _CODEX_HOST_DIR_RE.match(seg) for seg in parts_low[:-1]) or _ROLLOUT_JSONL_RE.match(base) or base_low.startswith("rollout-"):
                 session_harnesses.setdefault("cx", []).append(path)
             elif any(seg in (".openclaw", "openclaw") for seg in parts_low[:-1]):
                 session_harnesses.setdefault("openclaw", []).append(path)
+            elif any(seg in (".hermes", "hermes") for seg in parts_low[:-1]):
+                session_harnesses.setdefault("hermes", []).append(path)
             elif any(seg in ("dotagy", "antigravity", "antigravity-cli") for seg in parts_low[:-1]):
                 session_harnesses.setdefault("agy", []).append(path)
+            elif "chats" in parts_low[:-1] and base_low.startswith("session-") and ".gemini" in parts_low[:-1]:
+                session_harnesses.setdefault("gemini", []).append(path)
             elif (_UUID_JSONL_RE.match(base) or base_low.startswith("agent-")) and any(
                 seg in ("projects", "sessions") for seg in parts_low[:-1]
             ):
@@ -856,6 +863,15 @@ def recognize_archive_listing(
             matched_signals.insert(0, f"{takeout_root_prefix}/archive_browser.html")
             if not matched_prods:
                 matched_prods.append("archive_browser")
+        # Also detect depth-2 `Takeout/My Activity/Gemini Apps/` inside My Activity
+        gemini_activity_hits = [
+            f for f in files
+            if f.casefold().startswith(f"{takeout_root_prefix}/my activity/gemini apps/")
+        ]
+        if gemini_activity_hits:
+            matched_prods.append("Gemini Apps")
+            takeout_categories.add("llm_sessions")
+            matched_signals.append(gemini_activity_hits[0])
         if matched_prods or has_browser_html:
             dedup_prods = tuple(dict.fromkeys(matched_prods))
             takeout_products = dedup_prods

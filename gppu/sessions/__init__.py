@@ -9,7 +9,7 @@ Submodules:
 - `gppu.sessions.clean`: pure offline local session scanner, classifier, duplicate merger, and mover (zero API/DB deps).
 """
 
-from . import archives, clean, manager, registry, repro
+from . import archives, clean, manager, register, registry, repro
 from .clean import (
     CleanConfig,
     ScanCache,
@@ -73,6 +73,16 @@ from .registry import (
     strip_nul,
     valid_session_time,
 )
+from .register import (
+    collect_archive_uid_copies,
+    collect_export_json_bytes,
+    collect_gemini_takeout_bytes,
+    collect_hermes_sqlite_copies,
+    collect_local_root_copies,
+    collect_openclaw_sqlite_copies,
+    register_d26_fs_archives_uids,
+    register_session_copies_to_d26,
+)
 from .repro import (
     CATEGORIES,
     DEFAULT_MIN_AGE_MINUTES,
@@ -115,8 +125,18 @@ __all__ = [
     "archives",
     "clean",
     "manager",
+    "register",
     "registry",
     "repro",
+    # register
+    "collect_archive_uid_copies",
+    "collect_export_json_bytes",
+    "collect_gemini_takeout_bytes",
+    "collect_hermes_sqlite_copies",
+    "collect_local_root_copies",
+    "collect_openclaw_sqlite_copies",
+    "register_d26_fs_archives_uids",
+    "register_session_copies_to_d26",
     # clean
     "CleanConfig",
     "ScanCache",

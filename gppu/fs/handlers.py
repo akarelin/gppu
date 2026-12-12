@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import csv
 import fnmatch
+import gzip
 import html
 import json
 import os
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
+from compression import zstd
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -779,11 +781,40 @@ class SessionHandler(FileHandler):
         """Every message object of a session file, in file order; a blank, truncated or non-object line is skipped."""
         return cls._messages(Path(path).absolute())
 
+    @staticmethod
+    def _is_compressed_jsonl(path: Path) -> str | None:
+        low = path.name.casefold()
+        if low.endswith(".zst"):
+            return "zst"
+        if low.endswith(".gz"):
+            return "gz"
+        return None
+
+    @classmethod
+    def open_binary(cls, path: Path) -> BinaryIO:
+        """Open a plain, zstd-compressed (`.jsonl.zst`), or gzip-compressed JSONL file for binary line reading."""
+        comp = cls._is_compressed_jsonl(path)
+        if comp == "zst":
+            return zstd.open(path, "rb")
+        if comp == "gz":
+            return gzip.open(path, "rb")
+        return path.open("rb")
+
+    @classmethod
+    def open_text(cls, path: Path):
+        """Open a plain, zstd-compressed (`.jsonl.zst`), or gzip-compressed JSONL file for UTF-8 line reading."""
+        comp = cls._is_compressed_jsonl(path)
+        if comp == "zst":
+            return zstd.open(path, "rt", encoding="utf-8", errors="replace")
+        if comp == "gz":
+            return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+        return path.open("r", encoding="utf-8", errors="replace")
+
     @classmethod
     def sniff(cls, path: str | Path) -> Harness | None:
         """Identify a JSONL session file's harness from its first SNIFF valid JSON object lines without reading the whole file."""
         sample: list[Mapping[str, Any]] = []
-        with Path(path).absolute().open("r", encoding="utf-8", errors="replace") as stream:
+        with cls.open_text(Path(path).absolute()) as stream:
             for line in stream:
                 if not line.strip():
                     continue
@@ -806,10 +837,14 @@ class SessionHandler(FileHandler):
         """
         if offset_bytes < 0:
             raise ValueError(f"offset_bytes must be non-negative, got {offset_bytes!r}")
+        fp = Path(path).absolute()
+        comp = cls._is_compressed_jsonl(fp)
         lines: list[dict[str, Any]] = []
         at = int(offset_bytes)
-        with Path(path).absolute().open("rb") as stream:
+        with cls.open_binary(fp) as stream:
             if at:
+                if comp is not None:
+                    raise ValueError(f"offset_bytes={at} is not supported for compressed session file {fp}")
                 stream.seek(at)
             for raw in stream:
                 has_nl = raw.endswith(b"\n")
@@ -1350,13 +1385,13 @@ class SessionHandler(FileHandler):
             if item is not None
         )
 
-    @staticmethod
-    def _messages(path: Path) -> tuple[Mapping[str, Any], ...]:
+    @classmethod
+    def _messages(cls, path: Path) -> tuple[Mapping[str, Any], ...]:
         """Read valid JSON objects from a JSONL session file."""
 
         # ^^ a writer crash or interrupted flush can leave one line truncated mid-message; skip that line rather than losing every message in the file over it.
         messages: list[Mapping[str, Any]] = []
-        with path.open("r", encoding="utf-8") as stream:
+        with cls.open_text(path) as stream:
             for line in stream:
                 if not line.strip():
                     continue
@@ -1375,7 +1410,7 @@ class SessionHandler(FileHandler):
         """A session file as parse reads it, a line at a time: its harness, told by its first SNIFF messages, and its messages
         as _messages reads them, a Claude Code or a Codex message keeping only what parse reads of it (KEPT)."""
         messages, harness, kept = [], None, None
-        with path.open("r", encoding="utf-8") as stream:
+        with cls.open_text(path) as stream:
             for line in stream:
                 if not line.strip():
                     continue
@@ -1805,8 +1840,18 @@ _NON_EMAIL_MSG_DIRS_FOLD = frozenset(
 )
 _LOCALE_MSG_STEM_RE = re.compile(r"^[a-z]{2,3}(?:_[a-z]{2,4})?$", re.I)
 _NON_SESSION_JSONL_NAMES_FOLD = frozenset(
-    {"history.jsonl", "journal.jsonl", "tool-history.jsonl", "relations.jsonl", "metrics.jsonl", "events.jsonl", "test-data.jsonl"}
+    {
+        "history.jsonl",
+        "journal.jsonl",
+        "tool-history.jsonl",
+        "relations.jsonl",
+        "metrics.jsonl",
+        "events.jsonl",
+        "test-data.jsonl",
+        "tokensgenerated.jsonl",
+    }
 )
+_DATED_CONVERSATIONS_RE = re.compile(r"^(?:\d{6,8}[ _-]+)?conversations(?:-\d+)?\.json$", re.I)
 _NON_SESSION_JSONL_DIRS_FOLD = frozenset(
     {"telegram", "whatsapp", "imessage", "sms", "_communication", "communication", "chat_exports"}
 )
@@ -1854,9 +1899,17 @@ def is_non_email_msg(parts: Sequence[str], name: str) -> bool:
     return False
 
 
-def is_non_session_jsonl(parts: Sequence[str], name: str) -> bool:
-    """Whether a `.jsonl` file is a non-session log/history/chat-export file rather than an AI coding session transcript."""
+def is_session_jsonl_name(name: str) -> bool:
+    """Whether a filename is a plain or compressed (`.jsonl.zst` / rotated `.jsonl.deleted.*.zst`) JSONL file."""
     low = str(name or "").casefold()
+    return low.endswith(".jsonl") or (low.endswith(".zst") and ".jsonl" in low)
+
+
+def is_non_session_jsonl(parts: Sequence[str], name: str) -> bool:
+    """Whether a `.jsonl` (or `.jsonl.zst`) file is a non-session log/history/chat-export file rather than an AI coding session transcript."""
+    low = str(name or "").casefold()
+    if low.endswith(".zst") and ".jsonl" in low:
+        low = low[: low.index(".jsonl") + 6]
     if not low.endswith(".jsonl"):
         return False
     if low in _NON_SESSION_JSONL_NAMES_FOLD:
@@ -1939,9 +1992,11 @@ def probe_path(path: str | Path) -> dict:
       if stat.st_size:
         suf = path.suffix.casefold()
         handler = next((h for name, h in _CONFIG["named_handlers"].items() if path.match(name)), None)
+        if handler is None and _DATED_CONVERSATIONS_RE.match(path.name):
+          handler = "ExportHandler"
         if handler is None:
-          if suf == ".jsonl" and is_non_session_jsonl(path.parts, path.name):
-            handler = "FileHandler"
+          if is_session_jsonl_name(path.name):
+            handler = "FileHandler" if is_non_session_jsonl(path.parts, path.name) else "SessionHandler"
           elif suf == ".msg" and is_non_email_msg(path.parts, path.name):
             handler = "FileHandler"
           else:
@@ -2035,10 +2090,12 @@ def probe_name(
                 (h for pat, h in cfg["named_handlers"].items() if fnmatch.fnmatch(low_name, pat.casefold())),
                 None,
             )
+            if matched is None and _DATED_CONVERSATIONS_RE.match(entry_name):
+                matched = "ExportHandler"
             if matched is not None:
                 handler_name = matched
-            elif suffix == ".jsonl" and is_non_session_jsonl(parts, entry_name):
-                handler_name = "FileHandler"
+            elif is_session_jsonl_name(entry_name):
+                handler_name = "FileHandler" if is_non_session_jsonl(parts, entry_name) else "SessionHandler"
             elif suffix == ".msg" and is_non_email_msg(parts, entry_name):
                 handler_name = "FileHandler"
             else:

@@ -949,7 +949,7 @@ def parse_session_file(
             if sniffed_harness in SessionHandler.KEPT
             else None
         )
-        with fp.open("rb") as stream:
+        with SessionHandler.open_binary(fp) as stream:
             for raw in stream:
                 has_nl = raw.endswith(b"\n")
                 stripped = raw.strip()

@@ -51,9 +51,16 @@ from .registry import (
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 AGENT_STEM_RE = re.compile(r"^agent-([0-9a-z_-]+)$", re.I)
 HERMES_SESSION_RE = re.compile(r"^(session_[0-9a-z_-]+)\.json$", re.I)
-EXPORT_JSON_RE = re.compile(r"^conversations(?:-\d+)?\.json$", re.I)
-CHATGPT_EXPORT_ZIP_RE = re.compile(r"[0-9a-f]{32,64}-\d{4}-\d{2}-\d{2}-.*\.zip$", re.I)
-CLAUDE_EXPORT_ZIP_RE = re.compile(r"data-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}.*\.zip$", re.I)
+EXPORT_JSON_RE = re.compile(r"^(?:\d{6,8}[ _-]+)?conversations(?:-\d+)?\.json$", re.I)
+CHATGPT_EXPORT_ZIP_RE = re.compile(
+    r"(?:[0-9a-f]{32,64}-\d{4}-\d{2}-\d{2}-.*|conversations__[0-9a-f]{32,64}-chatgpt-.*)\.zip$",
+    re.I,
+)
+CLAUDE_EXPORT_ZIP_RE = re.compile(
+    r"data-(?:\d{4}-\d{2}-\d{2}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}).*\.zip$",
+    re.I,
+)
+TAKEOUT_GEMINI_RE = re.compile(r"(?:^|/)my activity/gemini apps/myactivity\.(?:json|html)$", re.I)
 
 EXCLUDED_MEMBER_DIRS: frozenset[str] = frozenset({
     "node_modules",
@@ -236,7 +243,17 @@ def _infer_harness_from_member_path(norm_path: str, archive_hint: str = "") -> s
 
 def _extract_uid_hint(norm_path: str, member_kind: str) -> str | None:
     base = posixpath.basename(norm_path)
-    stem = base[:-6] if base.lower().endswith(".jsonl") else (base[:-5] if base.lower().endswith(".json") else base)
+    low_base = base.lower()
+    if low_base.endswith(".jsonl.zst"):
+        stem = base[:-10]
+    elif low_base.endswith(".zst") and ".jsonl" in low_base:
+        stem = base[: low_base.index(".jsonl")]
+    elif low_base.endswith(".jsonl"):
+        stem = base[:-6]
+    elif low_base.endswith(".json"):
+        stem = base[:-5]
+    else:
+        stem = base
     if member_kind == "export_json":
         return None
     if member_kind == "hermes_json":
@@ -285,8 +302,14 @@ def classify_archive_member(
         harness_hint = _infer_harness_from_member_path(norm, archive_name)
         return ("export_json", harness_hint, None)
 
-    if base_low.endswith(".jsonl"):
-        if base_low.startswith(("mcp_", "stats", "telemetry", "metrics", "audit", "debug")):
+    if TAKEOUT_GEMINI_RE.search(norm):
+        return ("gemini_takeout", "gemini", None)
+
+    is_jsonl_member = base_low.endswith(".jsonl") or (
+        base_low.endswith(".zst") and ".jsonl" in base_low
+    )
+    if is_jsonl_member:
+        if base_low.startswith(("mcp_", "stats", "telemetry", "metrics", "audit", "debug", "tokensgenerated")):
             return None
         harness_hint = _infer_harness_from_member_path(norm, archive_name)
         uid_hint = _extract_uid_hint(norm, "jsonl")
@@ -320,7 +343,7 @@ def _classify_archive_kind(
     low = archive_name.lower()
     kinds = {m.member_kind for m in members}
     harnesses = {m.harness_hint for m in members if m.harness_hint}
-    if "export_json" in kinds and len(members) <= 20:
+    if "export_json" in kinds and (kinds == {"export_json"} or len(members) <= 200):
         if "claude_ai" in harnesses or CLAUDE_EXPORT_ZIP_RE.search(low) or "claude" in low:
             return "claude_export"
         if "chatgpt" in harnesses or CHATGPT_EXPORT_ZIP_RE.search(low) or "chatgpt" in low or "openai" in low:
@@ -934,7 +957,11 @@ def discover_fileindexer_archive_candidates(
                     SELECT uri, file_size, filesystem_modified_at
                     FROM public.file_indexer_file_uris
                     WHERE lower(uri) ~ '\\.(zip|rar|tar|tgz|tar\\.gz|tar\\.bz2|tar\\.xz)$'
-                      AND lower(uri) ~ '(claude|codex|chatgpt|openai|anthropic|gemini|openclaw|hermes|antigravity|llm|session|prsvtr|preserv|takeout|dotclaude|dotcodex|sd\\.agents|jsonl)'
+                      AND (
+                          lower(uri) ~ '(claude|codex|chatgpt|openai|anthropic|gemini|openclaw|hermes|antigravity|llm|session|prsvtr|preserv|takeout|dotclaude|dotcodex|sd\\.agents|jsonl)'
+                          OR lower(uri) ~ '[0-9a-f]{32,64}-20[0-9]{2}-[0-9]{2}-[0-9]{2}-'
+                          OR lower(uri) ~ 'data-(20[0-9]{2}-[0-9]{2}-[0-9]{2}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+                      )
                     """
                 )
                 for uri, fsize, fmtime in fcur.fetchall():
@@ -958,7 +985,11 @@ def discover_fileindexer_archive_candidates(
                       AND (
                           (
                               lower(coalesce(extension, '')) IN ('zip', 'rar', 'tar', 'tgz', 'gz', 'bz2', 'xz')
-                              AND lower(uri) ~ '(claude|codex|chatgpt|openai|anthropic|gemini|openclaw|hermes|antigravity|llm|session|prsvtr|preserv|takeout|dotclaude|dotcodex|sd\\.agents|jsonl)'
+                              AND (
+                                  lower(uri) ~ '(claude|codex|chatgpt|openai|anthropic|gemini|openclaw|hermes|antigravity|llm|session|prsvtr|preserv|takeout|dotclaude|dotcodex|sd\\.agents|jsonl)'
+                                  OR lower(uri) ~ '[0-9a-f]{32,64}-20[0-9]{2}-[0-9]{2}-[0-9]{2}-'
+                                  OR lower(uri) ~ 'data-(20[0-9]{2}-[0-9]{2}-[0-9]{2}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+                              )
                           )
                           OR metadata->'file_indexer'->'record'->'data'->'external_data'->>'kind' IN ('llm_log_archive', 'session_archive')
                       )
