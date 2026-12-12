@@ -1220,3 +1220,25 @@ def test_probe_avoids_false_positive_sessions_emails_and_partitioned_roots(tmp_p
     (vault / '.obsidian').mkdir(parents=True)
     (vault / 'Projects').mkdir()
     assert probe(vault / 'Projects').type == 'folder'
+
+
+def test_sqlite_and_lrcat_wal_shm_journal_files_are_ignored(tmp_path):
+    """SQLite / Lightroom transient `-shm`, `-wal`, and `-journal` lock files must be ignored."""
+    for fname in (
+        'TextLake.sqlite-shm',
+        'TextLake.sqlite-wal',
+        'TextLake.sqlite-journal',
+        'cache.db-wal',
+        'cache.db-shm',
+        'Catalog.lrcat-wal',
+    ):
+        p = tmp_path / fname
+        p.write_bytes(b'\x00' * 32)
+        assert handlers_module.is_ignored_file(fname) is True
+        assert probe(p).type == 'ignored'
+        assert handlers_module.probe_name(fname, False, 32).type == 'ignored'
+
+    real_db = tmp_path / 'TextLake.sqlite'
+    real_db.write_bytes(b'SQLite format 3\x00' + b'\x00' * 100)
+    assert handlers_module.is_ignored_file('TextLake.sqlite') is False
+    assert probe(real_db).type == 'sqlite'

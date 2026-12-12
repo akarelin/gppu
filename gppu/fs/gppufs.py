@@ -1514,11 +1514,17 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     return self._stored(key)
 
   def _misread(self, key: str, entry: dict, stored: tuple[dict, list[dict] | None] | None) -> bool:
-    """Whether the index holds a folder on this host as read by another handler than the one probe gives it now, as a
-    folder stored before its handler was added is: probe tells a folder's handler by its path, nothing read."""
-    if entry['type'] != 'directory' or not isinstance(self.fs, LocalFileSystem):
+    """Whether the index holds an entry on this host under an older handler than probe gives it now: folders are probed
+    by path; files previously stored as plain 'file' are re-probed when a specific handler now matches their name."""
+    if not isinstance(self.fs, LocalFileSystem) or stored is None:
       return False
-    return stored is not None and (stored[0]['gppu'].get('record') or {}).get('type') != handlers.probe(Path(self._path(key))).type
+    rec_type = (stored[0]['gppu'].get('record') or {}).get('type')
+    if entry['type'] == 'directory':
+      return rec_type != handlers.probe(Path(self._path(key))).type
+    if rec_type in (None, '', 'file'):
+      parts = PurePosixPath(key).parts
+      return handlers.probe_name(parts[-1], False, entry.get('size'), parent_parts=parts[:-1]).type not in ('file', 'ignored')
+    return False
 
   def _forget(self, key: str) -> None:
     """Drop one stored entry so it is identified again on this listing."""
@@ -1541,7 +1547,9 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         continue
       child_key = self._key(name)
       stored = held.get(child_key)
-      if stored is not None and stored[0]['type'] != 'directory' and 'ignored' in stored[0]['gppu']['handlers']:
+      if stored is not None and stored[0]['type'] != 'directory' and (
+        'ignored' in stored[0]['gppu']['handlers'] or handlers.is_ignored_file(PurePosixPath(name).name)
+      ):
         self._forget(child_key)   # .. an ignored file an earlier listing indexed
         continue
       if child_key in known and self._misread(child_key, entry, stored):
@@ -1580,8 +1588,10 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       if database is None:
         return
       held = [path for (path,) in database.execute(
-        "SELECT path FROM gppufs_entries WHERE path != '.' AND substr(path, 1, ?) = ? AND instr(substr(path, ?), '/') = 0",
-        (len(prefix), prefix, len(prefix) + 1)).fetchall()]
+        "SELECT DISTINCT CASE WHEN instr(substr(path, ?), '/') = 0 THEN path "
+        "ELSE ? || substr(substr(path, ?), 1, instr(substr(path, ?), '/') - 1) END "
+        "FROM gppufs_entries WHERE path != '.' AND substr(path, 1, ?) = ?",
+        (len(prefix) + 1, prefix, len(prefix) + 1, len(prefix) + 1, len(prefix), prefix)).fetchall()]
     if gone := [path for path in held if path not in now]:
       with self._database(owner, write=True) as database:
         database.executemany('DELETE FROM gppufs_entries WHERE path=? OR substr(path, 1, ?)=?',

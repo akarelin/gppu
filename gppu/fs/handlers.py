@@ -1774,6 +1774,10 @@ _PROBE_CONFIG = {
     ".tmp", ".temp", ".bak", ".backup", ".swp", ".swo", ".swn", ".orig", ".old",
     ".part", ".crdownload", ".partial", ".dmp", ".log1", ".log2", ".blf",
     ".regtrans-ms", ".sys", ".pyc", ".pyo", ".lck", ".lock", ".pid",
+    ".sqlite-shm", ".sqlite-wal", ".sqlite-journal",
+    ".sqlite3-shm", ".sqlite3-wal", ".sqlite3-journal",
+    ".db-shm", ".db-wal", ".db-journal",
+    ".lrcat-shm", ".lrcat-wal", ".lrcat-journal",
   ),
   "ignored_prefixes": ("~$", ".~"),
   "ignored_names": (

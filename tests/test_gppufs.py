@@ -1393,3 +1393,60 @@ def test_index_archive_cancel_or_error_preserves_existing_recognition(tmp_path):
   assert after is not None and after[1] is not None
   assert after[0]['gppu']['archive_content']['primary_kind'] == 'google_takeout'
   assert fs.stored(arc / 'Takeout' / 'Voice' / 'Calls' / 'c1.html') is not None
+
+
+def test_drop_gone_prunes_orphaned_descendants_and_reconcile_forgets_ignored_files(tmp_path):
+  """`_drop_gone()` must drop orphaned descendant subtrees even when the deleted top folder row is already missing,
+  and `_reconcile()` must forget newly-ignored files (like `.sqlite-shm`/`pagefile.sys`) and upgrade stale plain
+  `file` entries when a specific handler (like `sqlite`) now matches."""
+  import json
+  import sqlite3
+
+  root = tmp_path / 'drive'
+  root.mkdir()
+  (root / 'keep').mkdir()
+  (root / 'keep' / 'note.md').write_text('# hi\n', encoding='utf-8')
+  (root / 'TextLake.sqlite').write_bytes(b'SQLite format 3\x00' + b'\x00' * 100)
+  (root / 'TextLake.sqlite-shm').write_bytes(b'\x00' * 64)
+  (root / 'pagefile.sys').write_bytes(b'\x00' * 64)
+
+  fs = anew()
+  fs.split(root)
+  fs.ls(root)
+  fs.ls(root / 'keep')
+
+  # Inject orphaned descendant rows (top folder 'ghost' already absent!), plus stale legacy 'file' rows
+  # for 'TextLake.sqlite-shm', 'pagefile.sys', and 'TextLake.sqlite'.
+  from contextlib import closing
+  db_path = root / f'.{root.name}.gppufs.sqlite'
+  with closing(sqlite3.connect(db_path)) as con:
+    ghost_meta = json.dumps({'name': 'ghost/sub/leaf.txt', 'type': 'file', 'size': 10, 'gppu': {'handlers': ['file'], 'name': 'leaf.txt'}})
+    stale_shm = json.dumps({'name': 'TextLake.sqlite-shm', 'type': 'file', 'size': 64, 'gppu': {'handlers': ['file'], 'record': {'type': 'file'}, 'name': 'TextLake.sqlite-shm'}})
+    stale_sys = json.dumps({'name': 'pagefile.sys', 'type': 'file', 'size': 64, 'gppu': {'handlers': ['file'], 'record': {'type': 'file'}, 'name': 'pagefile.sys'}})
+    stale_db = json.dumps({'name': 'TextLake.sqlite', 'type': 'file', 'size': 116, 'gppu': {'handlers': ['file'], 'record': {'type': 'file'}, 'name': 'TextLake.sqlite'}})
+    con.execute("INSERT INTO gppufs_entries VALUES ('ghost/sub/leaf.txt', ?, NULL)", (ghost_meta,))
+    con.execute("INSERT OR REPLACE INTO gppufs_entries VALUES ('TextLake.sqlite-shm', ?, NULL)", (stale_shm,))
+    con.execute("INSERT OR REPLACE INTO gppufs_entries VALUES ('pagefile.sys', ?, NULL)", (stale_sys,))
+    con.execute("INSERT OR REPLACE INTO gppufs_entries VALUES ('TextLake.sqlite', ?, NULL)", (stale_db,))
+    children = json.loads(con.execute("SELECT children FROM gppufs_entries WHERE path='.'").fetchone()[0])
+    children.extend([
+      {'path': 'TextLake.sqlite-shm', 'type': 'file', 'ino': None},
+      {'path': 'pagefile.sys', 'type': 'file', 'ino': None},
+    ])
+    con.execute("UPDATE gppufs_entries SET children=? WHERE path='.'", (json.dumps(children),))
+    con.commit()
+
+  rows = fs.ls(root)
+  names = {r['gppu']['name'] for r in rows}
+  assert 'keep' in names and 'TextLake.sqlite' in names
+  assert 'TextLake.sqlite-shm' not in names
+  assert 'pagefile.sys' not in names
+
+  with closing(sqlite3.connect(db_path)) as con:
+    stored_paths = {p for (p,) in con.execute('SELECT path FROM gppufs_entries').fetchall()}
+    assert 'ghost/sub/leaf.txt' not in stored_paths
+    assert 'TextLake.sqlite-shm' not in stored_paths
+    assert 'pagefile.sys' not in stored_paths
+    assert 'keep/note.md' in stored_paths
+    db_meta = json.loads(con.execute("SELECT metadata FROM gppufs_entries WHERE path='TextLake.sqlite'").fetchone()[0])
+    assert (db_meta['gppu'].get('record') or {}).get('type') == 'sqlite'
