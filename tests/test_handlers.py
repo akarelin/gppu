@@ -1242,3 +1242,21 @@ def test_sqlite_and_lrcat_wal_shm_journal_files_are_ignored(tmp_path):
     real_db.write_bytes(b'SQLite format 3\x00' + b'\x00' * 100)
     assert handlers_module.is_ignored_file('TextLake.sqlite') is False
     assert probe(real_db).type == 'sqlite'
+
+
+def test_synology_recycle_and_snapshot_folders_ignored_and_named_duration_never_overflows(tmp_path):
+    """Synology `#recycle`, `#snapshot`, `@eaDir`, `@tmp` folders are ignored by default, and filenames like
+    `(20260303 Design ...)` must not overflow `Handler.named()`."""
+    for dname in ('#recycle', '#snapshot', '@eaDir', '@tmp'):
+        d = tmp_path / dname
+        d.mkdir()
+        assert handlers_module.is_ignored_folder(dname) is True
+        assert probe(d).type == 'ignored'
+        assert handlers_module.probe_name(dname, True).type == 'ignored'
+
+    sonix = '260304.072326 - Hooray! Your transcript is ready (20260303 Design Dev Ai - 2026 03 03 19 56 MSK - Recording.mp4) - Sonix.md'
+    span = handlers_module.Handler.named(sonix)
+    assert span is not None and span.start == span.end
+    huge = '260304.072326 (~999999999d).md'
+    span2 = handlers_module.Handler.named(huge)
+    assert span2 is not None and span2.start == span2.end

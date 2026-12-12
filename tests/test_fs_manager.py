@@ -206,9 +206,15 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
             dev_loc = next((r for r in host_roots if r.get("canonical") == "file://alex-pc/D:/Dev"), None)
 
         cat_roots = cli.file_indexer_children(view="catalog")
-        assert len(cat_roots) >= 3
+        assert [r["id"] for r in cat_roots] == ["group:workstations", "group:servers", "group:clouds"]
+        assert all(r["type"] == "group" for r in cat_roots)
+        ws_roots = cli.file_indexer_children(location="group:workstations")
+        srv_roots = cli.file_indexer_children(location="group:servers")
+        cld_roots = cli.file_indexer_children(location="group:clouds")
+        assert any(r.get("canonical") == "smb://s1.karel.in" for r in srv_roots)
+        assert any(str(r.get("canonical") or "").startswith("m365://") for r in cld_roots)
         # Catalog root rolls up descendant locations' indexed file totals without inventing a fake root_folder
-        alex_pc_root = next((r for r in cat_roots if r.get("canonical") == "file://alex-pc"), None)
+        alex_pc_root = next((r for r in ws_roots if r.get("canonical") == "file://alex-pc"), None)
         if alex_pc_root is not None:
             assert alex_pc_root["summary"]["is_indexed"] is True
             assert alex_pc_root["summary"]["file_count"] > 100
@@ -290,3 +296,38 @@ def test_fileindexer_api_and_client_over_live_d26() -> None:
         assert tc.get(f"/api/fs/indexer/location/{uuid.uuid4()}").status_code == 404
         assert tc.get("/api/fs/indexer/folder", params={"id": str(uuid.uuid4())}).status_code == 404
         assert tc.get("/api/fs/indexer/children", params={"location": str(uuid.uuid4())}).status_code == 404
+
+
+def test_location_category_separates_workstations_servers_and_clouds() -> None:
+    from gppu.fs.manager import location_category
+
+    assert location_category({"uri": "file://alex-pc", "kind": "host"}) == "workstation"
+    assert location_category({"uri": "lrc://alex-pc/Catalog", "kind": "lightroom_catalog"}) == "workstation"
+    assert location_category({"uri": "smb://s1.karel.in", "kind": "host"}) == "server"
+    assert location_category({"uri": "openviking://karelin", "kind": "openviking"}) == "server"
+    assert location_category({"uri": "m365://karelin", "kind": "m365_tenant"}) == "cloud"
+    assert location_category({"uri": "git://github.com/akarelin", "kind": "git"}) == "cloud"
+    assert location_category({"uri": "gd://karelin", "kind": "google_drive"}) == "cloud"
+    assert location_category({"uri": "s3://alex-archive-bucket", "kind": "s3_bucket"}) == "cloud"
+    assert location_category({"uri": "azure://alexstorage/backups", "kind": "azure_bucket"}) == "cloud"
+
+
+def test_manual_folder_ignore_toggle_and_list_roundtrip() -> None:
+    import psycopg
+    from psycopg.rows import dict_row
+    from gppu.fs.manager import list_ignored_uris, set_folder_ignored
+
+    dsn = _d26_dsn()
+    tok = uuid.uuid4().hex[:8]
+    test_uri = f"smb://s1.karel.in/homes/_pytest_ignore_{tok}"
+    with psycopg.connect(dsn, row_factory=dict_row, autocommit=False) as con:
+        try:
+            r1 = set_folder_ignored(con, uri=test_uri, ignored=True, name=f"_pytest_ignore_{tok}")
+            assert r1["ok"] is True and r1["ignored"] is True and r1["uri"] == test_uri
+            assert test_uri in list_ignored_uris(con)
+
+            r2 = set_folder_ignored(con, uri=test_uri, ignored=False)
+            assert r2["ok"] is True and r2["ignored"] is False
+            assert test_uri not in list_ignored_uris(con)
+        finally:
+            con.rollback()

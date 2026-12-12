@@ -12,6 +12,7 @@ All DB helpers accept any DB-API 2.0 connection (`psycopg` or `psycopg2`) and ne
 
 from __future__ import annotations
 
+import json
 import socket
 import uuid
 from collections import defaultdict
@@ -22,7 +23,8 @@ from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from ..core import INACTIVE, OUT_OF_SIGHT
+from ..core import INACTIVE, OUT_OF_SIGHT, Shard, ShardUUID
+from .handlers import is_ignored_folder
 
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
@@ -30,6 +32,20 @@ DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
 FOLDER_TYPES: tuple[str, ...] = ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
+CATALOG_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("workstation", "group:workstations", "Workstations"),
+    ("server", "group:servers", "Servers"),
+    ("cloud", "group:clouds", "Clouds"),
+)
+CATALOG_GROUP_BY_ID: dict[str, tuple[str, str]] = {gid: (cat, label) for cat, gid, label in CATALOG_GROUPS}
+_CLOUD_SCHEMES: frozenset[str] = frozenset({
+    "m365", "git", "github", "gd", "gdrive", "google",
+    "s3", "aws", "az", "azure", "abfs", "abfss", "wasbs",
+    "dropbox", "icloud", "gs", "gcs", "box", "b2", "onedrive", "sharepoint",
+})
+_SERVER_SCHEMES: frozenset[str] = frozenset({
+    "smb", "nfs", "sftp", "ssh", "ftp", "openviking", "viking",
+})
 _PLACEHOLDER_DATES: frozenset[tuple[int, int, int]] = frozenset({
     (1601, 1, 1),
     (1904, 1, 1),
@@ -187,9 +203,40 @@ def _sync_provider_for(target_uri: str | None, link_kind: str | None) -> str:
         return "Synology Drive"
     if low.startswith("obsidian://") or lk == "obsidian_vault":
         return "Obsidian"
-    if low.startswith("google://") or lk == "google_drive":
+    if low.startswith(("google://", "gd://", "gdrive://")) or lk == "google_drive":
         return "Google Drive"
+    if low.startswith(("git://", "github://")) or lk in ("git", "github"):
+        return "Git"
+    if low.startswith(("s3://", "aws://")) or lk in ("s3", "aws_s3", "s3_bucket"):
+        return "AWS S3"
+    if low.startswith(("az://", "azure://", "abfs://", "abfss://", "wasbs://")) or lk in ("azure", "azure_blob", "azure_bucket"):
+        return "Azure"
     return str(link_kind or "Cloud")
+
+
+def location_category(row: Mapping[str, Any]) -> str:
+    """Classify a top-level Location into `'workstation'`, `'server'`, or `'cloud'`."""
+    uri = str(row.get("uri") or row.get("canonical") or (row.get("meta") or {}).get("uri") or "").strip()
+    scheme = urlsplit(uri).scheme.casefold() if uri else ""
+    kind = str(row.get("kind") or "").strip().casefold()
+    data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+    service = str(data.get("service") or "").strip().casefold()
+
+    if (
+        scheme in _CLOUD_SCHEMES
+        or kind.startswith(("m365_", "git", "github", "google_drive", "s3", "aws_", "azure_", "cloud_"))
+        or kind in ("gd", "gdrive", "onedrive", "sharepoint", "s3_bucket", "azure_bucket", "azure_blob")
+        or service in ("m365", "google_drive", "github", "git", "aws_s3", "s3", "azure_blob", "azure_bucket", "azure", "onedrive", "sharepoint")
+    ):
+        return "cloud"
+    if (
+        scheme in _SERVER_SCHEMES
+        or kind.startswith(("smb_", "synology_", "openviking"))
+        or kind in ("nas", "server")
+        or service in ("synology_drive", "synology_drivesync", "smb", "openviking")
+    ):
+        return "server"
+    return "workstation"
 
 
 def _load_synced_links(con: Any) -> dict[str, dict[str, Any]]:
@@ -307,6 +354,7 @@ def list_fs_locations(con: Any) -> dict[str, Any]:
             "status": str(r.get("status") or "active"),
             "flags": int(r.get("flags") or 0),
             "title": str(r.get("title") or lid),
+            "location_category": location_category(r),
             "data": dict(r.get("data") or {}),
             "meta": meta,
             "created": _iso_or_none(r.get("created")),
@@ -470,6 +518,7 @@ def _subtree_location_aggs(
             JOIN folder_map fm ON f.parent_id = fm.node_id
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
               AND f.status IS DISTINCT FROM 'rejected'
               AND (coalesce(f.flags, 0) & %s) = 0
         )
@@ -496,6 +545,7 @@ def _subtree_location_aggs(
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
         WHERE f.status IS DISTINCT FROM 'rejected'
           AND (coalesce(f.flags, 0) & %s) = 0
+          AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY fm.loc_id
         """,
         (
@@ -578,12 +628,14 @@ def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[
             WHERE id = ANY(%s::uuid[])
               AND status IS DISTINCT FROM 'rejected'
               AND (coalesce(flags, 0) & %s) = 0
+              AND NOT coalesce((data->>'manual_ignore')::boolean, false)
             UNION ALL
             SELECT f.id AS node_id, fm.root_id, fm.depth + 1
             FROM ONLY fs.files f
             JOIN folder_map fm ON f.parent_id = fm.node_id
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
               AND f.status IS DISTINCT FROM 'rejected'
               AND (coalesce(f.flags, 0) & %s) = 0
         )
@@ -613,6 +665,7 @@ def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
         WHERE f.status IS DISTINCT FROM 'rejected'
           AND (coalesce(f.flags, 0) & %s) = 0
+          AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY fm.root_id
         """,
         (
@@ -698,7 +751,9 @@ def _location_entry_dict(
         "uid": lid,
         "type": "location",
         "location_kind": str(row.get("kind") or ""),
+        "location_category": location_category(row),
         "special_kind": special_kind,
+        "manual_ignore": bool(data.get("manual_ignore")),
         "is_cloud_synced": bool(sync_provider and sync_provider.casefold() != "obsidian"),
         "sync_provider": sync_provider,
         "synced_to": sync_payload,
@@ -785,6 +840,30 @@ def _file_row_to_entry(
             gppu_meta[extra_key] = data[extra_key]
 
     if is_folder:
+        manual_ignored = bool(data.get("manual_ignore")) or bool(data.get("ignored"))
+        auto_ignored = is_ignored_folder(name)
+        if manual_ignored or auto_ignored:
+            gppu_meta["type"] = "ignored"
+            if manual_ignored:
+                gppu_meta["manual_ignore"] = True
+            return {
+                "id": fid,
+                "uid": fid,
+                "type": "folder",
+                "name": name,
+                "uri": uri,
+                "path": str(data.get("rel_path") or ""),
+                "inside": str(data.get("rel_path") or ""),
+                "container": "",
+                "file_location_id": location_id,
+                "folder_class_id": "Ignored",
+                "child_folder_count": None,
+                "child_file_count": None,
+                "total_size": None,
+                "span": row_span,
+                "processing": False,
+                "metadata": gppu_meta,
+            }
         has_counts = child_agg is not None
         file_count = int(child_agg["files"]) if has_counts else 0
         folder_count = int(child_agg["folders"]) if has_counts else 0
@@ -1330,6 +1409,22 @@ def fileindexer_children(
                     existing_files.add(str(fe["name"]).casefold())
         return entries
 
+    if location and location in CATALOG_GROUP_BY_ID:
+        cat_key, _group_label = CATALOG_GROUP_BY_ID[location]
+        tops = children_of.get(None, [])
+        members = [r for r in tops if location_category(r) == cat_key]
+        mem_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in members], synced_map)
+        return [
+            _location_entry_dict(
+                r,
+                has_children=bool(children_of.get(str(r["id"]))),
+                agg=mem_aggs.get(str(r["id"])),
+                host_name=host_name,
+                synced=synced_map.get(str(r["id"])),
+            )
+            for r in members
+        ]
+
     if location:
         loc_id = _resolve_location_id(loc_by_id, location)
         loc_row = loc_by_id[loc_id]
@@ -1466,26 +1561,61 @@ def fileindexer_children(
                 folder_entries_by_name[seg_fold] = vf
         return entries
 
-    # Root level: either this host's child locations (`view='host'`) or all top-level catalog roots (`view='catalog'`)
+    # Root level: either this host's child locations (`view='host'`) or grouped Catalog categories (`view='catalog'`)
     tops = children_of.get(None, [])
     if view == "host":
         host_uri = f"file://{host_name}"
         host_ids = {str(r["id"]) for r in tops if str(r.get("uri") or "").rstrip("/").casefold() == host_uri}
         selected = [r for hid in host_ids for r in children_of.get(hid, [])] or tops
-    else:
-        selected = tops
+        sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected], synced_map)
+        return [
+            _location_entry_dict(
+                r,
+                has_children=bool(children_of.get(str(r["id"]))),
+                agg=sel_aggs.get(str(r["id"])),
+                host_name=host_name,
+                synced=synced_map.get(str(r["id"])),
+            )
+            for r in selected
+        ]
 
-    sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected], synced_map)
-    return [
-        _location_entry_dict(
-            r,
-            has_children=bool(children_of.get(str(r["id"]))),
-            agg=sel_aggs.get(str(r["id"])),
-            host_name=host_name,
-            synced=synced_map.get(str(r["id"])),
-        )
-        for r in selected
-    ]
+    top_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in tops], synced_map)
+    grouped: dict[str, list[dict[str, Any]]] = {"workstation": [], "server": [], "cloud": []}
+    for r in tops:
+        grouped[location_category(r)].append(r)
+
+    group_entries: list[dict[str, Any]] = []
+    for cat_key, group_id, group_title in CATALOG_GROUPS:
+        members = grouped[cat_key]
+        m_aggs = [top_aggs[str(r["id"])] for r in members if str(r["id"]) in top_aggs]
+        total_files = sum(int(a.get("files") or 0) for a in m_aggs)
+        total_folders = sum(int(a.get("folders") or 0) for a in m_aggs)
+        total_bytes = sum(int(a.get("bytes") or 0) for a in m_aggs)
+        starts = [a["span_start"] for a in m_aggs if a.get("span_start") is not None]
+        ends = [a["span_end"] for a in m_aggs if a.get("span_end") is not None]
+        span_obj = _serialize_span(min(starts) if starts else None, max(ends) if ends else None, is_photo=True)
+        group_entries.append({
+            "id": group_id,
+            "uid": group_id,
+            "type": "group",
+            "group_id": cat_key,
+            "name": group_title,
+            "kind": group_title.casefold(),
+            "location_category": cat_key,
+            "member_count": len(members),
+            "has_child_locations": bool(members),
+            "indexable": False,
+            "span": span_obj,
+            "summary": {
+                "location_id": group_id,
+                "file_count": total_files,
+                "folder_count": total_folders,
+                "total_size": total_bytes,
+                "is_indexed": bool(total_files > 0 or total_folders > 0),
+                "is_processing": False,
+            },
+        })
+    return group_entries
 
 
 def fileindexer_location(con: Any, location_id: str, *, host: str | None = None) -> dict[str, Any]:
@@ -1529,6 +1659,7 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
             JOIN folder_map fm ON f.parent_id = fm.node_id
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+              AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
               AND f.status IS DISTINCT FROM 'rejected'
               AND (coalesce(f.flags, 0) & %s) = 0
         )
@@ -1541,6 +1672,7 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
         WHERE f.status IS DISTINCT FROM 'rejected'
           AND (coalesce(f.flags, 0) & %s) = 0
+          AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY 1
         ORDER BY 2 DESC, 1 ASC
         LIMIT 12
@@ -1626,6 +1758,193 @@ def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
     return entry
 
 
+def list_ignored_uris(con: Any) -> list[str]:
+    """Return all canonical URIs manually marked as ignored in `d26.fs.files` or `d26.fs.locations`."""
+    rows = _exec_rows(
+        con,
+        """
+        SELECT meta->>'uri' AS uri
+        FROM ONLY fs.files
+        WHERE coalesce((data->>'manual_ignore')::boolean, false)
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+          AND meta->>'uri' IS NOT NULL
+        UNION
+        SELECT meta->>'uri' AS uri
+        FROM ONLY fs.locations
+        WHERE coalesce((data->>'manual_ignore')::boolean, false)
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+          AND meta->>'uri' IS NOT NULL
+        ORDER BY uri ASC
+        """,
+        (INACTIVE_MASK, INACTIVE_MASK),
+    )
+    return [str(r["uri"]).rstrip("/") for r in rows if r.get("uri")]
+
+
+def _canonicalize_synced_uri(
+    locs: Sequence[Mapping[str, Any]],
+    synced_map: Mapping[str, Mapping[str, Any]],
+    uri: str,
+) -> str:
+    """Map a local synced URI (e.g. `file://alex-pc/D:/TextLake/foo`) onto its canonical remote URI when synced."""
+    clean = uri.strip().rstrip("/")
+    low = clean.casefold()
+    best: tuple[int, str, str] | None = None
+    for loc in locs:
+        lid = str(loc["id"])
+        sinfo = synced_map.get(lid)
+        if not sinfo or not sinfo.get("uri"):
+            continue
+        luri = str(loc.get("uri") or "").rstrip("/")
+        if not luri:
+            continue
+        llow = luri.casefold()
+        if low == llow or low.startswith(llow + "/"):
+            if best is None or len(luri) > best[0]:
+                best = (len(luri), luri, str(sinfo["uri"]).rstrip("/"))
+    if best is None:
+        return clean
+    _, luri, ruri = best
+    rel = clean[len(luri):]
+    return f"{ruri}{rel}"
+
+
+def set_folder_ignored(
+    con: Any,
+    *,
+    uri: str,
+    ignored: bool = True,
+    location_id: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Manually mark or unmark a folder (or Location) as ignored in `d26.fs.*`.
+
+    Creates a lightweight `fs.files` folder stub when ignoring a live folder not yet indexed, and maps synced local
+    paths onto their canonical server/cloud URI so the rule applies consistently across workstations and server scans.
+    """
+    raw = str(uri or "").strip().rstrip("/")
+    if not raw or "://" not in raw:
+        raise ValueError(f"folder uri with scheme is required (got {uri!r})")
+
+    locs = _load_locations_rows(con)
+    loc_by_id = {str(r["id"]): r for r in locs}
+    synced_map = _load_synced_links(con)
+    canonical = _canonicalize_synced_uri(locs, synced_map, raw)
+    candidates = [canonical] if canonical == raw else [canonical, raw]
+
+    loc_match = _exec_one(
+        con,
+        """
+        SELECT id::text AS id, meta->>'uri' AS uri
+        FROM ONLY fs.locations
+        WHERE meta->>'uri' = ANY(%s::text[])
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+        LIMIT 1
+        """,
+        (candidates, INACTIVE_MASK),
+    )
+    if loc_match is not None:
+        if ignored:
+            con.execute(
+                "UPDATE ONLY fs.locations SET data = coalesce(data, '{}'::jsonb) || '{\"manual_ignore\": true, \"ignored\": true}'::jsonb, updated = now() WHERE id = %s::uuid",
+                (loc_match["id"],),
+            )
+        else:
+            con.execute(
+                "UPDATE ONLY fs.locations SET data = coalesce(data, '{}'::jsonb) - 'manual_ignore' - 'ignored', updated = now() WHERE id = %s::uuid",
+                (loc_match["id"],),
+            )
+        return {"ok": True, "id": str(loc_match["id"]), "uri": str(loc_match["uri"]), "ignored": bool(ignored), "target": "location"}
+
+    file_match = _exec_one(
+        con,
+        """
+        SELECT id::text AS id, meta->>'uri' AS uri
+        FROM ONLY fs.files
+        WHERE meta->>'uri' = ANY(%s::text[])
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+        ORDER BY (meta->>'uri' = %s) DESC
+        LIMIT 1
+        """,
+        (candidates, INACTIVE_MASK, canonical),
+    )
+    if file_match is not None:
+        if ignored:
+            con.execute(
+                "UPDATE ONLY fs.files SET data = coalesce(data, '{}'::jsonb) || '{\"manual_ignore\": true, \"ignored\": true}'::jsonb, updated = now() WHERE id = %s::uuid",
+                (file_match["id"],),
+            )
+        else:
+            con.execute(
+                "UPDATE ONLY fs.files SET data = coalesce(data, '{}'::jsonb) - 'manual_ignore' - 'ignored', updated = now() WHERE id = %s::uuid",
+                (file_match["id"],),
+            )
+        return {"ok": True, "id": str(file_match["id"]), "uri": str(file_match["uri"]), "ignored": bool(ignored), "target": "folder"}
+
+    if not ignored:
+        return {"ok": True, "id": None, "uri": canonical, "ignored": False, "target": "folder"}
+
+    # Resolve parent folder or owning Location for a live-only folder not yet indexed in d26
+    parent_uri = canonical.rpartition("/")[0].rstrip("/")
+    parent_id: str | None = None
+    if parent_uri and not parent_uri.endswith("://"):
+        pf = _exec_one(
+            con,
+            "SELECT id::text AS id FROM ONLY fs.files WHERE meta->>'uri' = %s AND status IS DISTINCT FROM 'rejected' AND (coalesce(flags, 0) & %s) = 0 LIMIT 1",
+            (parent_uri, INACTIVE_MASK),
+        )
+        if pf is not None:
+            parent_id = str(pf["id"])
+        else:
+            pl = _exec_one(
+                con,
+                "SELECT id::text AS id FROM ONLY fs.locations WHERE meta->>'uri' = %s AND status IS DISTINCT FROM 'rejected' AND (coalesce(flags, 0) & %s) = 0 LIMIT 1",
+                (parent_uri, INACTIVE_MASK),
+            )
+            if pl is not None:
+                parent_id = str(pl["id"])
+    owner_match = _find_owner_location_for_uri(locs, synced_map, canonical)
+    owner_uri = ""
+    if owner_match is not None:
+        owner_lid, owner_uri = owner_match
+        if parent_id is None:
+            parent_id = owner_lid
+    elif location_id and location_id in loc_by_id:
+        if parent_id is None:
+            sinfo = synced_map.get(location_id)
+            parent_id = str(sinfo["id"]) if sinfo and sinfo.get("id") in loc_by_id else location_id
+        owner_uri = str((loc_by_id.get(parent_id or "") or {}).get("uri") or "").rstrip("/")
+
+    rel_path = canonical[len(owner_uri) + 1:] if owner_uri and canonical.casefold().startswith(owner_uri.casefold() + "/") else ""
+    dname = (name or "").strip() or unquote(canonical.rpartition("/")[2]) or canonical
+    new_id = str(ShardUUID.create(Shard.FS_FILES))
+    data_payload = {
+        "is_folder": True,
+        "is_container": True,
+        "manual_ignore": True,
+        "ignored": True,
+        **({"rel_path": rel_path} if rel_path else {}),
+    }
+    meta_payload = {
+        "display_name": dname,
+        "uri": canonical,
+        "managed_by": "fileindexer_ignore",
+        **({"location_uri": owner_uri} if owner_uri else {}),
+    }
+    con.execute(
+        """
+        INSERT INTO fs.files (id, type, kind, status, flags, parent_id, data, meta)
+        VALUES (%s::uuid, 'folder', 'ignored', 'active', 0, %s::uuid, %s::jsonb, %s::jsonb)
+        """,
+        (new_id, parent_id, json.dumps(data_payload), json.dumps(meta_payload)),
+    )
+    return {"ok": True, "id": new_id, "uri": canonical, "ignored": True, "target": "folder"}
+
+
 def register_fileindexer_routes(
     app: Any,
     connect: Callable[[], AbstractContextManager[Any]],
@@ -1633,7 +1952,7 @@ def register_fileindexer_routes(
     prefix: str = DEFAULT_ROUTE_PREFIX,
 ) -> None:
     """Mount the shared FileIndexer API routes onto any FastAPI app over Postgres `d26.fs.*`."""
-    from fastapi import HTTPException, Query
+    from fastapi import Body, HTTPException, Query
 
     base = "/" + prefix.strip("/")
 
@@ -1678,6 +1997,31 @@ def register_fileindexer_routes(
         try:
             with connect() as con:
                 return fileindexer_folder(con, id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get(f"{base}/ignored")
+    def fi_ignored() -> dict[str, Any]:
+        with connect() as con:
+            uris = list_ignored_uris(con)
+            return {"total": len(uris), "uris": uris}
+
+    @app.post(f"{base}/ignore")
+    def fi_set_ignore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            uri = str(payload.get("uri") or "")
+            ignored = bool(payload.get("ignored", True))
+            loc_id = str(payload["location_id"]) if payload.get("location_id") else None
+            name = str(payload["name"]) if payload.get("name") else None
+            with connect() as con:
+                if getattr(con, "autocommit", False):
+                    with con.transaction():
+                        return set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
+                result = set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
+                con.commit()
+                return result
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except LookupError as exc:
@@ -1790,6 +2134,37 @@ class D26FileIndexerClient:
         row = self._get(f"{self.prefix}/location/{location_id}", params={"host": self.host})
         return _hydrate_entry_spans(row)
 
+    def _post(self, path: str, *, payload: Mapping[str, Any]) -> Any:
+        if self._injected is not None:
+            resp = self._injected.request("POST", path, json=dict(payload))
+        else:
+            import httpx
+
+            with httpx.Client(base_url=self._origin, timeout=self._timeout) as cli:
+                resp = cli.request("POST", path, json=dict(payload))
+        if resp.status_code >= 400:
+            raise RuntimeError(f"POST {self._origin}{path}: {resp.status_code} {resp.text[:500]}")
+        return resp.json()
+
     def file_indexer_folder(self, folder_id: str) -> dict[str, Any]:
         row = self._get(f"{self.prefix}/folder", params={"id": folder_id})
         return _hydrate_entry_spans(row)
+
+    def file_indexer_ignored(self) -> list[str]:
+        data = self._get(f"{self.prefix}/ignored")
+        return list(data.get("uris") or ()) if isinstance(data, Mapping) else list(data or ())
+
+    def set_folder_ignored(
+        self,
+        uri: str,
+        *,
+        ignored: bool = True,
+        location_id: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"uri": uri, "ignored": bool(ignored)}
+        if location_id:
+            body["location_id"] = location_id
+        if name:
+            body["name"] = name
+        return dict(self._post(f"{self.prefix}/ignore", payload=body))

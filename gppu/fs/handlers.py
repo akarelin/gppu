@@ -76,7 +76,7 @@ NAMED_DATES = (
 # .. The dates that lead a name, as a partitioned folder's things are named: the times and dates above, and a month, YYYY-MM.
 NAMED_LEADING = NAMED_TIMES + NAMED_DATES + ((re.compile(r"(\d{4}-\d{2})(?![A-Za-z0-9-])"), "%Y-%m"),)
 # .. A duration after a single time in a name, `~2h` or `(30m)`, is where its span ends.
-NAMED_DURATION = re.compile(r"(?:~|\()\s*(\d+)\s*([dhms])\)?", re.I)
+NAMED_DURATION = re.compile(r"(?:~|\()\s*(\d+)\s*([dhms])(?![A-Za-z0-9])\)?", re.I)
 SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 Harness = Literal[
     "chatgpt",
@@ -309,7 +309,10 @@ class Handler:
         if times:
             span = cls.spanning(times)
             if len(times) == 1 and (duration := NAMED_DURATION.search(name)):
-                end = cls.valid_time(span.start + timedelta(seconds=int(duration.group(1)) * SECONDS[duration.group(2).casefold()]))
+                try:
+                    end = cls.valid_time(span.start + timedelta(seconds=int(duration.group(1)) * SECONDS[duration.group(2).casefold()]))
+                except OverflowError:
+                    end = None
                 span = TimeSpan(span.start, end) if end else span
             return span
         for pattern, form in NAMED_DATES:
