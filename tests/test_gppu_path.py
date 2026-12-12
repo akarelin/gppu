@@ -69,3 +69,12 @@ def test_y2path_behaviour():
   assert str(p / 'c/d') == '/a/b/c/d'
   assert not Path('')
   assert Path.cwd() == pathlib.Path.cwd() and isinstance(Path.home(), Path)
+
+
+def test_existing_literal_dollar_filename_not_mangled(tmp_path):
+  literal = tmp_path / 'nothing to do with $$$.json'
+  literal.write_text('{}', encoding='utf-8')
+  p = Path(literal)
+  assert p.name == 'nothing to do with $$$.json'
+  assert p.exists()
+  assert Path(str(literal)).exists()

@@ -371,9 +371,12 @@ class Path(y2path, pathlib.Path):
   def __init__(self, *args):
     # .. a path given as text is the user's: its variables, its leading ~, and on Windows a WSL drive (/mnt/d/x) are expanded, the two things pathlib does not do
     if args and isinstance(args[0], (str, os.PathLike)) and not isinstance(args[0], y2path):
-      raw = os.path.expandvars(os.fspath(args[0]))
-      if detect_os() == OSType.W11 and re.match(r'/mnt/([a-zA-Z])(?:/|$)', raw): raw = f'{raw[5].upper()}:/{raw[7:]}'
-      args = (os.path.expanduser(raw) if raw == '~' or raw.startswith(('~/', '~\\')) else raw, *args[1:])
+      raw = os.fspath(args[0])
+      if ('$' in raw or '%' in raw or raw.startswith(('~', '/mnt/'))) and not os.path.lexists(raw):
+        raw = os.path.expandvars(raw)
+        if detect_os() == OSType.W11 and re.match(r'/mnt/([a-zA-Z])(?:/|$)', raw): raw = f'{raw[5].upper()}:/{raw[7:]}'
+        if raw == '~' or raw.startswith(('~/', '~\\')): raw = os.path.expanduser(raw)
+      args = (raw, *args[1:])
     y2path.__init__(self, *args)
 
   def __truediv__(self, other: str | y2path) -> Path: return Path(self, other)
