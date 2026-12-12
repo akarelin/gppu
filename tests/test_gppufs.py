@@ -1450,3 +1450,43 @@ def test_drop_gone_prunes_orphaned_descendants_and_reconcile_forgets_ignored_fil
     assert 'keep/note.md' in stored_paths
     db_meta = json.loads(con.execute("SELECT metadata FROM gppufs_entries WHERE path='TextLake.sqlite'").fetchone()[0])
     assert (db_meta['gppu'].get('record') or {}).get('type') == 'sqlite'
+
+
+def test_cached_split_isolates_from_parent_and_legacy_sidecar(tmp_path, monkeypatch):
+  """Calling `cache_folder(sub)` + `split(sub)` must initialize the cache index for `sub` even when both a parent
+  sidecar (`parent/.parent.gppufs.sqlite`) AND a stale legacy sidecar (`sub/.sub.gppufs.sqlite`) exist on disk,
+  never mutating either disk sidecar."""
+  import gppu.fs.gppufs
+
+  parent = tmp_path / 'drive'
+  sub = parent / 'TextLake'
+  (sub / 'Gmail').mkdir(parents=True)
+  (sub / 'Gmail' / 'a.md').write_text('# hello\n', encoding='utf-8')
+  cache_dir = tmp_path / 'cache'
+  monkeypatch.setattr(gppu.fs.gppufs, 'CACHE', cache_dir)
+
+  # Seed both parent and legacy child sidecars on disk
+  fs_seed = anew()
+  fs_seed.split(parent)
+  fs_seed.ls(parent)
+  fs_seed.split(sub)
+  fs_seed.ls(sub)
+  parent_db = parent / '.drive.gppufs.sqlite'
+  legacy_db = sub / '.TextLake.gppufs.sqlite'
+  assert parent_db.is_file() and legacy_db.is_file()
+  parent_before = parent_db.read_bytes()
+  legacy_before = legacy_db.read_bytes()
+
+  # Fresh instance registers sub in CACHE and splits it -> must write ONLY into cache_dir
+  fs = anew()
+  cached = fs.cache_folder(sub)
+  fs.split(sub)
+  fs.ls(sub)
+  fs.ls(sub / 'Gmail')
+  assert cached.is_file() and cached.stat().st_size > 0
+  assert fs.stored(sub / 'Gmail' / 'a.md') is not None
+  assert parent_db.read_bytes() == parent_before
+  assert legacy_db.read_bytes() == legacy_before
+  for conn in list(fs._memory.values()):
+    conn.close()
+  fs._memory.clear()

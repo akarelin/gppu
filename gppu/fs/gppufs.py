@@ -780,6 +780,10 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       owner = self._owner(key)
       if owner == key:
         return
+      if self._kept_in_cache(key):
+        with self._database(key, write=True):
+          pass
+        return
       with self.run():
         if owner is not None:
           with self._database(owner, write=True):
