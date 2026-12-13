@@ -34,6 +34,7 @@ from ..core import Flags, READ_ONLY, Shard, ShardUUID, Span, Status
 from ..fs.archives import (
     DEFAULT_MAX_MEMBERS,
     detect_archive_format,
+    is_offline_placeholder,
     list_archive,
 )
 from ..fs.handlers import (
@@ -49,6 +50,9 @@ from .archives import (
     EXPORT_JSON_RE,
     TAKEOUT_GEMINI_RE,
     _build_archive_prefix_map,
+    _extract_uid_hint,
+    _file_uri_to_local_disk_path,
+    _infer_harness_from_member_path,
     classify_archive_member,
     is_probable_llm_archive_uri,
     normalize_archive_uri,
@@ -98,9 +102,11 @@ _INTERESTING_LINE_MARKERS = (
 )
 
 
-def _fast_scan_jsonl_copy(args: tuple[str, str, str]) -> dict[str, Any] | None:
+def _fast_scan_jsonl_copy(
+    args: tuple[str, str, str, Sequence[tuple[str, str]] | None],
+) -> dict[str, Any] | None:
     """Fast streaming metadata-only scanner for one `.jsonl` or `.jsonl.zst` session file (zero Record allocation)."""
-    fp_str, source_label, sr_label = args
+    fp_str, source_label, sr_label, synced_rules = args
     fp = Path(fp_str)
     name = fp.name
     low = name.casefold()
@@ -331,7 +337,7 @@ def _fast_scan_jsonl_copy(args: tuple[str, str, str]) -> dict[str, Any] | None:
     if not uid:
         return None
 
-    canon_uri = _canonical_copy_uri(fp)
+    canon_uri = _canonical_copy_uri(fp, synced_rules=synced_rules)
     eff_source = f"{source_label}_zst" if is_zst else source_label
     return {
         "uid": uid,
@@ -358,18 +364,219 @@ def _fast_scan_jsonl_copy(args: tuple[str, str, str]) -> dict[str, Any] | None:
     }
 
 
-def _canonical_copy_uri(path_or_uri: str | Path) -> str:
-    """Normalize local/NAS paths to canonical `smb://s1.karel.in/...` (for synced/NAS mounts) or `file://<host>/...`."""
-    raw = str(path_or_uri).replace("\\", "/")
+_METADATA_ONLY_SOURCES: frozenset[str] = frozenset({
+    "fs_metadata",
+    "fs_archive_member",
+    "archive_header",
+})
+
+_ACTIVE_SESSION_PATH_MARKERS: tuple[str, ...] = (
+    "/sd.agents/",
+    "/dotclaude/",
+    "/dotcodex/",
+    "/dotagy/",
+    "/.claude/",
+    "/.codex/",
+    "/.hermes/",
+    "/.openclaw/",
+    "/.gemini/",
+    "/sessions/",
+)
+
+
+def load_synced_location_rules(d26_pg_url: str | None = None) -> list[tuple[str, str]]:
+    """Load `(local_uri, remote_uri)` canonical-tying rules sorted longest `local_uri` first.
+
+    Combines live `d26.fs.links` (`type = 'synced_to'`) joined to `d26.fs.locations` (when `d26_pg_url`
+    is provided) with declared `RAN/_config/services/dagster.yaml` (`fs.synced_locations`,
+    `fs.synology_drive.synced_locations`, and `fs.local_roots[*].synced_to_uri`).
+    """
+    from .. import glob as gppu_glob
+
+    rules: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(local_u: Any, remote_u: Any) -> None:
+        lu = str(local_u or "").strip().rstrip("/")
+        ru = str(remote_u or "").strip().rstrip("/")
+        if not lu or not ru or lu.casefold() == ru.casefold():
+            return
+        key = (lu.casefold(), ru.casefold())
+        if key not in seen:
+            seen.add(key)
+            rules.append((lu, ru))
+
+    if d26_pg_url:
+        import psycopg2
+
+        with psycopg2.connect(d26_pg_url) as con:
+            with con.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT fl.meta->>'uri', tl.meta->>'uri'
+                    FROM ONLY fs.links l
+                    JOIN ONLY fs.locations fl ON fl.id = l.from_id
+                    JOIN ONLY fs.locations tl ON tl.id = l.to_id
+                    WHERE l.type = 'synced_to'
+                      AND (coalesce(l.flags, 0) & 20) = 0
+                      AND (coalesce(fl.flags, 0) & 20) = 0
+                      AND (coalesce(tl.flags, 0) & 20) = 0
+                      AND fl.meta->>'uri' IS NOT NULL
+                      AND tl.meta->>'uri' IS NOT NULL
+                    """
+                )
+                for lu, ru in cur.fetchall():
+                    _add(lu, ru)
+
+    try:
+        dag = gppu_glob("dagster") or {}
+    except Exception:
+        dag = {}
+    fs_node = dag.get("fs") if isinstance(dag, Mapping) else None
+    if isinstance(fs_node, Mapping):
+        for entry in fs_node.get("local_roots") or ():
+            if isinstance(entry, Mapping):
+                _add(entry.get("uri"), entry.get("synced_to_uri"))
+        for entry in fs_node.get("synced_locations") or ():
+            if isinstance(entry, Mapping):
+                _add(entry.get("local_uri"), entry.get("remote_uri"))
+        sd_node = fs_node.get("synology_drive")
+        if isinstance(sd_node, Mapping):
+            for entry in sd_node.get("synced_locations") or ():
+                if isinstance(entry, Mapping):
+                    _add(entry.get("local_uri"), entry.get("remote_uri"))
+
+    rules.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return rules
+
+
+def resolve_canonical_uri(
+    path_or_uri: str | Path,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+    *,
+    this_host: str | None = None,
+) -> str:
+    """Map any local synced path or URI to its canonical server URI (`smb://...`, `m365://...`) via `synced_rules`.
+
+    Mirrors `Systems/dagster/fs/publisher.py:_resolve_canonical_uri` and `ld/api/fs_ingest.py:_resolve_synced_location`:
+    local synced copies tie to their canonical server URI so logical records stay anchored on the server.
+    """
+    raw = str(path_or_uri).replace("\\", "/").rstrip("/")
+    if not raw:
+        return ""
     low = raw.lower()
     if low.startswith("/mnt/s1/"):
         return "smb://s1.karel.in/" + raw[8:].lstrip("/")
-    if low.startswith("d:/downloads/"):
-        return "smb://s1.karel.in/Downloads/" + raw[13:].lstrip("/")
-    if low.startswith("d:/sd.agents/"):
-        return "smb://s1.karel.in/SD.agents/" + raw[13:].lstrip("/")
+
     canon, _ = normalize_archive_uri(raw)
+    if this_host and canon.lower().startswith("file://"):
+        _, _, tail = canon[7:].partition("/")
+        if re.match(r"^[A-Za-z]:/", raw) or raw.startswith("/"):
+            canon = f"file://{this_host.strip().casefold()}/{tail}"
+    canon = canon.rstrip("/")
+    canon_low = canon.casefold()
+
+    rules = synced_rules if synced_rules is not None else load_synced_location_rules(None)
+    best: tuple[str, str] | None = None
+    for loc_u, rem_u in rules:
+        loc_clean = loc_u.rstrip("/")
+        loc_low = loc_clean.casefold()
+        if canon_low == loc_low or canon_low.startswith(loc_low + "/"):
+            if best is None or len(loc_clean) > len(best[0]):
+                best = (loc_clean, rem_u.rstrip("/"))
+    if best is not None:
+        loc_clean, rem_clean = best
+        suffix = canon[len(loc_clean) :].lstrip("/")
+        return f"{rem_clean}/{suffix}" if suffix else rem_clean
     return canon
+
+
+def _canonical_copy_uri(
+    path_or_uri: str | Path,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+) -> str:
+    """Normalize local/synced/NAS paths to canonical server URI (`smb://...`, `m365://...`) or `file://<host>/...`."""
+    return resolve_canonical_uri(path_or_uri, synced_rules=synced_rules)
+
+
+def resolve_local_copy_for_uri(
+    uri: str,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+    *,
+    this_host: str | None = None,
+    locations: Mapping[str, Any] | None = None,
+    allow_smb_mounts: bool = False,
+    expect_dir: bool = False,
+) -> Path | None:
+    """Resolve a canonical server/cloud/local URI to a hydrated local copy on THIS host first.
+
+    Mirrors `Systems/dagster/fs/archives.py:_local_path_for_remote_uri`:
+    1. Checks `synced_rules` for a local synced copy on `this_host` (`file://<this_host>/...`).
+    2. Checks direct `file://<this_host>/...` paths on `this_host`.
+    3. Never touches SMB mounts (`/mnt/S1/...`, `//s1/...`) unless `allow_smb_mounts=True`.
+    4. Never hydrates Windows offline placeholders (`is_offline_placeholder`).
+    """
+    if not uri:
+        return None
+    here = (this_host or socket.gethostname().split(".")[0]).casefold()
+    canon, _ = normalize_archive_uri(uri)
+    canon = canon.rstrip("/")
+    canon_low = canon.casefold()
+    rules = synced_rules if synced_rules is not None else load_synced_location_rules(None)
+
+    def _valid_local(cand: Path) -> bool:
+        if expect_dir:
+            return cand.is_dir()
+        return cand.is_file() and not is_offline_placeholder(cand)
+
+    # 1. Longest matching remote_uri in synced_rules whose local_uri lives on this_host
+    best_match: tuple[int, str, str] | None = None
+    for loc_u, rem_u in rules:
+        local_disk = _file_uri_to_local_disk_path(loc_u, here)
+        if not local_disk:
+            continue
+        rem_clean = rem_u.rstrip("/")
+        rem_low = rem_clean.casefold()
+        candidates_rem = [rem_low]
+        if rem_low.startswith("smb://s1.karel.in/"):
+            candidates_rem.append("smb://s1/" + rem_low[len("smb://s1.karel.in/"):])
+        for pref in candidates_rem:
+            if canon_low == pref or canon_low.startswith(pref + "/"):
+                if best_match is None or len(pref) > best_match[0]:
+                    suffix = canon[len(pref) :].lstrip("/")
+                    best_match = (len(pref), local_disk, suffix)
+
+    if best_match is not None:
+        _, local_disk, suffix = best_match
+        cand = Path(local_disk) / Path(suffix) if suffix else Path(local_disk)
+        if _valid_local(cand):
+            return cand
+
+    # 2. Direct local file://<this_host>/... URI
+    direct_disk = _file_uri_to_local_disk_path(canon, here)
+    if direct_disk:
+        cand = Path(direct_disk)
+        if _valid_local(cand):
+            return cand
+
+    # 3. Direct local filesystem path if not an SMB mount (unless explicitly allowed)
+    if "://" not in uri:
+        p = Path(uri)
+        low_u = uri.replace("\\", "/").lower()
+        is_smb = low_u.startswith(("//", "/mnt/s1", "/mnt/s9", "/volumes/s1", "/volumes/s9"))
+        if (allow_smb_mounts or not is_smb) and _valid_local(p):
+            return p
+
+    # 4. Explicit SMB fallback only when allow_smb_mounts=True
+    if allow_smb_mounts and not expect_dir:
+        pmap = _build_archive_prefix_map(
+            locations,
+            synced_rules=rules,
+            this_host=here,
+            allow_smb_mounts=True,
+        )
+        return resolve_archive_uri_to_local_path(canon, pmap, this_host=here)
+    return None
 
 
 def _to_iso_utc(dt: datetime | None) -> str | None:
@@ -662,6 +869,7 @@ def collect_archive_uid_copies(
     archive_path: str | Path,
     *,
     archive_uri: str | None = None,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
     parse_jsonl_members: bool = False,
     max_members: int = DEFAULT_MAX_MEMBERS,
     log=print,
@@ -682,7 +890,7 @@ def collect_archive_uid_copies(
 
     st = p.stat()
     arc_mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC)
-    eff_uri = _canonical_copy_uri(archive_uri or str(p))
+    eff_uri = _canonical_copy_uri(archive_uri or str(p), synced_rules=synced_rules)
     arc_label = f"archive/{p.name}"
 
     observations: list[dict[str, Any]] = []
@@ -962,6 +1170,7 @@ def collect_local_root_copies(
     *,
     source_label: str = "local_scan",
     source_root_label: str | None = None,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
     include_exports: bool = True,
     include_jsonl: bool = True,
     exclude_dirs: frozenset[str] = EXCLUDED_WALK_DIRS,
@@ -979,6 +1188,7 @@ def collect_local_root_copies(
     if not root.exists():
         return [], {"root": str(root), "missing": True, "observations": 0}
 
+    eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(None)
     observations: list[dict[str, Any]] = []
     export_files: list[Path] = []
     jsonl_files: list[Path] = []
@@ -990,7 +1200,7 @@ def collect_local_root_copies(
     def _is_unchanged(fp: Path, st_size: int) -> bool:
         if not known_file_sizes:
             return False
-        ckey = _canonical_copy_uri(fp).casefold()
+        ckey = _canonical_copy_uri(fp, synced_rules=eff_rules).casefold()
         prev = known_file_sizes.get(ckey)
         return prev is not None and prev == st_size
 
@@ -1054,7 +1264,7 @@ def collect_local_root_copies(
             observations.extend(
                 collect_export_json_bytes(
                     fp.read_bytes(),
-                    copy_key=_canonical_copy_uri(fp),
+                    copy_key=_canonical_copy_uri(fp, synced_rules=eff_rules),
                     source_label="auto",
                     file_size=int(st.st_size),
                     archive_mtime=datetime.fromtimestamp(st.st_mtime, tz=UTC),
@@ -1066,7 +1276,7 @@ def collect_local_root_copies(
                 errors.append(f"{fp}: {exc}")
 
     if jsonl_files:
-        tasks = [(str(fp), source_label, sr_label) for fp in jsonl_files]
+        tasks = [(str(fp), source_label, sr_label, eff_rules) for fp in jsonl_files]
         workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
         if workers > 1 and len(tasks) >= 32:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1498,12 +1708,26 @@ def register_session_copies_to_d26(
                         changed_files = True
                         files_map[ckey] = clean_entry
                     else:
-                        # Preserve existing 'canonical' / 'conflict' relation if already established
-                        if prev_entry.get("relation") in ("canonical", "conflict", "identical", "prefix"):
-                            clean_entry["relation"] = prev_entry["relation"]
-                        merged_e = {**prev_entry, **clean_entry}
+                        # Preserve richer parsed copy metrics/source when a metadata-only pass sees the same copy again.
+                        incoming_meta_only = str(clean_entry.get("source") or "") in _METADATA_ONLY_SOURCES
+                        prev_has_parsed = (
+                            prev_entry.get("lines") is not None
+                            or prev_entry.get("turns") is not None
+                            or str(prev_entry.get("source") or "") not in _METADATA_ONLY_SOURCES
+                        )
+                        if incoming_meta_only and prev_has_parsed:
+                            merged_e = dict(prev_entry)
+                            for mk, mv in clean_entry.items():
+                                if mk not in ("source", "relation", "read_at") and merged_e.get(mk) is None:
+                                    merged_e[mk] = mv
+                        else:
+                            if prev_entry.get("relation") in ("canonical", "conflict", "identical", "prefix"):
+                                clean_entry["relation"] = prev_entry["relation"]
+                            merged_e = {**prev_entry, **clean_entry}
                         merged_e.pop("gone_at", None)
-                        if merged_e != prev_entry:
+                        prev_cmp = {k: v for k, v in prev_entry.items() if k != "read_at"}
+                        merged_cmp = {k: v for k, v in merged_e.items() if k != "read_at"}
+                        if merged_cmp != prev_cmp:
                             changed_files = True
                             files_map[ckey] = merged_e
 
@@ -1655,19 +1879,22 @@ def register_d26_fs_archives_uids(
     *,
     extra_archives: Sequence[str | Path] = (),
     locations: Mapping[str, Any] | None = None,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+    allow_smb_mounts: bool = False,
     skip_known_archives: bool = True,
     dry_run: bool = False,
     log=print,
 ) -> dict[str, Any]:
-    """Discover accessible LLM archives in `d26.fs.files` (+ `extra_archives`), recognize & register UIDs metadata-only.
+    """Discover locally-hydrated LLM archives in `d26.fs.files` (+ `extra_archives`), recognize & register UIDs metadata-only.
 
-    Also populates `data.recognized_datasets` / `data.archive_content` on newly inspected `d26.fs.files` archive rows
-    when missing, closing the FileIndexer -> Session Manager handoff without importing any messages.
+    Strictly local-first by default (`allow_smb_mounts=False`): resolves canonical server URIs (`smb://...`, `m365://...`)
+    to hydrated local synced copies on THIS host via `synced_rules` (`d26.fs.links` `synced_to` + `dagster.yaml`) and
+    ties every registered UID & copy descriptor back to its canonical server URI without walking SMB on servers.
     """
     import psycopg2
     from ..fs.archive_recognition import recognize_archive_listing
 
-    prefix_map = _build_archive_prefix_map(locations)
+    eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(d26_pg_url)
     this_host = socket.gethostname().split(".")[0].casefold()
 
     target_archives: dict[str, tuple[Path, str, str | None]] = {}
@@ -1693,7 +1920,13 @@ def register_d26_fs_archives_uids(
                     continue
                 if any(pat.search(uri) for pat in ARCHIVE_NOISE_PATTERNS):
                     continue
-                local_p = resolve_archive_uri_to_local_path(str(uri), prefix_map, this_host=this_host)
+                local_p = resolve_local_copy_for_uri(
+                    str(uri),
+                    eff_rules,
+                    this_host=this_host,
+                    locations=locations,
+                    allow_smb_mounts=allow_smb_mounts,
+                )
                 if local_p is None:
                     continue
 
@@ -1736,7 +1969,8 @@ def register_d26_fs_archives_uids(
                 if is_llm:
                     real_k = os.path.normcase(str(local_p.resolve()))
                     if real_k not in target_archives:
-                        target_archives[real_k] = (local_p, str(uri), str(fid))
+                        canon_u = _canonical_copy_uri(str(uri), synced_rules=eff_rules)
+                        target_archives[real_k] = (local_p, canon_u, str(fid))
 
             if recognized_updates and not dry_run:
                 for patch_json, fid in recognized_updates:
@@ -1752,10 +1986,10 @@ def register_d26_fs_archives_uids(
 
     for extra in extra_archives:
         ep = Path(extra)
-        if ep.is_file() and detect_archive_format(ep.name):
+        if ep.is_file() and not is_offline_placeholder(ep) and detect_archive_format(ep.name):
             real_k = os.path.normcase(str(ep.resolve()))
             if real_k not in target_archives:
-                canon_u = _canonical_copy_uri(ep)
+                canon_u = _canonical_copy_uri(ep, synced_rules=eff_rules)
                 target_archives[real_k] = (ep, canon_u, None)
 
     known_archives: set[str] = set()
@@ -1766,11 +2000,11 @@ def register_d26_fs_archives_uids(
     archive_reports: list[dict[str, Any]] = []
     archives_skipped_known = 0
     for local_p, uri, fid in sorted(target_archives.values(), key=lambda t: t[1]):
-        canon_arc = _canonical_copy_uri(uri or local_p).rstrip("/").casefold()
+        canon_arc = _canonical_copy_uri(uri or local_p, synced_rules=eff_rules).rstrip("/").casefold()
         if skip_known_archives and canon_arc in known_archives:
             archives_skipped_known += 1
             continue
-        obs, st = collect_archive_uid_copies(local_p, archive_uri=uri, log=log)
+        obs, st = collect_archive_uid_copies(local_p, archive_uri=uri, synced_rules=eff_rules, log=log)
         if fid:
             for o in obs:
                 o["fs_file_id"] = fid
@@ -1784,4 +2018,417 @@ def register_d26_fs_archives_uids(
         "archives_recognized_in_fs": len(recognized_updates),
         "archive_reports": archive_reports,
         **reg_summary,
+    }
+
+
+def register_d26_fs_metadata_uids(
+    d26_pg_url: str,
+    *,
+    dry_run: bool = False,
+    log=print,
+) -> dict[str, Any]:
+    """Pure Postgres metadata-only UID & copy registration from already-indexed `d26.fs.files` (ZERO filesystem / ZERO SMB I/O).
+
+    Consumes three clean metadata sources already populated in `d26.fs.files`:
+      1. Locally-identified `session`/`export` rows carrying `data.sessions` or `data.session_uid`.
+      2. Locally- or M365-indexed archive member rows (`data.archive_uri` + `data.member_path`) whose member path
+         matches a UUID/agent-named session file (`classify_archive_member`).
+      3. Synology Drive (`view-db.sqlite`) / SharePoint delta (`smb://`, `m365://`) `.jsonl`/`.jsonl.zst` rows under
+         active harness session directories carrying an unambiguous harness & UUID/agent filename.
+    """
+    import psycopg2
+
+    observations: list[dict[str, Any]] = []
+    identified_rows_read = 0
+    archive_members_read = 0
+    synced_path_rows_read = 0
+
+    with psycopg2.connect(d26_pg_url) as con:
+        with con.cursor() as cur:
+            # 1. Identified session/export rows carrying parsed session metadata
+            cur.execute(
+                """
+                SELECT id::text, type, kind, meta->>'uri', meta->>'host',
+                       lower(span), upper(span), data, meta
+                FROM ONLY fs.files
+                WHERE (data ? 'session_uid' OR data ? 'sessions')
+                  AND meta->>'uri' IS NOT NULL
+                  AND status <> 'rejected'
+                  AND (coalesce(flags, 0) & 20) = 0
+                """
+            )
+            for fid, ftype, fkind, uri, host, s_lo, s_hi, fdata, fmeta in cur.fetchall():
+                identified_rows_read += 1
+                uri_clean = str(uri).rstrip("/")
+                d = dict(fdata or {})
+                m = dict(fmeta or {})
+                raw_sessions = d.get("sessions")
+                entries = [s for s in raw_sessions if isinstance(s, Mapping)] if isinstance(raw_sessions, list) and raw_sessions else []
+                if not entries and d.get("session_uid"):
+                    entries = [
+                        {
+                            "uid": d["session_uid"],
+                            "harness": d.get("harness") or fkind,
+                            "parent_uid": d.get("parent_uid"),
+                            "subagent": bool(d.get("subagent")),
+                            "title": d.get("title"),
+                            "topic": d.get("topic"),
+                            "cwd": d.get("cwd"),
+                            "models": d.get("models") or [],
+                            "turns": d.get("turns"),
+                            "messages": d.get("messages"),
+                            "span_start": s_lo,
+                            "span_end": s_hi,
+                        }
+                    ]
+                for entry in entries:
+                    raw_uid = entry.get("raw_uid") or entry.get("uid")
+                    if not raw_uid:
+                        continue
+                    raw_h = entry.get("harness") or d.get("harness") or fkind
+                    eff_h = "claude_ai" if str(raw_h or "").strip().casefold() == "claude_ai" else normalize_harness(raw_h)
+                    observations.append({
+                        "uid": str(raw_uid),
+                        "harness": eff_h,
+                        "parent_uid": entry.get("parent_uid"),
+                        "subagent": bool(entry.get("subagent")),
+                        "sidechain_only": entry.get("sidechain_only"),
+                        "copy_key": uri_clean,
+                        "address": uri_clean,
+                        "fs_file_id": str(fid),
+                        "source": "fs_metadata",
+                        "source_root": m.get("location_uri"),
+                        "host": host,
+                        "cwd": entry.get("cwd") or cwd_from_path(uri_clean),
+                        "title": entry.get("title"),
+                        "topic": entry.get("topic"),
+                        "models": list(entry.get("models") or ()),
+                        "turns": entry.get("turns"),
+                        "messages": entry.get("messages"),
+                        "file_size": d.get("size"),
+                        "began_at": entry.get("span_start") or s_lo,
+                        "ended_at": entry.get("span_end") or s_hi,
+                        "compressed": "zst" if uri_clean.casefold().endswith(".zst") else None,
+                        "relation": "copy",
+                    })
+
+            # 2. Already-indexed archive member rows in d26.fs.files (zero archive reads)
+            cur.execute(
+                """
+                SELECT id::text, data->>'archive_uri', data->>'member_path',
+                       (data->>'size')::bigint, lower(span), upper(span)
+                FROM ONLY fs.files
+                WHERE data ? 'archive_uri'
+                  AND data ? 'member_path'
+                  AND coalesce((data->>'is_folder')::boolean, false) = false
+                  AND (data->>'member_path' ILIKE '%.jsonl%' OR data->>'member_path' ILIKE '%session_%.json')
+                  AND status <> 'rejected'
+                  AND (coalesce(flags, 0) & 20) = 0
+                """
+            )
+            for fid, arc_uri, mpath, sz, s_lo, s_hi in cur.fetchall():
+                archive_members_read += 1
+                if not arc_uri or not mpath:
+                    continue
+                if "/cron/runs/" in f"/{str(mpath).lower()}":
+                    continue
+                arc_clean = str(arc_uri).rstrip("/")
+                mp_clean = str(mpath).replace("\\", "/").lstrip("/")
+                classified = classify_archive_member(mp_clean, archive_name=posixpath.basename(arc_clean))
+                if classified is None:
+                    continue
+                mkind, h_hint, u_hint = classified
+                if mkind not in ("jsonl", "hermes_json") or not u_hint or not h_hint:
+                    continue
+                member_key = f"{arc_clean}!{mp_clean}"
+                observations.append({
+                    "uid": u_hint,
+                    "harness": h_hint,
+                    "parent_uid": None,
+                    "subagent": False,
+                    "copy_key": member_key,
+                    "address": member_key,
+                    "fs_file_id": str(fid),
+                    "archive_uri": arc_clean,
+                    "member_path": mp_clean,
+                    "source": "fs_archive_member",
+                    "source_root": f"archive/{posixpath.basename(arc_clean)}",
+                    "file_size": int(sz) if sz is not None else None,
+                    "began_at": s_lo,
+                    "ended_at": s_hi,
+                    "compressed": "zst" if mp_clean.casefold().endswith(".zst") else None,
+                    "relation": "archive",
+                })
+
+            # 3. Metadata-synced canonical server session files (Synology view-db.sqlite / M365 delta)
+            cur.execute(
+                """
+                SELECT id::text, meta->>'uri', meta->>'host',
+                       coalesce((data->>'size')::bigint, (data->>'bytes')::bigint),
+                       lower(span), upper(span), meta->>'location_uri'
+                FROM ONLY fs.files
+                WHERE (meta->>'uri' LIKE 'smb://%' OR meta->>'uri' LIKE 'm365://%')
+                  AND NOT (data ? 'archive_uri')
+                  AND NOT (data ? 'session_uid' OR data ? 'sessions')
+                  AND (
+                      meta->>'uri' ILIKE '%.jsonl'
+                      OR meta->>'uri' ILIKE '%.jsonl.zst'
+                      OR meta->>'uri' ILIKE '%.jsonl.%zst'
+                  )
+                  AND status <> 'rejected'
+                  AND (coalesce(flags, 0) & 20) = 0
+                """
+            )
+            for fid, uri, host, sz, s_lo, s_hi, loc_uri in cur.fetchall():
+                synced_path_rows_read += 1
+                uri_clean = str(uri).rstrip("/")
+                low = uri_clean.casefold()
+                if "/cron/runs/" in low or "/[relog]/" in low:
+                    continue
+                if not any(m in low for m in _ACTIVE_SESSION_PATH_MARKERS):
+                    continue
+                base = posixpath.basename(uri_clean)
+                parts = tuple(p for p in uri_clean.split("/") if p)
+                if not is_session_jsonl_name(base) or is_non_session_jsonl(parts, base):
+                    continue
+                h_hint = _infer_harness_from_member_path(uri_clean)
+                u_hint = _extract_uid_hint(uri_clean, "jsonl")
+                if not h_hint or not u_hint:
+                    continue
+                observations.append({
+                    "uid": u_hint,
+                    "harness": h_hint,
+                    "parent_uid": None,
+                    "subagent": u_hint.startswith("agent-") or "#agent-" in u_hint,
+                    "copy_key": uri_clean,
+                    "address": uri_clean,
+                    "fs_file_id": str(fid),
+                    "source": "fs_metadata",
+                    "source_root": loc_uri,
+                    "host": host,
+                    "cwd": cwd_from_path(uri_clean),
+                    "file_size": int(sz) if sz is not None else None,
+                    "began_at": s_lo,
+                    "ended_at": s_hi,
+                    "compressed": "zst" if base.casefold().endswith(".zst") else None,
+                    "relation": "copy",
+                })
+
+    reg_summary = register_session_copies_to_d26(
+        observations,
+        d26_pg_url,
+        managed_by="dagster26_fs_metadata",
+        dry_run=dry_run,
+        log=log,
+    )
+    return {
+        "fs_identified_rows_read": identified_rows_read,
+        "fs_archive_members_read": archive_members_read,
+        "fs_synced_path_rows_read": synced_path_rows_read,
+        **reg_summary,
+    }
+
+
+def register_local_host_session_uids(
+    d26_pg_url: str,
+    *,
+    extra_roots: Sequence[str | Path] = (),
+    extra_archives: Sequence[str | Path] = (),
+    include_fs_archives: bool = True,
+    include_synced_roots: bool = True,
+    include_local_harnesses: bool = True,
+    include_fs_metadata: bool = True,
+    dry_run: bool = False,
+    log=print,
+) -> dict[str, Any]:
+    """Local-first workstation session UID & copy registration using `synced_locations` (ZERO SMB walks, ZERO message writes).
+
+    Runs on a host with fast local copies (`alex-pc`, `alex-laptop`, `alex-mac`):
+      1. Resolves this host's synced `Downloads` and `SD.agents` folders dynamically via `d26.fs.links` (`synced_to`)
+         and `RAN/_config/services/dagster.yaml` (never hardcoded paths, never SMB mounts).
+      2. Indexes locally hydrated archives (`Downloads` privacy exports + any local `d26.fs` archives) and ties
+         every UID & copy descriptor directly to its canonical server URI (`smb://s1.karel.in/...`, `m365://...`).
+      3. Scans local synced `SD.agents` + native local harness directories (`~/.claude`, `~/.codex`, `~/.gemini`,
+         `~/.hermes/state.db`, `~/.openclaw/.../openclaw-agent.sqlite`) incrementally, skipping unchanged files.
+      4. Optionally runs `register_d26_fs_metadata_uids` for pure Postgres metadata linkage.
+    """
+    this_host = socket.gethostname().split(".")[0].casefold()
+    synced_rules = load_synced_location_rules(d26_pg_url)
+
+    local_archives: list[Path] = []
+    seen_arc: set[str] = set()
+    for ep in extra_archives:
+        p = Path(ep)
+        if p.is_file() and not is_offline_placeholder(p):
+            rk = os.path.normcase(str(p.resolve()))
+            if rk not in seen_arc:
+                seen_arc.add(rk)
+                local_archives.append(p)
+
+    local_roots: list[tuple[Path, str]] = []
+    seen_root: set[str] = set()
+
+    def _add_root(path: Path, label: str) -> None:
+        if not path.is_dir():
+            return
+        rk = os.path.normcase(str(path.resolve()))
+        if rk not in seen_root:
+            seen_root.add(rk)
+            local_roots.append((path, label))
+
+    if include_synced_roots:
+        for loc_u, rem_u in synced_rules:
+            disk = _file_uri_to_local_disk_path(loc_u, this_host)
+            if not disk:
+                continue
+            rem_low = rem_u.rstrip("/").casefold()
+            p = Path(disk)
+            if not p.is_dir():
+                continue
+            if rem_low.endswith("/downloads"):
+                for entry in sorted(p.iterdir()):
+                    if entry.is_file() and not is_offline_placeholder(entry) and is_probable_llm_archive_uri(str(entry)):
+                        rk = os.path.normcase(str(entry.resolve()))
+                        if rk not in seen_arc:
+                            seen_arc.add(rk)
+                            local_archives.append(entry)
+            elif rem_low.endswith("/sd.agents"):
+                _add_root(p, "SD.agents")
+
+    if include_local_harnesses:
+        home = Path.home()
+        for rel, label in (
+            (".claude/projects", f"{this_host}/.claude"),
+            (".codex/sessions", f"{this_host}/.codex"),
+            (".codex/archived_sessions", f"{this_host}/.codex/archived_sessions"),
+            (".gemini/antigravity-cli/brain", f"{this_host}/agy-cli"),
+            (".gemini/antigravity/brain", f"{this_host}/agy"),
+            (".gemini/tmp", f"{this_host}/.gemini/tmp"),
+            (".hermes/sessions", f"{this_host}/.hermes"),
+        ):
+            _add_root(home / rel, label)
+        oc_agents = home / ".openclaw" / "agents"
+        if oc_agents.is_dir():
+            for agent_dir in sorted(oc_agents.iterdir()):
+                if agent_dir.is_dir():
+                    _add_root(agent_dir / "sessions", f"{this_host}/.openclaw/{agent_dir.name}")
+
+    for er in extra_roots:
+        ep = Path(er)
+        if ep.is_dir():
+            _add_root(ep, ep.name)
+
+    archive_summary: dict[str, Any] = {"archives_processed": 0, "archives_skipped_known": 0}
+    if include_fs_archives or local_archives:
+        archive_summary = register_d26_fs_archives_uids(
+            d26_pg_url,
+            extra_archives=local_archives,
+            synced_rules=synced_rules,
+            allow_smb_mounts=False,
+            dry_run=dry_run,
+            log=log,
+        )
+
+    known_file_sizes, _ = load_registered_copy_signatures(d26_pg_url)
+
+    root_ins = 0
+    root_upd = 0
+    root_copies = 0
+    root_links = 0
+    files_scanned = 0
+    files_unchanged = 0
+    roots_scanned: list[str] = []
+
+    for rpath, rlabel in local_roots:
+        roots_scanned.append(str(rpath))
+        obs, st = collect_local_root_copies(
+            rpath,
+            source_label="local_register",
+            source_root_label=rlabel,
+            synced_rules=synced_rules,
+            known_file_sizes=known_file_sizes,
+            log=log,
+        )
+        files_scanned += int(st.get("files_scanned", 0))
+        files_unchanged += int(st.get("files_unchanged", 0))
+        if obs:
+            rs = register_session_copies_to_d26(
+                obs,
+                d26_pg_url,
+                managed_by=f"local_register_{this_host}",
+                dry_run=dry_run,
+                log=log,
+            )
+            root_ins += int(rs["sessions_inserted"])
+            root_upd += int(rs["sessions_updated"])
+            root_copies += int(rs["copies_added"])
+            root_links += int(rs["links_inserted"])
+
+    sqlite_obs: list[dict[str, Any]] = []
+    if include_local_harnesses:
+        home = Path.home()
+        hermes_db = home / ".hermes" / "state.db"
+        if hermes_db.is_file():
+            sqlite_obs.extend(
+                collect_hermes_sqlite_copies(
+                    hermes_db,
+                    host=this_host,
+                    uri_prefix=f"sqlite://{this_host}/.hermes/state.db",
+                )
+            )
+        oc_agents = home / ".openclaw" / "agents"
+        if oc_agents.is_dir():
+            for agent_dir in sorted(oc_agents.iterdir()):
+                dbp = agent_dir / "agent" / "openclaw-agent.sqlite"
+                if dbp.is_file():
+                    sqlite_obs.extend(
+                        collect_openclaw_sqlite_copies(dbp, agent_name=agent_dir.name, host=this_host)
+                    )
+    sqlite_summary: dict[str, Any] = {"sessions_inserted": 0, "sessions_updated": 0, "copies_added": 0}
+    if sqlite_obs:
+        sqlite_summary = register_session_copies_to_d26(
+            sqlite_obs,
+            d26_pg_url,
+            managed_by=f"local_register_{this_host}",
+            dry_run=dry_run,
+            log=log,
+        )
+
+    fs_meta_summary: dict[str, Any] = {}
+    if include_fs_metadata:
+        fs_meta_summary = register_d26_fs_metadata_uids(d26_pg_url, dry_run=dry_run, log=log)
+
+    return {
+        "host": this_host,
+        "synced_rules_loaded": len(synced_rules),
+        "roots_scanned": roots_scanned,
+        "files_scanned": files_scanned,
+        "files_unchanged": files_unchanged,
+        "archives_processed": int(archive_summary.get("archives_processed", 0)),
+        "archives_skipped_known": int(archive_summary.get("archives_skipped_known", 0)),
+        "archives_recognized_in_fs": int(archive_summary.get("archives_recognized_in_fs", 0)),
+        "sessions_inserted": (
+            int(archive_summary.get("sessions_inserted", 0))
+            + root_ins
+            + int(sqlite_summary.get("sessions_inserted", 0))
+            + int(fs_meta_summary.get("sessions_inserted", 0))
+        ),
+        "sessions_updated": (
+            int(archive_summary.get("sessions_updated", 0))
+            + root_upd
+            + int(sqlite_summary.get("sessions_updated", 0))
+            + int(fs_meta_summary.get("sessions_updated", 0))
+        ),
+        "copies_added": (
+            int(archive_summary.get("copies_added", 0))
+            + root_copies
+            + int(sqlite_summary.get("copies_added", 0))
+            + int(fs_meta_summary.get("copies_added", 0))
+        ),
+        "links_inserted": (
+            int(archive_summary.get("links_inserted", 0))
+            + root_links
+            + int(fs_meta_summary.get("links_inserted", 0))
+        ),
+        "dry_run": dry_run,
     }

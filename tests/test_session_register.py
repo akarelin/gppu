@@ -1,0 +1,157 @@
+"""Unit tests for local-first synced_locations resolution & metadata-only session UID registration."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+from gppu.sessions.archives import _build_archive_prefix_map, resolve_archive_uri_to_local_path
+from gppu.sessions.register import (
+    collect_archive_uid_copies,
+    collect_local_root_copies,
+    resolve_canonical_uri,
+    resolve_local_copy_for_uri,
+)
+
+
+def test_resolve_canonical_uri_uses_dynamic_synced_rules() -> None:
+    rules = [
+        ("file://alex-pc/D:/OneDrive - Karelin/Tech", "m365://karelin/sharepoint/teams/Alex/files/Tech"),
+        ("file://alex-pc/D:/OneDrive - Karelin", "m365://karelin/sharepoint/personal/alex_karelin_com/files/Documents"),
+        ("file://alex-pc/D:/Downloads", "smb://s1.karel.in/Downloads"),
+        ("file://alex-pc/D:/SD.agents", "smb://s1.karel.in/SD.agents"),
+    ]
+    # Deepest OneDrive synced subfolder wins over parent OneDrive root
+    assert (
+        resolve_canonical_uri(
+            "D:/OneDrive - Karelin/Tech/exports/chatgpt.zip",
+            synced_rules=rules,
+            this_host="alex-pc",
+        )
+        == "m365://karelin/sharepoint/teams/Alex/files/Tech/exports/chatgpt.zip"
+    )
+    # Synology Drive synced folders tie to canonical smb://s1.karel.in/...
+    assert (
+        resolve_canonical_uri(
+            r"D:\Downloads\export-2026.zip",
+            synced_rules=rules,
+            this_host="alex-pc",
+        )
+        == "smb://s1.karel.in/Downloads/export-2026.zip"
+    )
+    assert (
+        resolve_canonical_uri(
+            "file://alex-pc/D:/SD.agents/dotCodex/sessions/2026/12/12/rollout-abc.jsonl.zst",
+            synced_rules=rules,
+            this_host="alex-pc",
+        )
+        == "smb://s1.karel.in/SD.agents/dotCodex/sessions/2026/12/12/rollout-abc.jsonl.zst"
+    )
+    # Unsynced local path remains file://<host>/...
+    assert (
+        resolve_canonical_uri(
+            "file://alex-pc/C:/Users/Alex/.claude/projects/p1/s1.jsonl",
+            synced_rules=rules,
+            this_host="alex-pc",
+        )
+        == "file://alex-pc/C:/Users/Alex/.claude/projects/p1/s1.jsonl"
+    )
+
+
+def test_resolve_local_copy_for_uri_local_first_and_no_smb_by_default(tmp_path: Path) -> None:
+    downloads_dir = tmp_path / "Downloads"
+    downloads_dir.mkdir()
+    export_zip = downloads_dir / "chatgpt.zip"
+    export_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    local_uri = f"file://alex-pc/{downloads_dir.as_posix()}"
+    rules = [(local_uri, "smb://s1.karel.in/Downloads")]
+
+    # On alex-pc: resolves canonical server URI -> local hydrated file
+    resolved = resolve_local_copy_for_uri(
+        "smb://s1.karel.in/Downloads/chatgpt.zip",
+        synced_rules=rules,
+        this_host="alex-pc",
+        allow_smb_mounts=False,
+    )
+    assert resolved is not None
+    assert resolved.resolve() == export_zip.resolve()
+
+    # On trix (different host, no local synced copy, allow_smb_mounts=False): returns None (never walks SMB!)
+    resolved_trix = resolve_local_copy_for_uri(
+        "smb://s1.karel.in/Downloads/chatgpt.zip",
+        synced_rules=rules,
+        this_host="trix",
+        allow_smb_mounts=False,
+    )
+    assert resolved_trix is None
+
+
+def test_build_archive_prefix_map_prefers_local_synced_copy_over_smb(tmp_path: Path) -> None:
+    local_dl = tmp_path / "LocalDownloads"
+    local_dl.mkdir()
+    f = local_dl / "batch.zip"
+    f.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    rules = [(f"file://alex-pc/{local_dl.as_posix()}", "smb://s1.karel.in/Downloads")]
+    pmap = _build_archive_prefix_map(
+        locations={},
+        synced_rules=rules,
+        this_host="alex-pc",
+        allow_smb_mounts=False,
+    )
+    hit = resolve_archive_uri_to_local_path("smb://s1.karel.in/Downloads/batch.zip", pmap, this_host="alex-pc")
+    assert hit is not None
+    assert hit.resolve() == f.resolve()
+
+
+def test_collect_archive_and_local_root_tie_to_canonical_server_uri(tmp_path: Path) -> None:
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    zpath = dl / "chatgpt-export.zip"
+    payload = [
+        {
+            "id": "conv-sync-test-1",
+            "title": "Synced Export Session",
+            "create_time": 1765550000.0,
+            "update_time": 1765550120.0,
+            "current_node": "n2",
+            "mapping": {
+                "n1": {
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": 1765550000.0,
+                        "content": {"parts": ["hello"]},
+                    }
+                },
+                "n2": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "create_time": 1765550120.0,
+                        "content": {"parts": ["world"]},
+                    }
+                },
+            },
+        }
+    ]
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("conversations.json", json.dumps(payload))
+
+    import socket
+
+    here = socket.gethostname().split(".")[0].casefold()
+    rules = [(f"file://{here}/{dl.as_posix()}", "smb://s1.karel.in/Downloads")]
+
+    obs, stats = collect_archive_uid_copies(zpath, synced_rules=rules)
+    assert len(obs) == 1
+    assert stats["archive_uri"] == "smb://s1.karel.in/Downloads/chatgpt-export.zip"
+    assert obs[0]["archive_uri"] == "smb://s1.karel.in/Downloads/chatgpt-export.zip"
+    assert obs[0]["copy_key"] == "smb://s1.karel.in/Downloads/chatgpt-export.zip!conversations.json"
+
+    # Also test loose conversations.json in synced root
+    loose = dl / "20261212-conversations.json"
+    loose.write_text(json.dumps(payload), encoding="utf-8")
+    root_obs, _ = collect_local_root_copies(dl, synced_rules=rules)
+    assert len(root_obs) == 1
+    assert root_obs[0]["copy_key"] == "smb://s1.karel.in/Downloads/20261212-conversations.json"

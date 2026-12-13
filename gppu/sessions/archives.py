@@ -34,6 +34,7 @@ from ..fs.archives import (
     DEFAULT_MAX_STREAM_BYTES,
     ArchiveListing,
     detect_archive_format,
+    is_offline_placeholder,
     list_archive,
     read_gppufs_sidecar,
 )
@@ -663,15 +664,79 @@ def _pg_url_for_host_db(connections_data: Mapping[str, Any], host: str, database
     raise KeyError(f"external table host {host!r} is not declared under postgres in connections.yaml")
 
 
-def _build_archive_prefix_map(locations: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
-    """Build `(uri_prefix_lower, local_mount_root)` translation rules from `RAN/_config/topology/locations.yaml`."""
+def _file_uri_to_local_disk_path(uri: str, this_host: str) -> str | None:
+    """Convert `file://<this_host>/<path>` to its local OS path string, or `None` if another host/scheme."""
+    raw = unquote(str(uri or "").strip()).replace("\\", "/").rstrip("/")
+    if not raw.lower().startswith("file://"):
+        return None
+    rest = raw[7:]
+    h_part, _, tail = rest.partition("/")
+    if h_part.strip().casefold() != this_host.casefold() or not tail:
+        return None
+    tail = re.sub(r"^([A-Za-z]:)/+", r"\1/", tail)
+    if re.match(r"^[A-Za-z]:(?:/|$)", tail):
+        return tail.rstrip("/")
+    return "/" + tail.lstrip("/")
+
+
+def _is_smb_mount_path(path_str: str) -> bool:
+    low = str(path_str or "").replace("\\", "/").lower()
+    return low.startswith(("//", "/mnt/s1", "/mnt/s9", "/volumes/s1", "/volumes/s9"))
+
+
+def _build_archive_prefix_map(
+    locations: Mapping[str, Any] | None = None,
+    *,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+    this_host: str | None = None,
+    allow_smb_mounts: bool = True,
+) -> list[tuple[str, str]]:
+    """Build `(uri_prefix_lower, local_root)` translation rules, preferring hydrated synced local copies on this host."""
     from .. import detect_os, glob as gppu_glob
 
+    here = (this_host or socket.gethostname().split(".")[0]).casefold()
+    local_pairs: list[tuple[str, str]] = []
+    smb_pairs: list[tuple[str, str]] = []
+
+    # 1. Synced location rules for this host (local-first: remote server URI -> local synced folder on this host)
+    eff_synced: list[tuple[str, str]] = []
+    if synced_rules is not None:
+        eff_synced.extend(synced_rules)
+    else:
+        try:
+            dag = gppu_glob("dagster") or {}
+        except Exception:
+            dag = {}
+        fs_node = dag.get("fs") if isinstance(dag, Mapping) else None
+        if isinstance(fs_node, Mapping):
+            for entry in fs_node.get("local_roots") or ():
+                if isinstance(entry, Mapping) and entry.get("uri") and entry.get("synced_to_uri"):
+                    eff_synced.append((str(entry["uri"]).rstrip("/"), str(entry["synced_to_uri"]).rstrip("/")))
+            for entry in fs_node.get("synced_locations") or ():
+                if isinstance(entry, Mapping) and entry.get("local_uri") and entry.get("remote_uri"):
+                    eff_synced.append((str(entry["local_uri"]).rstrip("/"), str(entry["remote_uri"]).rstrip("/")))
+            sd_node = fs_node.get("synology_drive")
+            if isinstance(sd_node, Mapping):
+                for entry in sd_node.get("synced_locations") or ():
+                    if isinstance(entry, Mapping) and entry.get("local_uri") and entry.get("remote_uri"):
+                        eff_synced.append((str(entry["local_uri"]).rstrip("/"), str(entry["remote_uri"]).rstrip("/")))
+
+    for local_u, remote_u in eff_synced:
+        local_disk = _file_uri_to_local_disk_path(local_u, here)
+        if not local_disk or _is_smb_mount_path(local_disk):
+            continue
+        rem_clean = str(remote_u).rstrip("/")
+        if rem_clean:
+            local_pairs.append((rem_clean.lower(), local_disk))
+            # Also accept short hostname alias smb://s1/<share> for smb://s1.karel.in/<share>
+            if rem_clean.lower().startswith("smb://s1.karel.in/"):
+                local_pairs.append(("smb://s1/" + rem_clean[len("smb://s1.karel.in/"):].lower(), local_disk))
+
+    # 2. Declared locations.yaml mappings
     if locations is None:
         locations = gppu_glob("locations") or {}
     platform = detect_os().value
     target_key = f"local/{platform}"
-    pairs: list[tuple[str, str]] = []
     for loc in locations.values():
         if not isinstance(loc, dict):
             continue
@@ -679,29 +744,36 @@ def _build_archive_prefix_map(locations: Mapping[str, Any] | None = None) -> lis
         if not local_root or str(local_root).startswith("~"):
             continue
         dst = str(local_root).replace("\\", "/").rstrip("/")
+        is_smb = _is_smb_mount_path(dst)
+        if is_smb and not allow_smb_mounts:
+            continue
+        bucket = smb_pairs if is_smb else local_pairs
         for k, v in loc.items():
             if not isinstance(v, str) or not v.strip() or v.startswith("~"):
                 continue
             if k.startswith("local/") or k.startswith("ssh/"):
-                pairs.append((v.replace("\\", "/").rstrip("/").lower(), dst))
+                bucket.append((v.replace("\\", "/").rstrip("/").lower(), dst))
         smb = loc.get("smb/s1")
         if isinstance(smb, str) and smb.strip():
             share = smb.strip().strip("/")
-            pairs.append((f"smb://s1.karel.in/{share}".lower(), dst))
-            pairs.append((f"smb://s1/{share}".lower(), dst))
-            pairs.append((f"//s1.karel.in/{share}".lower(), dst))
-            pairs.append((f"//s1/{share}".lower(), dst))
-            pairs.append((f"/mnt/s1/{share}".lower(), dst))
-    if platform == "linux":
-        # Direct mounted shares under /mnt/S1 on Linux servers (e.g., trix)
+            bucket.append((f"smb://s1.karel.in/{share}".lower(), dst))
+            bucket.append((f"smb://s1/{share}".lower(), dst))
+            bucket.append((f"//s1.karel.in/{share}".lower(), dst))
+            bucket.append((f"//s1/{share}".lower(), dst))
+            bucket.append((f"/mnt/s1/{share}".lower(), dst))
+
+    if allow_smb_mounts and platform == "linux":
         mnt_s1 = Path("/mnt/S1")
         if mnt_s1.is_dir():
             for child in mnt_s1.iterdir():
                 if child.is_dir():
-                    pairs.append((f"smb://s1.karel.in/{child.name}".lower(), child.as_posix()))
-                    pairs.append((f"smb://s1/{child.name}".lower(), child.as_posix()))
-    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
-    return pairs
+                    smb_pairs.append((f"smb://s1.karel.in/{child.name}".lower(), child.as_posix()))
+                    smb_pairs.append((f"smb://s1/{child.name}".lower(), child.as_posix()))
+
+    # Always prefer hydrated local copies ahead of SMB mounts, longest prefix first within each tier.
+    local_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    smb_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return local_pairs + smb_pairs
 
 
 def normalize_archive_uri(raw_uri: str) -> tuple[str, str | None]:
@@ -746,11 +818,11 @@ def resolve_archive_uri_to_local_path(
     *,
     this_host: str | None = None,
 ) -> Path | None:
-    """Resolve an archive URI or path to an accessible `Path` on the current host, or `None` if remote/unmounted."""
+    """Resolve an archive URI or path to a hydrated local `Path` on the current host, or `None` if remote/offline."""
     if not raw_uri:
         return None
     direct = Path(raw_uri)
-    if direct.is_file():
+    if direct.is_file() and not is_offline_placeholder(direct):
         return direct
 
     canon, host = normalize_archive_uri(raw_uri)
@@ -758,10 +830,10 @@ def resolve_archive_uri_to_local_path(
     for pref, dst_root in prefix_map:
         if low == pref:
             cand = Path(dst_root)
-            return cand if cand.is_file() else None
+            return cand if (cand.is_file() and not is_offline_placeholder(cand)) else None
         if low.startswith(pref + "/"):
             cand = Path(dst_root) / canon[len(pref) + 1 :]
-            if cand.is_file():
+            if cand.is_file() and not is_offline_placeholder(cand):
                 return cand
 
     here = (this_host or socket.gethostname().split(".")[0]).casefold()
@@ -771,18 +843,18 @@ def resolve_archive_uri_to_local_path(
         if h_part.casefold() == here:
             if re.match(r"^[A-Za-z]:/", tail):
                 cand = Path(tail)
-                if cand.is_file():
+                if cand.is_file() and not is_offline_placeholder(cand):
                     return cand
             else:
                 cand = Path("/" + tail.lstrip("/"))
-                if cand.is_file():
+                if cand.is_file() and not is_offline_placeholder(cand):
                     return cand
         # Also test prefix map against the raw tail path (e.g., D:/SD.agents -> /mnt/S1/SD.agents on Linux)
         tail_low = tail.lower()
         for pref, dst_root in prefix_map:
             if tail_low.startswith(pref + "/"):
                 cand = Path(dst_root) / tail[len(pref) + 1 :]
-                if cand.is_file():
+                if cand.is_file() and not is_offline_placeholder(cand):
                     return cand
     return None
 
