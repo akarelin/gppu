@@ -2472,3 +2472,413 @@ def register_local_host_session_uids(
         ),
         "dry_run": dry_run,
     }
+
+
+_FM_KEY_VAL_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_MANUS_DATE_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.+)$")
+_GENSPARK_URL_ID_RE = re.compile(
+    r"https://www\.genspark\.ai/(?:agents\?id=|[a-z_]+/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.I,
+)
+_GENSPARK_MD_UUID_RE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[_ -]+(.+)\.md$",
+    re.I,
+)
+_HTML_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+
+
+def _parse_simple_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse lightweight YAML frontmatter from exported Markdown conversations without failing on unescaped quotes."""
+    if not text.startswith("---"):
+        return {}, text
+    lines = text.splitlines()
+    end_idx = None
+    for idx in range(1, min(len(lines), 40)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    meta: dict[str, str] = {}
+    cur_key: str | None = None
+    for ln in lines[1:end_idx]:
+        m = _FM_KEY_VAL_RE.match(ln)
+        if m:
+            k = m.group(1).strip().lower()
+            v = m.group(2).strip().strip('"').strip("'")
+            meta[k] = v
+            cur_key = k
+        elif cur_key and ln.strip():
+            meta[cur_key] = (meta[cur_key] + " " + ln.strip().strip('"').strip("'")).strip()
+    body = "\n".join(lines[end_idx + 1 :])
+    return meta, body
+
+
+def _parse_manus_ts(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.endswith(" UTC"):
+        s = s[:-4].strip() + "+00:00"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        s = s + "T00:00:00+00:00"
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?", s):
+        s = s.replace(" ", "T") + "+00:00"
+    return valid_session_time(s)
+
+
+def _manus_obs_from_md(
+    text: str,
+    *,
+    copy_key: str,
+    file_size: int,
+    source_root: str,
+    folder_name: str = "",
+    archive_uri: str | None = None,
+    member_path: str | None = None,
+    archive_mtime: datetime | None = None,
+    fallback_mtime: datetime | None = None,
+) -> dict[str, Any] | None:
+    fm, body = _parse_simple_frontmatter(text)
+    uid = fm.get("task_id") or fm.get("id")
+    if not uid:
+        return None
+    title = _no_nul(first_line(fm.get("title") or "")) or None
+    began = _parse_manus_ts(fm.get("created_at") or fm.get("date_created"))
+    ended = _parse_manus_ts(fm.get("updated_at") or fm.get("date_last_activity"))
+    if began is None and folder_name:
+        m_dir = _MANUS_DATE_DIR_RE.match(folder_name)
+        if m_dir:
+            began = _parse_manus_ts(m_dir.group(1))
+    if began is None:
+        began = fallback_mtime or archive_mtime
+    if ended is None:
+        ended = began
+    turns = len(re.findall(r"(?m)^###\s+(?:User|Assistant)\b", body))
+    model = fm.get("model") or None
+    return {
+        "uid": str(uid).strip(),
+        "harness": "manus",
+        "parent_uid": None,
+        "subagent": False,
+        "copy_key": copy_key,
+        "address": copy_key,
+        "source": "manus_export",
+        "source_root": source_root,
+        "archive_uri": archive_uri,
+        "member_path": member_path,
+        "archive_mtime": _to_iso_utc(archive_mtime),
+        "file_size": file_size,
+        "lines": len(text.splitlines()),
+        "turns": turns or None,
+        "messages": turns or None,
+        "began_at": began,
+        "ended_at": ended,
+        "title": title,
+        "topic": title,
+        "models": [model] if model else [],
+        "relation": "copy",
+    }
+
+
+def _manus_obs_from_json_bytes(
+    raw_bytes: bytes,
+    *,
+    copy_key_prefix: str,
+    file_size: int,
+    source_root: str,
+    archive_uri: str | None = None,
+    member_path: str | None = None,
+    archive_mtime: datetime | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"), strict=False)
+    except ValueError:
+        return []
+    tasks = data.get("tasks") if isinstance(data, Mapping) else (data if isinstance(data, list) else None)
+    if not isinstance(tasks, list):
+        return []
+    out: list[dict[str, Any]] = []
+    arc_iso = _to_iso_utc(archive_mtime)
+    for t in tasks:
+        if not isinstance(t, Mapping):
+            continue
+        uid = str(t.get("task_id") or t.get("id") or "").strip()
+        if not uid:
+            continue
+        title = _no_nul(first_line(str(t.get("title") or ""))) or None
+        began = _parse_manus_ts(t.get("created_at") or t.get("date_created")) or archive_mtime
+        ended = _parse_manus_ts(t.get("updated_at") or t.get("date_last_activity")) or began
+        model = str(t.get("model") or "").strip() or None
+        out.append({
+            "uid": uid,
+            "harness": "manus",
+            "parent_uid": None,
+            "subagent": False,
+            "copy_key": copy_key_prefix,
+            "address": copy_key_prefix,
+            "source": "manus_export",
+            "source_root": source_root,
+            "archive_uri": archive_uri,
+            "member_path": member_path,
+            "archive_mtime": arc_iso,
+            "file_size": file_size,
+            "began_at": began,
+            "ended_at": ended,
+            "title": title,
+            "topic": title,
+            "models": [model] if model else [],
+            "relation": "copy",
+        })
+    return out
+
+
+def collect_manus_copies(
+    roots_or_archives: Sequence[str | Path],
+    *,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect metadata-only Manus task/session copies from local export folders (`conversation.md`, `manus*_export.json`) and `.zip` archives."""
+    eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(None)
+    observations: list[dict[str, Any]] = []
+    for raw_target in roots_or_archives:
+        p = Path(raw_target)
+        if not p.exists():
+            continue
+        if p.is_file() and p.suffix.lower() == ".zip":
+            st = p.stat()
+            arc_mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            eff_uri = _canonical_copy_uri(p, synced_rules=eff_rules)
+            with zipfile.ZipFile(p, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or info.file_size <= 0:
+                        continue
+                    mp = info.filename.replace("\\", "/").lstrip("/")
+                    base = posixpath.basename(mp).lower()
+                    if base == "conversation.md":
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        obs = _manus_obs_from_md(
+                            txt,
+                            copy_key=f"{eff_uri}!{mp}",
+                            file_size=int(info.file_size),
+                            source_root=f"archive/{p.name}",
+                            folder_name=posixpath.basename(posixpath.dirname(mp)),
+                            archive_uri=eff_uri,
+                            member_path=mp,
+                            archive_mtime=arc_mtime,
+                        )
+                        if obs:
+                            observations.append(obs)
+                    elif base in ("manus_export.json", "manus_readonly_export.json"):
+                        observations.extend(
+                            _manus_obs_from_json_bytes(
+                                zf.read(info),
+                                copy_key_prefix=f"{eff_uri}!{mp}",
+                                file_size=int(info.file_size),
+                                source_root=f"archive/{p.name}",
+                                archive_uri=eff_uri,
+                                member_path=mp,
+                                archive_mtime=arc_mtime,
+                            )
+                        )
+            continue
+        if p.is_dir():
+            for fp in sorted(p.rglob("*")):
+                if not fp.is_file():
+                    continue
+                low = fp.name.lower()
+                if low == "conversation.md":
+                    st = fp.stat()
+                    txt = fp.read_text(encoding="utf-8", errors="replace")
+                    obs = _manus_obs_from_md(
+                        txt,
+                        copy_key=_canonical_copy_uri(fp, synced_rules=eff_rules),
+                        file_size=int(st.st_size),
+                        source_root=p.name,
+                        folder_name=fp.parent.name,
+                        fallback_mtime=datetime.fromtimestamp(st.st_mtime, tz=UTC),
+                    )
+                    if obs:
+                        observations.append(obs)
+                elif low in ("manus_export.json", "manus_readonly_export.json"):
+                    st = fp.stat()
+                    observations.extend(
+                        _manus_obs_from_json_bytes(
+                            fp.read_bytes(),
+                            copy_key_prefix=_canonical_copy_uri(fp, synced_rules=eff_rules),
+                            file_size=int(st.st_size),
+                            source_root=p.name,
+                            archive_mtime=datetime.fromtimestamp(st.st_mtime, tz=UTC),
+                        )
+                    )
+    return observations
+
+
+def collect_genspark_copies(
+    paths: Sequence[str | Path],
+    *,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect metadata-only GenSpark session copies from `genspark_full_*.json`, saved `.html` snapshots, and exported `.md` files."""
+    eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(None)
+    observations: list[dict[str, Any]] = []
+    files: list[Path] = []
+    seen_files: set[str] = set()
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            continue
+        cands = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+        for fp in cands:
+            rk = os.path.normcase(str(fp.resolve()))
+            if rk not in seen_files:
+                seen_files.add(rk)
+                files.append(fp)
+
+    for fp in files:
+        low = fp.name.lower()
+        st = fp.stat()
+        mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+        ckey = _canonical_copy_uri(fp, synced_rules=eff_rules)
+        if low.endswith(".json") and "genspark" in low:
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8", errors="replace"), strict=False)
+            except ValueError:
+                continue
+            convs = data.get("conversations") if isinstance(data, Mapping) else (data if isinstance(data, list) else None)
+            if not isinstance(convs, list):
+                continue
+            for c in convs:
+                if not isinstance(c, Mapping):
+                    continue
+                uid = str(c.get("id") or c.get("uuid") or "").strip()
+                if not uid:
+                    continue
+                msgs = c.get("messages") if isinstance(c.get("messages"), list) else []
+                times = [vt for vt in (valid_session_time(c.get("created_at")), valid_session_time(c.get("updated_at"))) if vt]
+                for m in msgs:
+                    if isinstance(m, Mapping):
+                        vt = valid_session_time(m.get("timestamp") or m.get("created_at"))
+                        if vt:
+                            times.append(vt)
+                title = _no_nul(first_line(str(c.get("title") or ""))) or None
+                observations.append({
+                    "uid": uid,
+                    "harness": "genspark",
+                    "parent_uid": None,
+                    "subagent": False,
+                    "copy_key": ckey,
+                    "address": ckey,
+                    "source": "genspark_export",
+                    "source_root": fp.parent.name,
+                    "file_size": int(st.st_size),
+                    "lines": len(msgs) or None,
+                    "turns": len(msgs) or None,
+                    "messages": len(msgs) or None,
+                    "began_at": min(times) if times else mtime,
+                    "ended_at": max(times) if times else mtime,
+                    "title": title,
+                    "topic": title,
+                    "models": [],
+                    "relation": "copy",
+                })
+        elif low.endswith(".html") and "genspark" in low:
+            head = fp.read_text(encoding="utf-8", errors="replace")[:16000]
+            m_id = _GENSPARK_URL_ID_RE.search(head)
+            if not m_id:
+                continue
+            uid = m_id.group(1).lower()
+            m_t = _HTML_TITLE_RE.search(head)
+            title = _no_nul(first_line(m_t.group(1) if m_t else fp.stem)) or None
+            observations.append({
+                "uid": uid,
+                "harness": "genspark",
+                "parent_uid": None,
+                "subagent": False,
+                "copy_key": ckey,
+                "address": ckey,
+                "source": "genspark_html",
+                "source_root": fp.parent.name,
+                "file_size": int(st.st_size),
+                "began_at": mtime,
+                "ended_at": mtime,
+                "title": title,
+                "topic": title,
+                "models": [],
+                "relation": "copy",
+            })
+        elif low.endswith(".md"):
+            m_md = _GENSPARK_MD_UUID_RE.match(fp.name)
+            if m_md:
+                uid = m_md.group(1).lower()
+                title = _no_nul(first_line(m_md.group(2).replace("_", " "))) or None
+                observations.append({
+                    "uid": uid,
+                    "harness": "genspark",
+                    "parent_uid": None,
+                    "subagent": False,
+                    "copy_key": ckey,
+                    "address": ckey,
+                    "source": "genspark_md",
+                    "source_root": fp.parent.name,
+                    "file_size": int(st.st_size),
+                    "began_at": mtime,
+                    "ended_at": mtime,
+                    "title": title,
+                    "topic": title,
+                    "models": [],
+                    "relation": "copy",
+                })
+    return observations
+
+
+def collect_monica_copies(
+    roots: Sequence[str | Path],
+    *,
+    synced_rules: Sequence[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect metadata-only Monica (`monica.im` / `ButterflyEffect.md`) session copies from Markdown YAML frontmatter."""
+    eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(None)
+    observations: list[dict[str, Any]] = []
+    for raw_root in roots:
+        p = Path(raw_root)
+        if not p.is_dir():
+            continue
+        for fp in sorted(p.glob("*.md")):
+            if not fp.is_file():
+                continue
+            st = fp.stat()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            fm, body = _parse_simple_frontmatter(txt)
+            raw_cid = fm.get("conversation_id") or ""
+            url = fm.get("url") or ""
+            if not raw_cid and "monica.im" not in url.lower():
+                continue
+            uid = re.sub(r"^conv:", "", raw_cid, flags=re.I).strip()
+            if not uid:
+                continue
+            title = _no_nul(first_line(fm.get("title") or "")) or None
+            began = _parse_manus_ts(fm.get("date")) or valid_session_time(fm.get("exported_at")) or datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            ended = valid_session_time(fm.get("exported_at")) or began
+            ckey = _canonical_copy_uri(fp, synced_rules=eff_rules)
+            observations.append({
+                "uid": uid,
+                "harness": "monica",
+                "parent_uid": None,
+                "subagent": False,
+                "copy_key": ckey,
+                "address": ckey,
+                "source": "monica_export",
+                "source_root": p.name,
+                "file_size": int(st.st_size),
+                "lines": len(txt.splitlines()),
+                "began_at": began,
+                "ended_at": ended,
+                "title": title,
+                "topic": title,
+                "models": [],
+                "relation": "copy",
+            })
+    return observations

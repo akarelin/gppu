@@ -9,7 +9,10 @@ from pathlib import Path
 from gppu.sessions.archives import _build_archive_prefix_map, resolve_archive_uri_to_local_path
 from gppu.sessions.register import (
     collect_archive_uid_copies,
+    collect_genspark_copies,
     collect_local_root_copies,
+    collect_manus_copies,
+    collect_monica_copies,
     resolve_canonical_uri,
     resolve_local_copy_for_uri,
 )
@@ -155,3 +158,53 @@ def test_collect_archive_and_local_root_tie_to_canonical_server_uri(tmp_path: Pa
     root_obs, _ = collect_local_root_copies(dl, synced_rules=rules)
     assert len(root_obs) == 1
     assert root_obs[0]["copy_key"] == "smb://s1.karel.in/Downloads/20261212-conversations.json"
+
+
+def test_collect_manus_genspark_monica_oneoffs(tmp_path: Path) -> None:
+    # Manus folder + zip
+    m_dir = tmp_path / "Manus" / "2025-04-08_test-task"
+    m_dir.mkdir(parents=True)
+    (m_dir / "conversation.md").write_text(
+        "---\ntask_id: TaskABC123\ntitle: \"Manus Test\"\ncreated_at: 2025-04-08 10:00:00\nupdated_at: 2025-04-08 10:15:00\n---\n\n### User\nHi\n\n### Assistant\nHello\n",
+        encoding="utf-8",
+    )
+    m_obs = collect_manus_copies([tmp_path / "Manus"], synced_rules=[])
+    assert len(m_obs) == 1
+    assert m_obs[0]["harness"] == "manus"
+    assert m_obs[0]["uid"] == "TaskABC123"
+    assert m_obs[0]["turns"] == 2
+
+    # GenSpark json + html
+    gs_dir = tmp_path / "GenSpark"
+    gs_dir.mkdir()
+    (gs_dir / "genspark_full_20250815.json").write_text(
+        json.dumps({
+            "conversations": [{
+                "id": "1815d190-2a2b-4039-83d1-6dd1f751bf88",
+                "title": "GS Backup",
+                "created_at": "2025-08-14T23:36:00Z",
+                "messages": [{"role": "user", "content": "hi", "timestamp": "2025-08-14T23:36:00Z"}],
+            }]
+        }),
+        encoding="utf-8",
+    )
+    (gs_dir / "Genspark - Test.html").write_text(
+        "<title>Genspark - Test</title><a href='https://www.genspark.ai/agents?id=1815d190-2a2b-4039-83d1-6dd1f751bf88'>x</a>",
+        encoding="utf-8",
+    )
+    gs_obs = collect_genspark_copies([gs_dir], synced_rules=[])
+    assert len(gs_obs) == 2
+    assert {o["harness"] for o in gs_obs} == {"genspark"}
+    assert {o["uid"] for o in gs_obs} == {"1815d190-2a2b-4039-83d1-6dd1f751bf88"}
+
+    # Monica frontmatter md
+    mon_dir = tmp_path / "ButterflyEffect.md"
+    mon_dir.mkdir()
+    (mon_dir / "2025-06-13_test.md").write_text(
+        "---\ntitle: \"Monica Chat\"\ndate: \"2025-06-13\"\nurl: \"https://monica.im/home/chat/Monica?convId=conv%3Acd2ba209-127d-474b-8bd2-e46aaa94e3c0\"\nconversation_id: \"conv:cd2ba209-127d-474b-8bd2-e46aaa94e3c0\"\n---\nBody\n",
+        encoding="utf-8",
+    )
+    mon_obs = collect_monica_copies([mon_dir], synced_rules=[])
+    assert len(mon_obs) == 1
+    assert mon_obs[0]["harness"] == "monica"
+    assert mon_obs[0]["uid"] == "cd2ba209-127d-474b-8bd2-e46aaa94e3c0"

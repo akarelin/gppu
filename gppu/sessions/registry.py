@@ -147,6 +147,19 @@ HARNESS_ALIASES: dict[str, str] = {
     "mcp-store": "openviking",
     "copilot": "copilot",
     "chatgpt": "chatgpt",
+    "manus": "manus",
+    "genspark": "genspark",
+    "monica": "monica",
+    "butterflyeffect": "monica",
+    "grok": "grok",
+    "perplexity": "perplexity",
+    "cursor": "cursor",
+    "windsurf": "windsurf",
+    "cline": "cline",
+    "opencode": "opencode",
+    "deepseek": "deepseek",
+    "kimi": "kimi",
+    "poe": "poe",
 }
 
 STORE_TRUST_ORDER: tuple[str, ...] = (
