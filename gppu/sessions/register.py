@@ -83,6 +83,9 @@ EXCLUDED_WALK_DIRS: frozenset[str] = frozenset({
     ".synologyworkingdirectory",
     "backups",
     "tool-results",
+    "steps",
+    "tasks",
+    "scratch",
 })
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -1139,7 +1142,7 @@ def collect_archive_uid_copies(
 
 
 def load_registered_copy_signatures(d26_pg_url: str) -> tuple[dict[str, int], set[str]]:
-    """Load already-registered `(copy_key_lower -> file_size)` and `archive_uri_lower` set from `d26.sessions`."""
+    """Load already-registered `(copy_key_lower -> file_size)` and `archive_uri_lower` set from `d26.sessions` (including tombstoned rows so rejected copies are not re-parsed)."""
     import psycopg2
 
     known_files: dict[str, int] = {}
@@ -1153,9 +1156,7 @@ def load_registered_copy_signatures(d26_pg_url: str) -> tuple[dict[str, int], se
                        f.value->>'archive_uri' AS arc_uri
                 FROM ONLY sessions.sessions s,
                      LATERAL jsonb_each(coalesce(s.meta->'files', '{}'::jsonb)) AS f(key, value)
-                WHERE (coalesce(s.flags, 0) & %s) = 0
-                """,
-                (int(Flags.DELETED),),
+                """
             )
             for k, sz, arc_uri in cur.fetchall():
                 if k:
@@ -1953,18 +1954,17 @@ def register_d26_fs_archives_uids(
                                 archive_name=local_p.name,
                             )
                             rec_kinds = [d.kind for d in rec.datasets]
-                            if rec_kinds:
-                                patch = {
-                                    "archive_indexed": True,
-                                    "archive_index_source": "dagster26_register",
-                                    "archive_content": rec.to_dict(),
-                                    "recognized_datasets": rec_kinds,
-                                    "recognized_categories": list(rec.categories),
-                                    "recognized_summary": rec.summary,
-                                }
-                                recognized_updates.append((json.dumps(patch, ensure_ascii=False), str(fid)))
-                                if any(k in ("chatgpt_export", "claude_export", "llm_sessions", "google_takeout") for k in rec_kinds):
-                                    is_llm = True
+                            patch = {
+                                "archive_indexed": True,
+                                "archive_index_source": "dagster26_register",
+                                "archive_content": rec.to_dict(),
+                                "recognized_datasets": rec_kinds,
+                                "recognized_categories": list(rec.categories),
+                                "recognized_summary": rec.summary,
+                            }
+                            recognized_updates.append((json.dumps(patch, ensure_ascii=False), str(fid)))
+                            if any(k in ("chatgpt_export", "claude_export", "llm_sessions", "google_takeout") for k in rec_kinds):
+                                is_llm = True
 
                 if is_llm:
                     real_k = os.path.normcase(str(local_p.resolve()))
