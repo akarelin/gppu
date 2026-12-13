@@ -1898,13 +1898,14 @@ def register_d26_fs_archives_uids(
     eff_rules = list(synced_rules) if synced_rules is not None else load_synced_location_rules(d26_pg_url)
     this_host = socket.gethostname().split(".")[0].casefold()
 
-    target_archives: dict[str, tuple[Path, str, str | None]] = {}
+    target_archives: dict[str, tuple[Path, str, str | None, int | None]] = {}
 
     with psycopg2.connect(d26_pg_url) as con:
         with con.cursor() as cur:
             cur.execute(
                 """
-                SELECT id::text, meta->>'uri', data->>'archive_indexed', data->'recognized_datasets'
+                SELECT id::text, meta->>'uri', data->>'archive_indexed', data->'recognized_datasets',
+                       (data->>'session_uids_scanned_size')::bigint
                 FROM ONLY fs.files
                 WHERE (coalesce(flags, 0) & %s) = 0
                   AND status <> 'rejected'
@@ -1916,7 +1917,7 @@ def register_d26_fs_archives_uids(
             fs_archives = cur.fetchall()
 
             recognized_updates: list[tuple[str, str]] = []
-            for fid, uri, arc_idx, rd in fs_archives:
+            for fid, uri, arc_idx, rd, scanned_sz in fs_archives:
                 if not uri:
                     continue
                 if any(pat.search(uri) for pat in ARCHIVE_NOISE_PATTERNS):
@@ -1970,7 +1971,12 @@ def register_d26_fs_archives_uids(
                     real_k = os.path.normcase(str(local_p.resolve()))
                     if real_k not in target_archives:
                         canon_u = _canonical_copy_uri(str(uri), synced_rules=eff_rules)
-                        target_archives[real_k] = (local_p, canon_u, str(fid))
+                        target_archives[real_k] = (
+                            local_p,
+                            canon_u,
+                            str(fid),
+                            int(scanned_sz) if scanned_sz is not None else None,
+                        )
 
             if recognized_updates and not dry_run:
                 for patch_json, fid in recognized_updates:
@@ -1990,7 +1996,7 @@ def register_d26_fs_archives_uids(
             real_k = os.path.normcase(str(ep.resolve()))
             if real_k not in target_archives:
                 canon_u = _canonical_copy_uri(ep, synced_rules=eff_rules)
-                target_archives[real_k] = (ep, canon_u, None)
+                target_archives[real_k] = (ep, canon_u, None, None)
 
     known_archives: set[str] = set()
     if skip_known_archives:
@@ -1998,20 +2004,54 @@ def register_d26_fs_archives_uids(
 
     all_obs: list[dict[str, Any]] = []
     archive_reports: list[dict[str, Any]] = []
+    scanned_fs_stamps: list[tuple[str, str]] = []
     archives_skipped_known = 0
-    for local_p, uri, fid in sorted(target_archives.values(), key=lambda t: t[1]):
+    now_iso = datetime.now(UTC).isoformat()
+    for local_p, uri, fid, scanned_sz in sorted(target_archives.values(), key=lambda t: t[1]):
         canon_arc = _canonical_copy_uri(uri or local_p, synced_rules=eff_rules).rstrip("/").casefold()
-        if skip_known_archives and canon_arc in known_archives:
+        try:
+            cur_sz = int(local_p.stat().st_size)
+        except OSError:
+            continue
+        if skip_known_archives and (
+            canon_arc in known_archives or (scanned_sz is not None and scanned_sz == cur_sz)
+        ):
             archives_skipped_known += 1
             continue
         obs, st = collect_archive_uid_copies(local_p, archive_uri=uri, synced_rules=eff_rules, log=log)
         if fid:
             for o in obs:
                 o["fs_file_id"] = fid
+            scanned_fs_stamps.append(
+                (
+                    json.dumps(
+                        {
+                            "session_uids_scanned_size": cur_sz,
+                            "session_uids_scanned_at": now_iso,
+                            "session_uids_observations": len(obs),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    fid,
+                )
+            )
         all_obs.extend(obs)
         archive_reports.append(st)
 
     reg_summary = register_session_copies_to_d26(all_obs, d26_pg_url, dry_run=dry_run, log=log)
+    if scanned_fs_stamps and not dry_run:
+        with psycopg2.connect(d26_pg_url) as con:
+            with con.cursor() as cur:
+                for patch_json, fid in scanned_fs_stamps:
+                    cur.execute(
+                        f"""
+                        UPDATE fs.files
+                        SET data = coalesce(data, '{{}}'::jsonb) || %s::jsonb, updated = now()
+                        WHERE id = %s::uuid AND (coalesce(flags, 0) & {int(READ_ONLY)}) = 0
+                        """,
+                        (patch_json, fid),
+                    )
+            con.commit()
     return {
         "archives_processed": len(archive_reports),
         "archives_skipped_known": archives_skipped_known,
