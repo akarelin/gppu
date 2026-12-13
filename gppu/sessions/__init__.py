@@ -80,6 +80,7 @@ from .register import (
     collect_hermes_sqlite_copies,
     collect_local_root_copies,
     collect_openclaw_sqlite_copies,
+    load_registered_copy_signatures,
     register_d26_fs_archives_uids,
     register_session_copies_to_d26,
 )
@@ -135,6 +136,7 @@ __all__ = [
     "collect_hermes_sqlite_copies",
     "collect_local_root_copies",
     "collect_openclaw_sqlite_copies",
+    "load_registered_copy_signatures",
     "register_d26_fs_archives_uids",
     "register_session_copies_to_d26",
     # clean

@@ -930,6 +930,33 @@ def collect_archive_uid_copies(
     return observations, stats
 
 
+def load_registered_copy_signatures(d26_pg_url: str) -> tuple[dict[str, int], set[str]]:
+    """Load already-registered `(copy_key_lower -> file_size)` and `archive_uri_lower` set from `d26.sessions`."""
+    import psycopg2
+
+    known_files: dict[str, int] = {}
+    known_archives: set[str] = set()
+    with psycopg2.connect(d26_pg_url) as con:
+        with con.cursor() as cur:
+            cur.execute(
+                """
+                SELECT f.key,
+                       coalesce((f.value->>'file_size')::bigint, (f.value->>'bytes')::bigint, -1) AS sz,
+                       f.value->>'archive_uri' AS arc_uri
+                FROM ONLY sessions.sessions s,
+                     LATERAL jsonb_each(coalesce(s.meta->'files', '{}'::jsonb)) AS f(key, value)
+                WHERE (coalesce(s.flags, 0) & %s) = 0
+                """,
+                (int(Flags.DELETED),),
+            )
+            for k, sz, arc_uri in cur.fetchall():
+                if k:
+                    known_files[str(k).casefold()] = int(sz if sz is not None else -1)
+                if arc_uri:
+                    known_archives.add(str(arc_uri).rstrip("/").casefold())
+    return known_files, known_archives
+
+
 def collect_local_root_copies(
     root_dir: str | Path,
     *,
@@ -938,6 +965,7 @@ def collect_local_root_copies(
     include_exports: bool = True,
     include_jsonl: bool = True,
     exclude_dirs: frozenset[str] = EXCLUDED_WALK_DIRS,
+    known_file_sizes: Mapping[str, int] | None = None,
     max_workers: int | None = None,
     log=print,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -945,7 +973,7 @@ def collect_local_root_copies(
 
     Handles plain `.jsonl`, zstd-compressed `.jsonl.zst` (including Synology `*_Conflict.zst` and
     OpenClaw `*.jsonl.deleted.*.zst`), and loose `conversations*.json` (including date-prefixed exports).
-    Uses fast streaming metadata parsing and multi-core worker pooling for large JSONL trees.
+    Skips unchanged files already registered in `known_file_sizes` for fast incremental runs.
     """
     root = Path(root_dir)
     if not root.exists():
@@ -955,12 +983,26 @@ def collect_local_root_copies(
     export_files: list[Path] = []
     jsonl_files: list[Path] = []
     files_skipped = 0
+    files_unchanged = 0
     errors: list[str] = []
     sr_label = source_root_label or root.name
 
+    def _is_unchanged(fp: Path, st_size: int) -> bool:
+        if not known_file_sizes:
+            return False
+        ckey = _canonical_copy_uri(fp).casefold()
+        prev = known_file_sizes.get(ckey)
+        return prev is not None and prev == st_size
+
     stack: list[Path] = [root] if root.is_dir() else []
     if root.is_file():
-        if include_exports and EXPORT_JSON_RE.match(root.name):
+        try:
+            sz = int(root.stat().st_size)
+        except OSError:
+            sz = 0
+        if sz > 0 and _is_unchanged(root, sz):
+            files_unchanged += 1
+        elif include_exports and EXPORT_JSON_RE.match(root.name):
             export_files.append(root)
         elif include_jsonl and is_session_jsonl_name(root.name) and not is_non_session_jsonl(root.parts, root.name):
             jsonl_files.append(root)
@@ -980,14 +1022,25 @@ def collect_local_root_copies(
                     if low not in exclude_dirs:
                         subdirs.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
-                    if include_exports and EXPORT_JSON_RE.match(entry.name):
-                        export_files.append(Path(entry.path))
-                    elif include_jsonl and is_session_jsonl_name(entry.name):
-                        fp = Path(entry.path)
-                        if is_non_session_jsonl(fp.parts, entry.name):
-                            files_skipped += 1
-                        else:
-                            jsonl_files.append(fp)
+                    is_exp = include_exports and bool(EXPORT_JSON_RE.match(entry.name))
+                    is_jl = include_jsonl and is_session_jsonl_name(entry.name)
+                    if not is_exp and not is_jl:
+                        continue
+                    fp = Path(entry.path)
+                    if is_jl and is_non_session_jsonl(fp.parts, entry.name):
+                        files_skipped += 1
+                        continue
+                    st_size = int(entry.stat(follow_symlinks=False).st_size)
+                    if st_size <= 0:
+                        files_skipped += 1
+                        continue
+                    if _is_unchanged(fp, st_size):
+                        files_unchanged += 1
+                        continue
+                    if is_exp:
+                        export_files.append(fp)
+                    else:
+                        jsonl_files.append(fp)
             except OSError:
                 continue
         stack.extend(reversed(subdirs))
@@ -1033,6 +1086,7 @@ def collect_local_root_copies(
     return observations, {
         "root": str(root),
         "files_scanned": len(export_files) + len(jsonl_files),
+        "files_unchanged": files_unchanged,
         "files_skipped": files_skipped,
         "observations": len(observations),
         "errors": errors,
@@ -1601,6 +1655,7 @@ def register_d26_fs_archives_uids(
     *,
     extra_archives: Sequence[str | Path] = (),
     locations: Mapping[str, Any] | None = None,
+    skip_known_archives: bool = True,
     dry_run: bool = False,
     log=print,
 ) -> dict[str, Any]:
@@ -1703,9 +1758,18 @@ def register_d26_fs_archives_uids(
                 canon_u = _canonical_copy_uri(ep)
                 target_archives[real_k] = (ep, canon_u, None)
 
+    known_archives: set[str] = set()
+    if skip_known_archives:
+        _, known_archives = load_registered_copy_signatures(d26_pg_url)
+
     all_obs: list[dict[str, Any]] = []
     archive_reports: list[dict[str, Any]] = []
+    archives_skipped_known = 0
     for local_p, uri, fid in sorted(target_archives.values(), key=lambda t: t[1]):
+        canon_arc = _canonical_copy_uri(uri or local_p).rstrip("/").casefold()
+        if skip_known_archives and canon_arc in known_archives:
+            archives_skipped_known += 1
+            continue
         obs, st = collect_archive_uid_copies(local_p, archive_uri=uri, log=log)
         if fid:
             for o in obs:
@@ -1716,6 +1780,7 @@ def register_d26_fs_archives_uids(
     reg_summary = register_session_copies_to_d26(all_obs, d26_pg_url, dry_run=dry_run, log=log)
     return {
         "archives_processed": len(archive_reports),
+        "archives_skipped_known": archives_skipped_known,
         "archives_recognized_in_fs": len(recognized_updates),
         "archive_reports": archive_reports,
         **reg_summary,
