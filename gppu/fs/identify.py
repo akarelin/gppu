@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -162,8 +163,11 @@ _LEADING_DATE_RE = re.compile(
 )
 _TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9][A-Za-z0-9_-]*)")
 _GIT_SECTION_RE = re.compile(r'^\s*\[\s*remote\s+"([^"]+)"\s*\]\s*$')
+_GIT_BRANCH_SECTION_RE = re.compile(r'^\s*\[\s*branch\s+"([^"]+)"\s*\]\s*$')
 _GIT_ANY_SECTION_RE = re.compile(r"^\s*\[.+\]\s*$")
 _GIT_URL_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$")
+_GIT_REMOTE_RE = re.compile(r"^\s*remote\s*=\s*(.+?)\s*$")
+_GIT_MERGE_RE = re.compile(r"^\s*merge\s*=\s*(.+?)\s*$")
 _GIT_SCP_RE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^:/\s]+):(?P<path>.+)$")
 _COMPOSE_SUFFIXES: tuple[str, ...] = ("-compose.yml", "-compose.yaml", "-compose-five.yml")
 WINDOWS_OFFLINE_ATTRS: int = 0x445000  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
@@ -295,6 +299,19 @@ def normalize_remote_slug(url: str | None) -> str | None:
     return f"{host}/{path}"
 
 
+def short_remote_slug(slug_or_url: str | None) -> str | None:
+    """Short human display slug for a Git remote (`github.com/akarelin/CRAP` -> `akarelin/CRAP`)."""
+    if not slug_or_url:
+        return None
+    slug = normalize_remote_slug(slug_or_url) if ("://" in slug_or_url or "@" in slug_or_url) else slug_or_url.strip().rstrip("/")
+    if not slug:
+        return None
+    low = slug.casefold()
+    if low.startswith("github.com/"):
+        return slug[len("github.com/"):]
+    return slug
+
+
 def read_git_metadata(path: str | Path) -> dict[str, Any] | None:
     """Read Git repository metadata directly from `.git` without invoking subprocesses.
 
@@ -356,22 +373,51 @@ def read_git_metadata(path: str | Path) -> dict[str, Any] | None:
             pass
 
     remotes: dict[str, str] = {}
+    branches_cfg: dict[str, dict[str, str]] = {}
     config_file = (common_dir or git_dir) / "config" if (common_dir or git_dir) is not None else None
     if config_file is not None and config_file.is_file():
         try:
             current_remote: str | None = None
+            current_branch_cfg: str | None = None
             for line in config_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if sec := _GIT_SECTION_RE.match(line):
                     current_remote = sec.group(1)
+                    current_branch_cfg = None
+                elif bsec := _GIT_BRANCH_SECTION_RE.match(line):
+                    current_remote = None
+                    current_branch_cfg = bsec.group(1)
+                    branches_cfg.setdefault(current_branch_cfg, {})
                 elif _GIT_ANY_SECTION_RE.match(line):
                     current_remote = None
+                    current_branch_cfg = None
                 elif current_remote and (url_match := _GIT_URL_RE.match(line)):
                     remotes.setdefault(current_remote, url_match.group(1).strip())
+                elif current_branch_cfg:
+                    if rem_match := _GIT_REMOTE_RE.match(line):
+                        branches_cfg[current_branch_cfg]["remote"] = rem_match.group(1).strip()
+                    elif merge_match := _GIT_MERGE_RE.match(line):
+                        branches_cfg[current_branch_cfg]["merge"] = merge_match.group(1).strip()
         except OSError:
             pass
 
-    remote_url = remotes.get("origin") or (next(iter(remotes.values())) if remotes else None)
+    upstream_remote: str | None = None
+    upstream_branch: str | None = None
+    upstream: str | None = None
+    if branch and branch in branches_cfg:
+        binfo = branches_cfg[branch]
+        if binfo.get("remote") and binfo.get("merge"):
+            upstream_remote = binfo["remote"]
+            upstream_branch = binfo["merge"].removeprefix("refs/heads/")
+            upstream = f"{upstream_remote}/{upstream_branch}"
+
+    remote_url = (
+        (remotes.get(upstream_remote) if upstream_remote else None)
+        or remotes.get("origin")
+        or (next(iter(remotes.values())) if remotes else None)
+    )
     remote_slug = normalize_remote_slug(remote_url)
+    upstream_url = remotes.get(upstream_remote) if upstream_remote else remote_url
+    upstream_slug = normalize_remote_slug(upstream_url)
 
     present_dirs: set[str] = set()
     try:
@@ -388,13 +434,123 @@ def read_git_metadata(path: str | Path) -> dict[str, Any] | None:
         "kind": kind,
         "remote_url": remote_url,
         "remote_slug": remote_slug,
+        "short_remote": short_remote_slug(remote_slug),
         "remotes": remotes,
         "branch": branch,
         "head": head,
+        "upstream": upstream,
+        "upstream_remote": upstream_remote,
+        "upstream_branch": upstream_branch,
+        "upstream_url": upstream_url,
+        "upstream_slug": upstream_slug,
+        "short_upstream": short_remote_slug(upstream_slug),
         "is_worktree": is_worktree,
         "is_submodule": is_submodule,
         "special_folders": special_folders,
     }
+
+
+def read_git_status(path: str | Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
+    """Read live Git upstream, ahead/behind commit counts, and uncommitted working-tree changes.
+
+    Runs `git --no-optional-locks status --porcelain=v2 --branch` strictly read-only on a local
+    repository folder and combines the result with :func:`read_git_metadata`.
+    """
+    meta = read_git_metadata(path)
+    if meta is None:
+        return None
+    folder = Path(path)
+    result = dict(meta)
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(folder), "status", "--porcelain=v2", "--branch"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        result["status_live"] = False
+        result["status_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[0]
+        result["status_live"] = False
+        result["status_error"] = err
+        return result
+
+    branch = result.get("branch")
+    upstream = result.get("upstream")
+    ahead: int | None = None
+    behind: int | None = None
+    has_initial_only = False
+    staged = 0
+    modified = 0
+    untracked = 0
+    unmerged = 0
+    dirty_files = 0
+
+    for line in proc.stdout.splitlines():
+        if line.startswith("# branch.oid "):
+            if line.split(" ", 2)[2].strip() == "(initial)":
+                has_initial_only = True
+        elif line.startswith("# branch.head "):
+            head_name = line.split(" ", 2)[2].strip()
+            branch = None if head_name == "(detached)" else head_name
+        elif line.startswith("# branch.upstream "):
+            upstream = line.split(" ", 2)[2].strip() or None
+        elif line.startswith("# branch.ab "):
+            parts = line.split()
+            if len(parts) >= 4:
+                try:
+                    ahead = int(parts[2].lstrip("+"))
+                    behind = abs(int(parts[3]))
+                except ValueError:
+                    pass
+        elif line.startswith(("1 ", "2 ")):
+            dirty_files += 1
+            xy = line[2:4]
+            if len(xy) == 2:
+                if xy[0] != ".":
+                    staged += 1
+                if xy[1] != ".":
+                    modified += 1
+        elif line.startswith("u "):
+            dirty_files += 1
+            unmerged += 1
+        elif line.startswith("? "):
+            dirty_files += 1
+            untracked += 1
+
+    remotes = result.get("remotes") or {}
+    upstream_remote = upstream.split("/", 1)[0] if upstream and "/" in upstream else result.get("upstream_remote")
+    upstream_url = remotes.get(upstream_remote) if upstream_remote else result.get("remote_url")
+    upstream_slug = normalize_remote_slug(upstream_url)
+
+    result.update(
+        {
+            "branch": branch,
+            "upstream": upstream,
+            "upstream_remote": upstream_remote,
+            "upstream_url": upstream_url,
+            "upstream_slug": upstream_slug,
+            "short_upstream": short_remote_slug(upstream_slug),
+            "ahead": ahead,
+            "behind": behind,
+            "staged": staged,
+            "modified": modified,
+            "untracked": untracked,
+            "unmerged": unmerged,
+            "dirty_files": dirty_files,
+            "is_dirty": dirty_files > 0,
+            "has_unpushed": bool((ahead or 0) > 0 or (upstream is None and branch is not None and not has_initial_only)),
+            "status_live": True,
+        }
+    )
+    return result
 
 
 def extract_project_meta(name: str) -> tuple[str, str | None, tuple[str, ...]]:

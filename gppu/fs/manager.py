@@ -835,6 +835,8 @@ def _file_row_to_entry(
         "nested_archives",
         "top_entries",
         "unread",
+        "is_repo",
+        "repo",
     ):
         if extra_key in data and data[extra_key] is not None:
             gppu_meta[extra_key] = data[extra_key]

@@ -14,8 +14,10 @@ from gppu.fs.identify import (
     m365_drive_uri,
     normalize_remote_slug,
     read_git_metadata,
+    read_git_status,
     scan_folder_tree,
     scan_session_files,
+    short_remote_slug,
 )
 
 
@@ -70,6 +72,55 @@ class TestNormalizeRemoteSlugAndGitMetadata:
         broken_meta = read_git_metadata(broken)
         assert broken_meta is not None
         assert broken_meta["remotes"] == {}
+
+    def test_read_git_status_upstream_uncommitted_and_unpushed(self, tmp_path: Path):
+        import subprocess
+
+        assert short_remote_slug("github.com/akarelin/CRAP") == "akarelin/CRAP"
+        assert short_remote_slug("git@github.com:akarelin/gppu.git") == "akarelin/gppu"
+
+        bare = tmp_path / "remote.git"
+        work = tmp_path / "repo"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
+        (work / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        clean = read_git_status(work)
+        assert clean is not None
+        assert clean["status_live"] is True
+        assert clean["branch"] == "main"
+        assert clean["upstream"] == "origin/main"
+        assert clean["ahead"] == 0
+        assert clean["behind"] == 0
+        assert clean["dirty_files"] == 0
+        assert clean["is_dirty"] is False
+        assert clean["has_unpushed"] is False
+
+        # One unpushed commit + staged + modified + untracked changes
+        (work / "b.txt").write_text("two\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "b.txt"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "local"], check=True, capture_output=True)
+        (work / "a.txt").write_text("modified\n", encoding="utf-8")
+        (work / "c.txt").write_text("staged\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "c.txt"], check=True)
+        (work / "u.txt").write_text("untracked\n", encoding="utf-8")
+
+        dirty = read_git_status(work)
+        assert dirty is not None
+        assert dirty["ahead"] == 1
+        assert dirty["behind"] == 0
+        assert dirty["staged"] == 1
+        assert dirty["modified"] == 1
+        assert dirty["untracked"] == 1
+        assert dirty["dirty_files"] == 3
+        assert dirty["is_dirty"] is True
+        assert dirty["has_unpushed"] is True
 
 
 class TestExtractProjectMetaAndIdentifyFolder:
