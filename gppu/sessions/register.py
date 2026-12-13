@@ -25,6 +25,7 @@ import tarfile
 import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,10 @@ from ..fs.archives import (
     list_archive,
 )
 from ..fs.handlers import (
+    CODEX_INSTRUCTIONS,
+    SNIFF,
     ExportHandler,
+    SessionHandler,
     is_non_session_jsonl,
     is_session_jsonl_name,
 )
@@ -78,6 +82,280 @@ EXCLUDED_WALK_DIRS: frozenset[str] = frozenset({
 })
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_FAST_TS_BYTES_RE = re.compile(rb'"(?:timestamp|created_at|ts)"\s*:\s*"([^"]{10,40})"')
+_INTERESTING_LINE_MARKERS = (
+    b'"custom-title"',
+    b'"ai-title"',
+    b'"agent-name"',
+    b'"session_meta"',
+    b'"turn_context"',
+    b'"USER_INPUT"',
+    b'"PLANNER_RESPONSE"',
+    b'"$set"',
+    b'"sessionId"',
+    b'"agentId"',
+    b'"modelId"',
+)
+
+
+def _fast_scan_jsonl_copy(args: tuple[str, str, str]) -> dict[str, Any] | None:
+    """Fast streaming metadata-only scanner for one `.jsonl` or `.jsonl.zst` session file (zero Record allocation)."""
+    fp_str, source_label, sr_label = args
+    fp = Path(fp_str)
+    name = fp.name
+    low = name.casefold()
+    try:
+        st = fp.stat()
+        fsize = int(st.st_size)
+        if fsize <= 0:
+            return None
+    except OSError:
+        return None
+
+    is_zst = low.endswith(".zst")
+    sample: list[dict[str, Any]] = []
+    harness: str | None = None
+    line_count = 0
+    turns = 0
+    uid: str | None = None
+    parent_uid: str | None = None
+    subagent = False
+    has_mainline = False
+    has_sidechain = False
+    title: str | None = None
+    topic: str | None = None
+    cwd: str | None = None
+    models: set[str] = set()
+    min_ts: datetime | None = None
+    max_ts: datetime | None = None
+
+    def _note_ts(val: Any) -> None:
+        nonlocal min_ts, max_ts
+        vt = valid_session_time(val)
+        if vt is not None:
+            if min_ts is None or vt < min_ts:
+                min_ts = vt
+            if max_ts is None or vt > max_ts:
+                max_ts = vt
+
+    def _process_obj(obj: Mapping[str, Any], h: str) -> None:
+        nonlocal turns, uid, parent_uid, subagent, has_mainline, has_sidechain, title, topic, cwd
+        if obj.get("isSidechain") is False:
+            has_mainline = True
+        elif obj.get("isSidechain") is True:
+            has_sidechain = True
+
+        for tk in ("timestamp", "ts", "started_at", "session_start", "created_at", "startTime", "lastUpdated"):
+            if tk in obj:
+                _note_ts(obj.get(tk))
+
+        if h == "cc":
+            t = obj.get("type")
+            if t == "custom-title" and obj.get("customTitle"):
+                title = first_line(str(obj["customTitle"])) or title
+            elif t == "ai-title" and obj.get("aiTitle"):
+                title = first_line(str(obj["aiTitle"])) or title
+            elif t == "agent-name" and obj.get("agentName"):
+                title = first_line(str(obj["agentName"])) or title
+            if obj.get("agentId"):
+                uid = str(obj["agentId"])
+                if obj.get("sessionId"):
+                    parent_uid = str(obj["sessionId"])
+                subagent = True
+            elif not uid and obj.get("sessionId"):
+                uid = str(obj["sessionId"])
+            if not cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                cwd = obj["cwd"].strip()
+            if t in ("user", "assistant"):
+                body = obj.get("message")
+                if isinstance(body, Mapping):
+                    m = body.get("model")
+                    if isinstance(m, str) and m.strip():
+                        models.add(m.strip())
+                    turns += 1
+                    if t == "user" and not topic and not obj.get("isMeta"):
+                        txt = SessionHandler._text_of(body.get("content"), ("text",))
+                        fl = first_line(txt)
+                        if fl and not fl.startswith("<"):
+                            topic = fl
+        elif h == "cx":
+            t = obj.get("type")
+            payload = obj.get("payload") if isinstance(obj.get("payload"), Mapping) else {}
+            if t == "session_meta":
+                if not uid:
+                    uid = str(payload.get("id") or payload.get("session_id") or "").strip() or None
+                if not cwd and isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+                    cwd = payload["cwd"].strip()
+                if not parent_uid:
+                    src_p = payload.get("source")
+                    if isinstance(src_p, Mapping):
+                        sa = src_p.get("subagent")
+                        if isinstance(sa, Mapping):
+                            ts_spawn = sa.get("thread_spawn")
+                            if isinstance(ts_spawn, Mapping) and ts_spawn.get("parent_thread_id"):
+                                parent_uid = str(ts_spawn["parent_thread_id"])
+                                subagent = True
+                _note_ts(payload.get("timestamp"))
+            elif t == "turn_context":
+                m = payload.get("model")
+                if isinstance(m, str) and m.strip():
+                    models.add(m.strip())
+            elif t == "response_item" and payload.get("type") == "message":
+                role = payload.get("role")
+                if role in ("user", "assistant"):
+                    turns += 1
+                    if role == "user" and not topic:
+                        txt = SessionHandler._text_of(payload.get("content"), ("text", "input_text"))
+                        if txt and not txt.startswith(CODEX_INSTRUCTIONS):
+                            fl = first_line(txt)
+                            if fl and not fl.startswith("<"):
+                                topic = fl
+            elif t == "event_msg" and payload.get("type") in ("user_message", "agent_message"):
+                if not topic and payload.get("type") == "user_message" and isinstance(payload.get("message"), str):
+                    fl = first_line(payload["message"])
+                    if fl and not fl.startswith("<"):
+                        topic = fl
+        elif h == "agy":
+            t = obj.get("type")
+            if t in ("USER_INPUT", "PLANNER_RESPONSE"):
+                turns += 1
+                if t == "USER_INPUT" and not topic:
+                    topic = first_line(SessionHandler._text_of(obj.get("content"))) or None
+        elif h == "gemini":
+            if not uid and isinstance(obj.get("sessionId"), str) and isinstance(obj.get("startTime"), str):
+                uid = f"{obj['sessionId']}/{obj['startTime']}"
+            changed = obj.get("$set")
+            if isinstance(changed, Mapping):
+                for b in changed.get("messages") or ():
+                    if isinstance(b, Mapping):
+                        turns += 1
+                        _note_ts(b.get("timestamp"))
+                        if not topic and str(b.get("type") or "").lower() in ("user", "human"):
+                            topic = first_line(SessionHandler._gemini_text(b.get("content"))) or None
+        elif h == "hermes":
+            role = obj.get("role")
+            if role == "session_meta":
+                if not uid and obj.get("session_id"):
+                    uid = str(obj["session_id"]).strip()
+                if not title and obj.get("title"):
+                    title = first_line(str(obj["title"])) or None
+                if not cwd and obj.get("cwd"):
+                    cwd = str(obj["cwd"]).strip()
+                if obj.get("model"):
+                    models.add(str(obj["model"]).strip())
+            elif role in ("user", "assistant"):
+                turns += 1
+                if role == "user" and not topic:
+                    topic = first_line(SessionHandler._text_of(obj.get("content"))) or None
+        elif h == "openclaw":
+            if not uid:
+                for k in ("id", "session_id"):
+                    if isinstance(obj.get(k), str) and obj[k].strip():
+                        uid = obj[k].strip()
+                        break
+            if isinstance(obj.get("modelId"), str) and obj["modelId"].strip():
+                models.add(obj["modelId"].strip())
+            body = obj.get("message")
+            if isinstance(body, Mapping):
+                if body.get("role") in ("user", "assistant"):
+                    turns += 1
+                    if body.get("role") == "user" and not topic:
+                        topic = first_line(SessionHandler._text_of(body.get("content"))) or None
+                if isinstance(body.get("model"), str) and body["model"].strip():
+                    models.add(body["model"].strip())
+
+    try:
+        with SessionHandler.open_binary(fp) as stream:
+            for raw in stream:
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                line_count += 1
+                if harness is None:
+                    try:
+                        val = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(val, dict):
+                        continue
+                    sample.append(val)
+                    if len(sample) >= SNIFF:
+                        harness = normalize_harness(SessionHandler._harness(tuple(sample)))
+                        if harness is None:
+                            return None
+                        for s_obj in sample:
+                            _process_obj(s_obj, harness)
+                        sample.clear()
+                    continue
+
+                # Fast path for huge tool_result / binary dump lines (> 64 KB): extract timestamp only.
+                if len(stripped) > 65536 and not any(m in stripped for m in _INTERESTING_LINE_MARKERS):
+                    m_ts = _FAST_TS_BYTES_RE.search(stripped[:2048])
+                    if m_ts:
+                        _note_ts(m_ts.group(1).decode("ascii", errors="ignore"))
+                    if b'"type":"user"' in stripped[:256] or b'"type":"assistant"' in stripped[:256]:
+                        turns += 1
+                    continue
+
+                try:
+                    val = json.loads(stripped.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(val, dict):
+                    _process_obj(val, harness)
+    except Exception:
+        return None
+
+    if harness is None and sample:
+        harness = normalize_harness(SessionHandler._harness(tuple(sample)))
+        if harness is None:
+            return None
+        for s_obj in sample:
+            _process_obj(s_obj, harness)
+
+    if not harness:
+        return None
+
+    if not uid:
+        # Fallback to canonical path UID (e.g. Agy brain/<uuid>/..., OpenClaw <uuid>.jsonl, Codex filename)
+        uid_fn = SessionHandler.UID.get(harness)
+        if uid_fn:
+            try:
+                uid = getattr(SessionHandler, uid_fn)(tuple(sample), fp)
+            except Exception:
+                uid = None
+        if not uid:
+            m_u = re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", str(fp), re.I)
+            if m_u:
+                uid = m_u[-1].lower()
+    if not uid:
+        return None
+
+    canon_uri = _canonical_copy_uri(fp)
+    eff_source = f"{source_label}_zst" if is_zst else source_label
+    return {
+        "uid": uid,
+        "harness": harness,
+        "parent_uid": parent_uid,
+        "subagent": subagent or bool(parent_uid),
+        "sidechain_only": has_sidechain and not has_mainline,
+        "copy_key": canon_uri,
+        "address": canon_uri,
+        "source": eff_source,
+        "source_root": sr_label,
+        "file_size": fsize,
+        "lines": line_count,
+        "turns": turns,
+        "messages": turns,
+        "began_at": min_ts,
+        "ended_at": max_ts,
+        "title": title,
+        "topic": topic,
+        "cwd": cwd or cwd_from_path(str(fp)),
+        "models": sorted(models),
+        "compressed": "zst" if is_zst else None,
+        "relation": "copy",
+    }
 
 
 def _canonical_copy_uri(path_or_uri: str | Path) -> str:
@@ -660,102 +938,32 @@ def collect_local_root_copies(
     include_exports: bool = True,
     include_jsonl: bool = True,
     exclude_dirs: frozenset[str] = EXCLUDED_WALK_DIRS,
+    max_workers: int | None = None,
     log=print,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Walk a local/mounted folder and collect metadata-only session UID + copy observations.
 
     Handles plain `.jsonl`, zstd-compressed `.jsonl.zst` (including Synology `*_Conflict.zst` and
     OpenClaw `*.jsonl.deleted.*.zst`), and loose `conversations*.json` (including date-prefixed exports).
+    Uses fast streaming metadata parsing and multi-core worker pooling for large JSONL trees.
     """
     root = Path(root_dir)
     if not root.exists():
         return [], {"root": str(root), "missing": True, "observations": 0}
 
     observations: list[dict[str, Any]] = []
-    files_scanned = 0
+    export_files: list[Path] = []
+    jsonl_files: list[Path] = []
     files_skipped = 0
     errors: list[str] = []
     sr_label = source_root_label or root.name
 
     stack: list[Path] = [root] if root.is_dir() else []
-    single_files: list[Path] = [root] if root.is_file() else []
-
-    def _process_file(fp: Path) -> None:
-        nonlocal files_scanned, files_skipped
-        name = fp.name
-        low = name.casefold()
-        try:
-            st = fp.stat()
-            if st.st_size <= 0:
-                files_skipped += 1
-                return
-        except OSError:
-            files_skipped += 1
-            return
-
-        canon_uri = _canonical_copy_uri(fp)
-
-        if include_exports and EXPORT_JSON_RE.match(name):
-            files_scanned += 1
-            try:
-                observations.extend(
-                    collect_export_json_bytes(
-                        fp.read_bytes(),
-                        copy_key=canon_uri,
-                        source_label="auto",
-                        file_size=int(st.st_size),
-                        archive_mtime=datetime.fromtimestamp(st.st_mtime, tz=UTC),
-                        source_root=sr_label,
-                    )
-                )
-            except Exception as exc:
-                if len(errors) < 25:
-                    errors.append(f"{fp}: {exc}")
-            return
-
-        if include_jsonl and is_session_jsonl_name(name):
-            if is_non_session_jsonl(fp.parts, name):
-                files_skipped += 1
-                return
-            files_scanned += 1
-            try:
-                parsed = parse_session_file(fp, keep_lines=False, keep_messages=False, strict=False)
-            except Exception as exc:
-                if len(errors) < 25:
-                    errors.append(f"{fp}: {exc}")
-                return
-            if not parsed.harness or not parsed.uid:
-                files_skipped += 1
-                return
-            is_zst = low.endswith(".zst")
-            eff_source = f"{source_label}_zst" if is_zst else source_label
-            observations.append({
-                "uid": parsed.uid,
-                "raw_uid": parsed.raw_uid,
-                "harness": parsed.harness,
-                "parent_uid": parsed.parent_uid,
-                "subagent": parsed.subagent,
-                "sidechain_only": parsed.sidechain_only,
-                "copy_key": canon_uri,
-                "address": canon_uri,
-                "source": eff_source,
-                "source_root": sr_label,
-                "file_size": int(parsed.file_size),
-                "lines": int(parsed.line_count),
-                "turns": int(parsed.turns),
-                "messages": int(parsed.turns),
-                "began_at": parsed.span_start,
-                "ended_at": parsed.span_end,
-                "title": parsed.title,
-                "topic": parsed.topic,
-                "cwd": parsed.cwd,
-                "models": list(parsed.models),
-                "compressed": "zst" if is_zst else None,
-                "relation": "copy",
-            })
-
-    for fp in single_files:
-        _process_file(fp)
+    if root.is_file():
+        if include_exports and EXPORT_JSON_RE.match(root.name):
+            export_files.append(root)
+        elif include_jsonl and is_session_jsonl_name(root.name) and not is_non_session_jsonl(root.parts, root.name):
+            jsonl_files.append(root)
 
     while stack:
         cur = stack.pop()
@@ -772,17 +980,59 @@ def collect_local_root_copies(
                     if low not in exclude_dirs:
                         subdirs.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
-                    if (include_jsonl and is_session_jsonl_name(entry.name)) or (
-                        include_exports and EXPORT_JSON_RE.match(entry.name)
-                    ):
-                        _process_file(Path(entry.path))
+                    if include_exports and EXPORT_JSON_RE.match(entry.name):
+                        export_files.append(Path(entry.path))
+                    elif include_jsonl and is_session_jsonl_name(entry.name):
+                        fp = Path(entry.path)
+                        if is_non_session_jsonl(fp.parts, entry.name):
+                            files_skipped += 1
+                        else:
+                            jsonl_files.append(fp)
             except OSError:
                 continue
         stack.extend(reversed(subdirs))
 
+    for fp in export_files:
+        try:
+            st = fp.stat()
+            if st.st_size <= 0:
+                files_skipped += 1
+                continue
+            observations.extend(
+                collect_export_json_bytes(
+                    fp.read_bytes(),
+                    copy_key=_canonical_copy_uri(fp),
+                    source_label="auto",
+                    file_size=int(st.st_size),
+                    archive_mtime=datetime.fromtimestamp(st.st_mtime, tz=UTC),
+                    source_root=sr_label,
+                )
+            )
+        except Exception as exc:
+            if len(errors) < 25:
+                errors.append(f"{fp}: {exc}")
+
+    if jsonl_files:
+        tasks = [(str(fp), source_label, sr_label) for fp in jsonl_files]
+        workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+        if workers > 1 and len(tasks) >= 32:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(_fast_scan_jsonl_copy, tasks, chunksize=32):
+                    if res is not None:
+                        observations.append(res)
+                    else:
+                        files_skipped += 1
+        else:
+            for t in tasks:
+                res = _fast_scan_jsonl_copy(t)
+                if res is not None:
+                    observations.append(res)
+                else:
+                    files_skipped += 1
+
     return observations, {
         "root": str(root),
-        "files_scanned": files_scanned,
+        "files_scanned": len(export_files) + len(jsonl_files),
         "files_skipped": files_skipped,
         "observations": len(observations),
         "errors": errors,

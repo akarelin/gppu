@@ -553,7 +553,9 @@ def extract_archive_members(
         tool_kind, exe = tool
         list_file = dest_dir / "_extract_list.txt"
         # Write exact member paths (newline-delimited) to avoid command-line length overflow.
-        list_file.write_text("\n".join(wanted) + "\n", encoding="utf-8")
+        # Windows WinRAR/UnRAR matches archive entries using backslash separators in @list files.
+        list_entries = [m.replace("/", "\\") for m in wanted] if (tool_kind == "unrar" and os.name == "nt") else wanted
+        list_file.write_text("\n".join(list_entries) + "\n", encoding="utf-8")
         out_root = dest_dir / "files"
         out_root.mkdir(parents=True, exist_ok=True)
         if tool_kind == "unrar":
