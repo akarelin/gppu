@@ -28,6 +28,7 @@ from .handlers import is_ignored_folder
 
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
+DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
@@ -1972,6 +1973,486 @@ def set_folder_ignored(
     return {"ok": True, "id": new_id, "uri": canonical, "ignored": True, "target": "folder"}
 
 
+_DAGSTER_ACTIVE_STATUSES: frozenset[str] = frozenset({"STARTED", "STARTING", "QUEUED", "NOT_STARTED"})
+_DAGSTER_FS_QUERY = """
+{
+  runsOrError(limit: 120) {
+    ... on Runs {
+      results {
+        runId
+        jobName
+        status
+        startTime
+        endTime
+        repositoryOrigin { repositoryLocationName }
+      }
+    }
+  }
+  repositoriesOrError {
+    ... on RepositoryConnection {
+      nodes {
+        name
+        location { name }
+        schedules { name pipelineName cronSchedule scheduleState { status } }
+      }
+    }
+  }
+}
+"""
+
+
+def _fetch_dagster_fs_status(
+    dagster_url: str = DEFAULT_DAGSTER_URL,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch live `d26_fs` schedules and active/recent runs from Dagster GraphQL; surface errors explicitly."""
+    import urllib.request
+
+    base_url = str(dagster_url or DEFAULT_DAGSTER_URL).rstrip("/")
+    result: dict[str, Any] = {
+        "url": base_url,
+        "error": None,
+        "schedules": [],
+        "active_runs": [],
+        "recent_runs": [],
+        "other_active_count": 0,
+    }
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/graphql",
+            data=json.dumps({"query": _DAGSTER_FS_QUERY}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - surface Dagster availability errors directly in payload
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    if payload.get("errors"):
+        result["error"] = "; ".join(str(e.get("message") or e) for e in payload["errors"])
+        return result
+
+    data = payload.get("data") or {}
+    schedules: list[dict[str, Any]] = []
+    for node in (data.get("repositoriesOrError") or {}).get("nodes") or ():
+        loc_name = str(((node.get("location") or {}).get("name")) or "")
+        if loc_name != "d26_fs":
+            continue
+        for sch in node.get("schedules") or ():
+            state = str(((sch.get("scheduleState") or {}).get("status")) or "UNKNOWN")
+            schedules.append({
+                "name": str(sch.get("name") or ""),
+                "job_name": str(sch.get("pipelineName") or ""),
+                "cron": str(sch.get("cronSchedule") or ""),
+                "status": state,
+            })
+    schedules.sort(key=lambda s: s["name"])
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    active_runs: list[dict[str, Any]] = []
+    recent_runs: list[dict[str, Any]] = []
+    other_active = 0
+    for run in (data.get("runsOrError") or {}).get("results") or ():
+        loc_name = str(((run.get("repositoryOrigin") or {}).get("repositoryLocationName")) or "")
+        status = str(run.get("status") or "UNKNOWN")
+        if loc_name != "d26_fs":
+            if status in _DAGSTER_ACTIVE_STATUSES:
+                other_active += 1
+            continue
+        start_ts = run.get("startTime")
+        end_ts = run.get("endTime")
+        started_iso = (
+            datetime.fromtimestamp(float(start_ts), tz=timezone.utc).isoformat()
+            if isinstance(start_ts, (int, float))
+            else None
+        )
+        ended_iso = (
+            datetime.fromtimestamp(float(end_ts), tz=timezone.utc).isoformat()
+            if isinstance(end_ts, (int, float))
+            else None
+        )
+        duration_s: int | None = None
+        if isinstance(start_ts, (int, float)):
+            ref_end = float(end_ts) if isinstance(end_ts, (int, float)) else now_ts
+            duration_s = max(0, int(ref_end - float(start_ts)))
+        item = {
+            "run_id": str(run.get("runId") or ""),
+            "code_location": loc_name,
+            "job_name": str(run.get("jobName") or ""),
+            "status": status,
+            "started_at": started_iso,
+            "ended_at": ended_iso,
+            "duration_s": duration_s,
+        }
+        if status in _DAGSTER_ACTIVE_STATUSES:
+            active_runs.append(item)
+        if len(recent_runs) < 15:
+            recent_runs.append(item)
+
+    result["schedules"] = schedules
+    result["active_runs"] = active_runs
+    result["recent_runs"] = recent_runs
+    result["other_active_count"] = other_active
+    return result
+
+
+def fileindexer_progress(
+    con: Any,
+    *,
+    dagster_url: str = DEFAULT_DAGSTER_URL,
+    include_dagster: bool = True,
+) -> dict[str, Any]:
+    """Unified backfill, indexing jobs, S1 share coverage, M365 progress, and workstation ingest status."""
+    locs = _load_locations_rows(con)
+    loc_by_id = {str(r["id"]): r for r in locs}
+    synced_rows = _exec_rows(
+        con,
+        """
+        SELECT from_id::text AS from_id, to_id::text AS to_id
+        FROM ONLY fs.links
+        WHERE type = 'synced_to'
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+          AND from_id IS NOT NULL AND to_id IS NOT NULL
+        """,
+        (INACTIVE_MASK,),
+    )
+
+    agg_rows = _exec_rows(
+        con,
+        """
+        SELECT split_part(meta->>'uri', '/', 1) || '//' || split_part(meta->>'uri', '/', 3) AS root_host,
+               coalesce(meta->>'location_uri', '') AS location_uri,
+               CASE WHEN meta->>'uri' LIKE 'smb://s1.karel.in/%%'
+                    THEN split_part(substring(meta->>'uri' FROM 19), '/', 1)
+                    ELSE '' END AS s1_share,
+               count(*) AS nodes,
+               count(*) FILTER (
+                   WHERE type <> ALL(%s::text[])
+                     AND NOT coalesce((data->>'is_folder')::boolean, false)
+               ) AS files,
+               coalesce(sum(
+                   CASE WHEN type <> ALL(%s::text[])
+                         AND NOT coalesce((data->>'is_folder')::boolean, false)
+                         AND (data->>'size') ~ '^[0-9]+$'
+                        THEN (data->>'size')::bigint ELSE 0 END
+               ), 0) AS bytes,
+               max(updated) AS last_updated
+        FROM ONLY fs.files
+        WHERE status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+          AND meta->>'uri' IS NOT NULL
+        GROUP BY 1, 2, 3
+        """,
+        (list(FOLDER_TYPES), list(FOLDER_TYPES), INACTIVE_MASK),
+    )
+
+    receipt_rows = _exec_rows(
+        con,
+        """
+        SELECT coalesce(meta->>'host', split_part(substring(meta->>'uri' FROM 8), '/', 1)) AS host,
+               meta->>'uri' AS uri,
+               data->>'gppufs_ingested_at' AS ingested_at,
+               data->>'gppufs_rows' AS rows
+        FROM ONLY fs.instances
+        WHERE data ? 'gppufs_ingested_at'
+          AND status IS DISTINCT FROM 'rejected'
+          AND (coalesce(flags, 0) & %s) = 0
+        ORDER BY data->>'gppufs_ingested_at' DESC
+        LIMIT 100
+        """,
+        (INACTIVE_MASK,),
+    )
+
+    # Index aggregates by root_host, location_uri (casefolded), and s1_share
+    by_root: dict[str, dict[str, Any]] = {}
+    by_loc_uri: dict[str, dict[str, Any]] = {}
+    by_s1_share: dict[str, dict[str, Any]] = {}
+
+    def _acc(bucket: dict[str, dict[str, Any]], key: str, row: Mapping[str, Any]) -> None:
+        if not key:
+            return
+        cur = bucket.get(key)
+        nodes = int(row["nodes"] or 0)
+        files = int(row["files"] or 0)
+        bts = int(row["bytes"] or 0)
+        upd = _iso_or_none(row.get("last_updated"))
+        if cur is None:
+            bucket[key] = {"nodes": nodes, "files": files, "bytes": bts, "last_updated": upd}
+        else:
+            cur["nodes"] += nodes
+            cur["files"] += files
+            cur["bytes"] += bts
+            if upd and (not cur["last_updated"] or upd > cur["last_updated"]):
+                cur["last_updated"] = upd
+
+    for r in agg_rows:
+        rh = str(r.get("root_host") or "").rstrip("/").casefold()
+        lu = str(r.get("location_uri") or "").rstrip("/").casefold()
+        sh = str(r.get("s1_share") or "")
+        _acc(by_root, rh, r)
+        if lu:
+            _acc(by_loc_uri, lu, r)
+        if sh:
+            _acc(by_s1_share, sh, r)
+
+    # Map synced_to mirrors onto top-level S1 shares
+    s1_mirrors: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sr in synced_rows:
+        src = loc_by_id.get(sr["from_id"])
+        dst = loc_by_id.get(sr["to_id"])
+        if not src or not dst:
+            continue
+        dst_uri = str(dst.get("uri") or "").rstrip("/")
+        if not dst_uri.casefold().startswith("smb://s1.karel.in/"):
+            continue
+        share = dst_uri[len("smb://s1.karel.in/"):].split("/", 1)[0]
+        src_uri = str(src.get("uri") or "").rstrip("/")
+        m_agg = by_loc_uri.get(src_uri.casefold())
+        if m_agg and m_agg["nodes"] > 0:
+            s1_mirrors[share].append({
+                "uri": src_uri,
+                "nodes": m_agg["nodes"],
+                "files": m_agg["files"],
+                "bytes": m_agg["bytes"],
+                "whole_share": dst_uri.casefold() == f"smb://s1.karel.in/{share}".casefold(),
+            })
+
+    # S1 share-by-share coverage
+    s1_loc_by_share: dict[str, dict[str, Any]] = {}
+    for loc in locs:
+        uri = str(loc.get("uri") or "").rstrip("/")
+        if not uri.casefold().startswith("smb://s1.karel.in/"):
+            continue
+        rest = uri[len("smb://s1.karel.in/"):]
+        if "/" in rest or not rest:
+            continue
+        s1_loc_by_share[rest] = loc
+
+    all_s1_shares = sorted(set(s1_loc_by_share) | set(by_s1_share))
+    s1_shares_out: list[dict[str, Any]] = []
+    sd_indexed_nodes = 0
+    sd_effective_nodes = 0
+    sd_server_nodes = 0
+    s1_direct_files = 0
+    s1_direct_bytes = 0
+    s1_effective_bytes = 0
+
+    for sh in all_s1_shares:
+        loc = s1_loc_by_share.get(sh)
+        data = (loc.get("data") if loc and isinstance(loc.get("data"), Mapping) else {}) or {}
+        kind = str((loc.get("kind") if loc else None) or "smb_share")
+        uri = str((loc.get("uri") if loc else None) or f"smb://s1.karel.in/{sh}").rstrip("/")
+        raw_nc = data.get("node_count")
+        server_nodes = int(raw_nc) if isinstance(raw_nc, (int, float)) and int(raw_nc) > 0 else None
+        agg = by_s1_share.get(sh) or {"nodes": 0, "files": 0, "bytes": 0, "last_updated": None}
+        idx_nodes = int(agg["nodes"])
+        idx_files = int(agg["files"])
+        idx_bytes = int(agg["bytes"])
+
+        mirrors = s1_mirrors.get(sh) or []
+        whole_mirror_nodes = max((m["nodes"] for m in mirrors if m["whole_share"]), default=0)
+        whole_mirror_bytes = max((m["bytes"] for m in mirrors if m["whole_share"]), default=0)
+        eff_nodes = max(idx_nodes, whole_mirror_nodes)
+        eff_bytes = max(idx_bytes, whole_mirror_bytes)
+
+        pct_nodes = round(min(100.0, 100.0 * idx_nodes / server_nodes), 1) if server_nodes else None
+        eff_pct = round(min(100.0, 100.0 * eff_nodes / server_nodes), 1) if server_nodes else None
+
+        s1_direct_files += idx_files
+        s1_direct_bytes += idx_bytes
+        s1_effective_bytes += eff_bytes
+        if server_nodes:
+            sd_server_nodes += server_nodes
+            sd_indexed_nodes += min(idx_nodes, server_nodes)
+            sd_effective_nodes += min(eff_nodes, server_nodes)
+
+        s1_shares_out.append({
+            "share": sh,
+            "uri": uri,
+            "kind": kind,
+            "indexed_nodes": idx_nodes,
+            "indexed_files": idx_files,
+            "indexed_bytes": idx_bytes,
+            "server_nodes": server_nodes,
+            "pct_nodes": pct_nodes,
+            "mirror_nodes": whole_mirror_nodes,
+            "mirror_bytes": whole_mirror_bytes,
+            "effective_nodes": eff_nodes,
+            "effective_pct_nodes": eff_pct,
+            "mirrors": [m["uri"] for m in mirrors],
+            "last_updated": agg["last_updated"],
+        })
+
+    s1_shares_out.sort(
+        key=lambda x: (
+            0 if x["server_nodes"] else 1,
+            -(x["effective_pct_nodes"] if x["effective_pct_nodes"] is not None else -1.0),
+            -(x["server_nodes"] or x["indexed_bytes"] or 0),
+            x["share"].casefold(),
+        )
+    )
+
+    # M365 tenant & SharePoint/OneDrive drive coverage
+    m365_tenants_map: dict[str, dict[str, Any]] = {}
+    for loc in locs:
+        uri = str(loc.get("uri") or "").rstrip("/")
+        if not uri.casefold().startswith("m365://"):
+            continue
+        tenant = urlsplit(uri).netloc.casefold()
+        if not tenant:
+            continue
+        entry = m365_tenants_map.setdefault(tenant, {
+            "tenant": tenant,
+            "uri": f"m365://{tenant}",
+            "drives_total": 0,
+            "drives_indexed": 0,
+            "drives_with_files": 0,
+            "files": 0,
+            "bytes": 0,
+            "last_updated": None,
+        })
+        kind = str(loc.get("kind") or "").casefold()
+        if kind in ("m365_sharepoint_drive", "m365_onedrive"):
+            entry["drives_total"] += 1
+            d_agg = by_loc_uri.get(uri.casefold())
+            if d_agg and d_agg["nodes"] > 0:
+                entry["drives_indexed"] += 1
+                if d_agg["files"] > 0:
+                    entry["drives_with_files"] += 1
+    m365_out: list[dict[str, Any]] = []
+    for tenant, entry in sorted(m365_tenants_map.items()):
+        r_agg = by_root.get(f"m365://{tenant}") or {"files": 0, "bytes": 0, "last_updated": None}
+        entry["files"] = int(r_agg["files"])
+        entry["bytes"] = int(r_agg["bytes"])
+        entry["last_updated"] = r_agg["last_updated"]
+        entry["pct_drives"] = (
+            round(100.0 * entry["drives_indexed"] / entry["drives_total"], 1)
+            if entry["drives_total"] > 0
+            else None
+        )
+        m365_out.append(entry)
+
+    # Latest gppufs push receipts per host
+    host_last_ingest: dict[str, str] = {}
+    host_ingest_roots: dict[str, set[str]] = defaultdict(set)
+    recent_ingests: list[dict[str, Any]] = []
+    for rec in receipt_rows:
+        h = str(rec.get("host") or "").strip().split(".")[0].casefold()
+        uri = str(rec.get("uri") or "").rstrip("/")
+        ing_at = str(rec.get("ingested_at") or "")
+        rows_raw = rec.get("rows")
+        rows_int = int(rows_raw) if isinstance(rows_raw, (int, float)) or (isinstance(rows_raw, str) and rows_raw.isdigit()) else None
+        if h and ing_at:
+            if h not in host_last_ingest or ing_at > host_last_ingest[h]:
+                host_last_ingest[h] = ing_at
+            if uri:
+                host_ingest_roots[h].add(uri)
+        if len(recent_ingests) < 20:
+            recent_ingests.append({
+                "host": h or None,
+                "uri": uri,
+                "ingested_at": ing_at,
+                "rows": rows_int,
+            })
+
+    # Build descendant URI sets per top-level location so multi-scheme roots (e.g. openviking:// -> viking://*) aggregate cleanly
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
+    for loc in locs:
+        pid = str(loc.get("parent_id") or "")
+        if pid and pid in loc_by_id:
+            children_by_parent[pid].append(str(loc["id"]))
+
+    def _descendant_uris(root_id: str) -> list[str]:
+        out: list[str] = []
+        stack = [root_id]
+        seen: set[str] = set()
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            cloc = loc_by_id.get(cid)
+            if cloc and cloc.get("uri"):
+                out.append(str(cloc["uri"]).rstrip("/").casefold())
+            stack.extend(children_by_parent.get(cid) or ())
+        return out
+
+    # Top-level Locations summary (Workstations, Servers, Clouds)
+    cat_rank = {"workstation": 0, "server": 1, "cloud": 2}
+    top_locs_out: list[dict[str, Any]] = []
+    for loc in locs:
+        if loc.get("parent_id") and str(loc["parent_id"]) in loc_by_id:
+            continue
+        uri = str(loc.get("uri") or "").rstrip("/")
+        if not uri:
+            continue
+        cat = location_category(loc)
+        root_key = uri.casefold()
+        r_agg = by_root.get(root_key)
+        if not r_agg or (r_agg["nodes"] == 0 and r_agg["files"] == 0):
+            desc_uris = _descendant_uris(str(loc["id"]))
+            matched_nodes = matched_files = matched_bytes = 0
+            matched_upd: str | None = None
+            for lu_key, l_agg in by_loc_uri.items():
+                if any(lu_key == du or lu_key.startswith(du + "/") for du in desc_uris):
+                    matched_nodes += int(l_agg["nodes"])
+                    matched_files += int(l_agg["files"])
+                    matched_bytes += int(l_agg["bytes"])
+                    lu_upd = l_agg.get("last_updated")
+                    if lu_upd and (not matched_upd or lu_upd > matched_upd):
+                        matched_upd = lu_upd
+            r_agg = {"nodes": matched_nodes, "files": matched_files, "bytes": matched_bytes, "last_updated": matched_upd}
+        parsed_u = urlsplit(uri)
+        scheme = parsed_u.scheme.casefold()
+        host_key = str(parsed_u.netloc or "").split(".")[0].casefold()
+        has_host_ingest = scheme in ("file", "smb")
+        top_locs_out.append({
+            "category": cat,
+            "id": str(loc["id"]),
+            "name": str(loc.get("title") or host_key or uri),
+            "uri": uri,
+            "kind": str(loc.get("kind") or loc.get("type") or "location"),
+            "indexed": int(r_agg["files"]) > 0 or int(r_agg["nodes"]) > 0,
+            "files": int(r_agg["files"]),
+            "bytes": int(r_agg["bytes"]),
+            "last_updated": r_agg["last_updated"],
+            "last_ingest_at": host_last_ingest.get(host_key) if has_host_ingest else None,
+            "ingest_roots": len(host_ingest_roots.get(host_key) or ()) if has_host_ingest else 0,
+        })
+    top_locs_out.sort(key=lambda x: (cat_rank.get(x["category"], 9), x["name"].casefold()))
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "dagster": _fetch_dagster_fs_status(dagster_url) if include_dagster else {
+            "url": dagster_url,
+            "error": None,
+            "schedules": [],
+            "active_runs": [],
+            "recent_runs": [],
+            "other_active_count": 0,
+        },
+        "s1": {
+            "sd_indexed_nodes": sd_indexed_nodes,
+            "sd_effective_nodes": sd_effective_nodes,
+            "sd_server_nodes": sd_server_nodes,
+            "sd_pct_nodes": round(100.0 * sd_indexed_nodes / sd_server_nodes, 2) if sd_server_nodes else None,
+            "sd_effective_pct_nodes": round(100.0 * sd_effective_nodes / sd_server_nodes, 2) if sd_server_nodes else None,
+            "direct_files": s1_direct_files,
+            "direct_bytes": s1_direct_bytes,
+            "effective_bytes": s1_effective_bytes,
+            "shares_registered": len(s1_loc_by_share),
+            "shares_with_files": sum(1 for s in s1_shares_out if s["indexed_files"] > 0 or s["mirror_nodes"] > 0),
+            "shares": s1_shares_out,
+        },
+        "m365": m365_out,
+        "locations": top_locs_out,
+        "recent_ingests": recent_ingests,
+    }
+
+
 def register_fileindexer_routes(
     app: Any,
     connect: Callable[[], AbstractContextManager[Any]],
@@ -1992,6 +2473,11 @@ def register_fileindexer_routes(
     def fi_stats() -> dict[str, Any]:
         with connect() as con:
             return fileindexer_stats(con)
+
+    @app.get(f"{base}/progress")
+    def fi_progress(include_dagster: bool = True) -> dict[str, Any]:
+        with connect() as con:
+            return fileindexer_progress(con, include_dagster=include_dagster)
 
     @app.get(f"{base}/children")
     def fi_children(
@@ -2149,6 +2635,9 @@ class D26FileIndexerClient:
 
     def file_indexer_stats(self) -> dict[str, Any]:
         return dict(self._get(f"{self.prefix}/stats"))
+
+    def file_indexer_progress(self, *, include_dagster: bool = True) -> dict[str, Any]:
+        return dict(self._get(f"{self.prefix}/progress", params={"include_dagster": "true" if include_dagster else "false"}))
 
     def file_indexer_children(self, location: str = "", folder: str = "", view: str = "host") -> list[dict[str, Any]]:
         rows = self._get(

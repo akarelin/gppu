@@ -395,3 +395,24 @@ def test_file_row_to_entry_exposes_markdown_frontmatter_tags_and_error() -> None
     assert err_ent["metadata"]["frontmatter_error"] == "MarkdownHandler: ValueError: no closing ---"
 
 
+def test_fileindexer_progress_returns_s1_m365_locations_and_route() -> None:
+    from fastapi.testclient import TestClient
+    from gppu.fs.manager import D26FileIndexerClient, build_fileindexer_app
+
+    dsn = _d26_dsn()
+    app = build_fileindexer_app(dsn, prefix="/api/fs/indexer")
+    with TestClient(app) as tc:
+        cli = D26FileIndexerClient("http://testserver", client=tc)
+        prog = cli.file_indexer_progress(include_dagster=False)
+        assert "s1" in prog and "m365" in prog and "locations" in prog and "recent_ingests" in prog
+        assert prog["s1"]["sd_server_nodes"] > 0
+        assert prog["s1"]["sd_effective_pct_nodes"] is not None
+        loc_names = {loc["name"] for loc in prog["locations"]}
+        assert {"alex-pc", "alex-laptop", "alex-mac", "s1", "OpenViking"} <= loc_names
+        ov = next(loc for loc in prog["locations"] if loc["name"] == "OpenViking")
+        assert ov["indexed"] is True and ov["files"] > 0
+        mac = next(loc for loc in prog["locations"] if loc["name"] == "alex-mac")
+        assert mac["indexed"] is True and mac["last_ingest_at"] is not None
+
+
+
