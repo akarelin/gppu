@@ -354,3 +354,44 @@ def test_file_row_to_entry_uses_disk_basename_for_named_folders() -> None:
     assert ent["metadata"]["display_title"] == "Obsidian Meta-Systems Projects (D:\\_\\_Projects)"
     assert ent["metadata"]["named_folder_slug"] == "projects-obsidian-meta"
 
+
+def test_file_row_to_entry_exposes_markdown_frontmatter_tags_and_error() -> None:
+    from gppu.fs.manager import _file_row_to_entry
+
+    ent = _file_row_to_entry(
+        {
+            "id": "10020101-a256-80fa-aa0e-b981e3048642",
+            "type": "markdown",
+            "kind": None,
+            "title": "Linked Data.md",
+            "uri": "obsidian://_/_Standards/Linked Data/Linked Data.md",
+            "data": {"size": 1234, "doc_title": "Linked Data Spec"},
+            "meta": {
+                "uri": "obsidian://_/_Standards/Linked Data/Linked Data.md",
+                "frontmatter": {"class": "Standard", "status": "active", "byAlex": True},
+                "tags": ["ld", "spec"],
+                "obsidian": {"vault": "_"},
+            },
+        },
+        location_id="loc-obs",
+    )
+    assert ent["metadata"]["frontmatter"] == {"class": "Standard", "status": "active", "byAlex": True}
+    assert ent["metadata"]["tags"] == ["ld", "spec"]
+    assert ent["metadata"]["doc_title"] == "Linked Data Spec"
+    assert ent["metadata"]["obsidian"] == {"vault": "_"}
+
+    err_ent = _file_row_to_entry(
+        {
+            "id": "10020101-a256-80fa-aa0e-b981e3048643",
+            "type": "markdown",
+            "kind": None,
+            "title": "Broken.md",
+            "uri": "file://alex-pc/D:/Notes/Broken.md",
+            "data": {"size": 40, "frontmatter_error": "MarkdownHandler: ValueError: no closing ---"},
+            "meta": {"uri": "file://alex-pc/D:/Notes/Broken.md"},
+        },
+        location_id="loc-notes",
+    )
+    assert err_ent["metadata"]["frontmatter_error"] == "MarkdownHandler: ValueError: no closing ---"
+
+

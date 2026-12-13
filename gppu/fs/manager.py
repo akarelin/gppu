@@ -843,9 +843,20 @@ def _file_row_to_entry(
         "unread",
         "is_repo",
         "repo",
+        "doc_title",
+        "frontmatter_error",
+        "tags",
     ):
         if extra_key in data and data[extra_key] is not None:
             gppu_meta[extra_key] = data[extra_key]
+    fm = meta.get("frontmatter")
+    if isinstance(fm, Mapping) and fm:
+        gppu_meta["frontmatter"] = dict(fm)
+    meta_tags = meta.get("tags")
+    if isinstance(meta_tags, list) and meta_tags:
+        gppu_meta["tags"] = [str(t) for t in meta_tags if t is not None]
+    if isinstance(meta.get("obsidian"), Mapping):
+        gppu_meta["obsidian"] = dict(meta["obsidian"])
 
     if is_folder:
         manual_ignored = bool(data.get("manual_ignore")) or bool(data.get("ignored"))
