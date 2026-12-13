@@ -804,8 +804,14 @@ def _file_row_to_entry(
         name = uri_name
         if raw_title and raw_title != uri_name:
             gppu_meta["session_title"] = raw_title
+    elif is_folder and uri_name:
+        name = uri_name
+        if raw_title and raw_title.casefold() != uri_name.casefold():
+            gppu_meta["display_title"] = raw_title
     else:
         name = raw_title or uri_name or fid
+    if meta.get("slug"):
+        gppu_meta["named_folder_slug"] = str(meta["slug"])
     row_span = _serialize_span(row.get("span_start"), row.get("span_end"), is_photo=is_photo)
     agg_span = (
         _serialize_span(child_agg.get("span_start"), child_agg.get("span_end"), is_photo=True)
@@ -1386,9 +1392,14 @@ def fileindexer_children(
             parent_prefixes = _flat_parent_prefixes_for_folder(loc_by_id, synced_map, owner_loc, frow_uri)
             rollups = _flat_rollup_query(con, parent_prefixes)
             leaf_rows = _flat_direct_files_query(con, parent_prefixes, limit=limit)
-            existing_folders = {
-                str(e["name"]).casefold(): e for e in entries if e["type"] == "folder"
-            }
+            existing_folders: dict[str, dict[str, Any]] = {}
+            for e in entries:
+                if e["type"] != "folder":
+                    continue
+                existing_folders[str(e["name"]).casefold()] = e
+                e_tail = PurePosixPath(unquote(urlsplit(str(e.get("uri") or "")).path)).name
+                if e_tail:
+                    existing_folders[e_tail.casefold()] = e
             existing_files = {
                 str(e["name"]).casefold() for e in entries if e["type"] == "file"
             }
@@ -1525,7 +1536,7 @@ def fileindexer_children(
             uri_tail = PurePosixPath(unquote(urlsplit(str(r.get("uri") or "")).path)).name
             r_name = (
                 uri_tail
-                if (not r_is_dir and str(r.get("type") or "") == "session" and uri_tail)
+                if ((r_is_dir or str(r.get("type") or "") == "session") and uri_tail)
                 else str(r.get("title") or uri_tail or r["id"])
             ).casefold()
             if r_is_dir and r_name in child_loc_names:
@@ -1542,6 +1553,9 @@ def fileindexer_children(
             entries.append(ent)
             if ent["type"] == "folder":
                 folder_entries_by_name[str(ent["name"]).casefold()] = ent
+                ent_tail = PurePosixPath(unquote(urlsplit(str(ent.get("uri") or "")).path)).name
+                if ent_tail:
+                    folder_entries_by_name[ent_tail.casefold()] = ent
 
         # Roll up flat-ingested nested descendants (`'/' in rel`) into real or virtual immediate subfolders
         non_empty_prefixes = [(pid, pref) for pid, pref in parent_prefixes if pref]

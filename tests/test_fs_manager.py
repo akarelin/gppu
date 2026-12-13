@@ -331,3 +331,26 @@ def test_manual_folder_ignore_toggle_and_list_roundtrip() -> None:
             assert test_uri not in list_ignored_uris(con)
         finally:
             con.rollback()
+
+
+def test_file_row_to_entry_uses_disk_basename_for_named_folders() -> None:
+    from gppu.fs.manager import _file_row_to_entry
+
+    ent = _file_row_to_entry(
+        {
+            "id": "10020101-a256-80fa-aa0e-b981e3048641",
+            "type": "folder",
+            "kind": "obsidian_folder",
+            "title": "Obsidian Meta-Systems Projects (D:\\_\\_Projects)",
+            "uri": "obsidian://_/_Projects",
+            "data": {"rel_path": "_Projects", "is_folder": True},
+            "meta": {"uri": "obsidian://_/_Projects", "slug": "projects-obsidian-meta"},
+        },
+        location_id="10010101-a256-80fa-a809-ab53fdd6a4ac",
+        child_agg={"folders": 9, "files": 75, "bytes": 959100},
+    )
+    assert ent["name"] == "_Projects"
+    assert ent["path"] == "_Projects"
+    assert ent["metadata"]["display_title"] == "Obsidian Meta-Systems Projects (D:\\_\\_Projects)"
+    assert ent["metadata"]["named_folder_slug"] == "projects-obsidian-meta"
+
