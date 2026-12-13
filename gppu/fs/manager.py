@@ -2361,12 +2361,24 @@ def fileindexer_progress(
                 "rows": rows_int,
             })
 
-    # Build descendant URI sets per top-level location so multi-scheme roots (e.g. openviking:// -> viking://*) aggregate cleanly
+    # Build descendant URI sets per top-level location so multi-scheme roots (e.g. openviking:// -> viking://*)
+    # and catalog-linked libraries (e.g. lrc:// catalog referenced by E:/Photos via data.catalog_uri) aggregate cleanly
     children_by_parent: dict[str, list[str]] = defaultdict(list)
+    loc_id_by_uri: dict[str, str] = {
+        str(loc.get("uri") or "").rstrip("/").casefold(): str(loc["id"])
+        for loc in locs
+        if loc.get("uri")
+    }
     for loc in locs:
+        lid = str(loc["id"])
         pid = str(loc.get("parent_id") or "")
         if pid and pid in loc_by_id:
-            children_by_parent[pid].append(str(loc["id"]))
+            children_by_parent[pid].append(lid)
+        data = loc.get("data") if isinstance(loc.get("data"), Mapping) else {}
+        cat_uri = str(data.get("catalog_uri") or "").rstrip("/").casefold()
+        cat_id = loc_id_by_uri.get(cat_uri) if cat_uri else None
+        if cat_id and cat_id != lid and lid not in children_by_parent[cat_id]:
+            children_by_parent[cat_id].append(lid)
 
     def _descendant_uris(root_id: str) -> list[str]:
         out: list[str] = []

@@ -413,6 +413,10 @@ def test_fileindexer_progress_returns_s1_m365_locations_and_route() -> None:
         assert ov["indexed"] is True and ov["files"] > 0
         mac = next(loc for loc in prog["locations"] if loc["name"] == "alex-mac")
         assert mac["indexed"] is True and mac["last_ingest_at"] is not None
+        gd = next(loc for loc in prog["locations"] if loc["name"] == "Google Drive")
+        assert gd["indexed"] is True and gd["files"] > 0
+        lrc = next(loc for loc in prog["locations"] if loc["name"] == "Lightroom Classic")
+        assert lrc["indexed"] is True and lrc["files"] > 0
 
 
 
