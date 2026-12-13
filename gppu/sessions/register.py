@@ -25,7 +25,7 @@ import tarfile
 import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1016,8 +1016,8 @@ def collect_local_root_copies(
         tasks = [(str(fp), source_label, sr_label) for fp in jsonl_files]
         workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
         if workers > 1 and len(tasks) >= 32:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                for res in pool.map(_fast_scan_jsonl_copy, tasks, chunksize=32):
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(_fast_scan_jsonl_copy, tasks):
                     if res is not None:
                         observations.append(res)
                     else:
