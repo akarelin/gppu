@@ -32,7 +32,19 @@ DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
+FILE_HIDDEN_MASK = int(INACTIVE) | 2   # 22: system | deleted | archived (keeps status='new' flags=8 files/folders browsable)
 FOLDER_TYPES: tuple[str, ...] = ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
+
+
+def _visible_file_sql(alias: str = "") -> str:
+    """SQL visibility predicate for `fs.files`: hides rejected/deleted/archived/system and explicit non-new hidden rows,
+    while keeping `status='new'` (`flags=8`) freshly ingested files and folders visible and traversable."""
+    p = f"{alias}." if alias else ""
+    return (
+        f"{p}status IS DISTINCT FROM 'rejected' "
+        f"AND (coalesce({p}flags, 0) & {FILE_HIDDEN_MASK}) = 0 "
+        f"AND ({p}status = 'new' OR (coalesce({p}flags, 0) & 8) = 0)"
+    )
 CATALOG_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("workstation", "group:workstations", "Workstations"),
     ("server", "group:servers", "Servers"),
@@ -408,10 +420,9 @@ def fileindexer_stats(con: Any) -> dict[str, Any]:
             max(coalesce(upper(span), lower(span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(span), lower(span))", "type") + """) AS last_modified,
             max(updated) AS last_seen
         FROM ONLY fs.files
-        WHERE status IS DISTINCT FROM 'rejected'
-          AND (coalesce(flags, 0) & %s) = 0
+        WHERE """ + _visible_file_sql() + """
         """,
-        (list(FOLDER_TYPES), list(FOLDER_TYPES), list(FOLDER_TYPES), OUT_OF_SIGHT_MASK),
+        (list(FOLDER_TYPES), list(FOLDER_TYPES), list(FOLDER_TYPES)),
     )
     fr = file_row or {}
     return {
@@ -428,10 +439,31 @@ def fileindexer_stats(con: Any) -> dict[str, Any]:
     }
 
 
+def _catalog_children_map(loc_by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Map catalog Location IDs (e.g. `lrc://...`) to library Location IDs referencing them via `data.catalog_uri`."""
+    by_uri = {
+        str(row.get("uri") or "").rstrip("/").casefold(): lid
+        for lid, row in loc_by_id.items()
+        if row.get("uri")
+    }
+    linked: dict[str, list[str]] = defaultdict(list)
+    for lid, row in loc_by_id.items():
+        data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+        cat_uri = str(data.get("catalog_uri") or "").rstrip("/").casefold()
+        cat_id = by_uri.get(cat_uri) if cat_uri else None
+        if cat_id and cat_id != lid and lid not in linked[cat_id]:
+            linked[cat_id].append(lid)
+    return linked
+
+
 def _descendant_location_ids(loc_by_id: Mapping[str, Mapping[str, Any]], root_id: str) -> set[str]:
     children_map: dict[str | None, list[str]] = defaultdict(list)
     for lid, row in loc_by_id.items():
         children_map[row.get("parent_id")].append(lid)
+    for cat_id, lib_ids in _catalog_children_map(loc_by_id).items():
+        for lib_id in lib_ids:
+            if lib_id not in children_map[cat_id]:
+                children_map[cat_id].append(lib_id)
     seen: set[str] = {root_id}
     stack = [root_id]
     while stack:
@@ -523,8 +555,7 @@ def _subtree_location_aggs(
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
               AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
-              AND f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+              AND """ + _visible_file_sql("f") + """
         )
         SELECT fm.loc_id::text AS loc_id,
                count(*) FILTER (WHERE f.parent_id = fm.loc_id)::int AS direct_count,
@@ -547,8 +578,7 @@ def _subtree_location_aggs(
                max(coalesce(upper(f.span), lower(f.span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(f.span), lower(f.span))", "f.type") + """) AS span_end
         FROM folder_map fm
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
-        WHERE f.status IS DISTINCT FROM 'rejected'
-          AND (coalesce(f.flags, 0) & %s) = 0
+        WHERE """ + _visible_file_sql("f") + """
           AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY fm.loc_id
         """,
@@ -556,11 +586,9 @@ def _subtree_location_aggs(
             all_loc_ids,
             OUT_OF_SIGHT_MASK,
             list(FOLDER_TYPES),
-            OUT_OF_SIGHT_MASK,
             list(FOLDER_TYPES),
             list(FOLDER_TYPES),
             list(FOLDER_TYPES),
-            OUT_OF_SIGHT_MASK,
         ),
     )
     per_loc: dict[str, dict[str, Any]] = {
@@ -630,8 +658,7 @@ def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[
             SELECT id AS node_id, id AS root_id, 0 AS depth
             FROM ONLY fs.files
             WHERE id = ANY(%s::uuid[])
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
+              AND """ + _visible_file_sql() + """
               AND NOT coalesce((data->>'manual_ignore')::boolean, false)
             UNION ALL
             SELECT f.id AS node_id, fm.root_id, fm.depth + 1
@@ -640,8 +667,7 @@ def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
               AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
-              AND f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+              AND """ + _visible_file_sql("f") + """
         )
         SELECT fm.root_id::text AS parent_id,
                count(*) FILTER (
@@ -667,21 +693,17 @@ def _subtree_folder_aggs(con: Any, folder_ids: Sequence[str]) -> dict[str, dict[
                max(coalesce(upper(f.span), lower(f.span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(f.span), lower(f.span))", "f.type") + """) AS span_end
         FROM folder_map fm
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
-        WHERE f.status IS DISTINCT FROM 'rejected'
-          AND (coalesce(f.flags, 0) & %s) = 0
+        WHERE """ + _visible_file_sql("f") + """
           AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY fm.root_id
         """,
         (
             list(folder_ids),
-            OUT_OF_SIGHT_MASK,
-            list(FOLDER_TYPES),
-            OUT_OF_SIGHT_MASK,
             list(FOLDER_TYPES),
             list(FOLDER_TYPES),
             list(FOLDER_TYPES),
             list(FOLDER_TYPES),
-            OUT_OF_SIGHT_MASK,
+            list(FOLDER_TYPES),
         ),
     )
     return {
@@ -942,31 +964,29 @@ def _resolve_folder_row(con: Any, folder_id: str) -> dict[str, Any]:
     if _is_uuid(needle):
         row = _exec_one(
             con,
-            """
+            f"""
             SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
                    meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
                    data, meta, updated
             FROM ONLY fs.files
             WHERE id = %s::uuid
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
+              AND {_visible_file_sql()}
             """,
-            (needle, OUT_OF_SIGHT_MASK),
+            (needle,),
         )
     else:
         row = _exec_one(
             con,
-            """
+            f"""
             SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
                    meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
                    data, meta, updated
             FROM ONLY fs.files
             WHERE meta->>'uri' = %s
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
+              AND {_visible_file_sql()}
             LIMIT 1
             """,
-            (needle, OUT_OF_SIGHT_MASK),
+            (needle,),
         )
     if row is None:
         raise LookupError(f"folder {needle!r} not found in d26.fs.files")
@@ -1076,7 +1096,6 @@ def _flat_rollup_query(
     for pid, pref in parent_prefixes:
         params.extend((pid, pref.rstrip("/")))
     params.extend((
-        OUT_OF_SIGHT_MASK,
         list(FOLDER_TYPES),
         list(FOLDER_TYPES),
         list(FOLDER_TYPES),
@@ -1091,8 +1110,7 @@ def _flat_rollup_query(
                    substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
             FROM ONLY fs.files f
             JOIN bases b ON f.parent_id = b.pid
-            WHERE f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+            WHERE {_visible_file_sql("f")}
               AND f.meta->>'uri' IS NOT NULL
               AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
         )
@@ -1144,7 +1162,7 @@ def _flat_direct_files_query(
     params: list[Any] = []
     for pid, pref in parent_prefixes:
         params.extend((pid, pref.rstrip("/")))
-    params.extend((OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
+    params.extend((list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
     return _exec_rows(
         con,
         f"""
@@ -1156,8 +1174,7 @@ def _flat_direct_files_query(
                    substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
             FROM ONLY fs.files f
             JOIN bases b ON f.parent_id = b.pid
-            WHERE f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+            WHERE {_visible_file_sql("f")}
               AND f.meta->>'uri' IS NOT NULL
               AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
         )
@@ -1184,7 +1201,6 @@ def _flat_prefix_summary(
     for pid, pref in parent_prefixes:
         params.extend((pid, pref.rstrip("/")))
     params.extend((
-        OUT_OF_SIGHT_MASK,
         list(FOLDER_TYPES),
         list(FOLDER_TYPES),
         list(FOLDER_TYPES),
@@ -1199,8 +1215,7 @@ def _flat_prefix_summary(
                    substring(f.meta->>'uri' FROM length(b.prefix) + 2) AS rel
             FROM ONLY fs.files f
             JOIN bases b ON f.parent_id = b.pid
-            WHERE f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+            WHERE {_visible_file_sql("f")}
               AND f.meta->>'uri' IS NOT NULL
               AND left(lower(f.meta->>'uri'), length(b.prefix) + 1) = lower(b.prefix) || '/'
         )
@@ -1356,14 +1371,13 @@ def fileindexer_children(
         if frow_uri:
             frows = _exec_rows(
                 con,
-                """
+                f"""
                 SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
                        meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
                        data, meta, updated
                 FROM ONLY fs.files
                 WHERE parent_id = %s::uuid
-                  AND status IS DISTINCT FROM 'rejected'
-                  AND (coalesce(flags, 0) & %s) = 0
+                  AND {_visible_file_sql()}
                   AND (
                       meta->>'uri' IS NULL
                       OR left(lower(meta->>'uri'), length(%s) + 1) <> lower(%s) || '/'
@@ -1373,24 +1387,23 @@ def fileindexer_children(
                          title ASC, id ASC
                 LIMIT %s
                 """,
-                (fid, OUT_OF_SIGHT_MASK, frow_uri, frow_uri, frow_uri, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+                (fid, frow_uri, frow_uri, frow_uri, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
             )
         else:
             frows = _exec_rows(
                 con,
-                """
+                f"""
                 SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
                        meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
                        data, meta, updated
                 FROM ONLY fs.files
                 WHERE parent_id = %s::uuid
-                  AND status IS DISTINCT FROM 'rejected'
-                  AND (coalesce(flags, 0) & %s) = 0
+                  AND {_visible_file_sql()}
                 ORDER BY (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)) DESC,
                          title ASC, id ASC
                 LIMIT %s
                 """,
-                (fid, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
+                (fid, list(FOLDER_TYPES), max(1, min(2000, int(limit)))),
             )
         sub_folder_ids = [
             str(r["id"])
@@ -1437,6 +1450,8 @@ def fileindexer_children(
                     existing_files.add(str(fe["name"]).casefold())
         return entries
 
+    cat_children = _catalog_children_map(loc_by_id)
+
     if location and location in CATALOG_GROUP_BY_ID:
         cat_key, _group_label = CATALOG_GROUP_BY_ID[location]
         tops = children_of.get(None, [])
@@ -1445,7 +1460,7 @@ def fileindexer_children(
         return [
             _location_entry_dict(
                 r,
-                has_children=bool(children_of.get(str(r["id"]))),
+                has_children=bool(children_of.get(str(r["id"])) or cat_children.get(str(r["id"]))),
                 agg=mem_aggs.get(str(r["id"])),
                 host_name=host_name,
                 synced=synced_map.get(str(r["id"])),
@@ -1457,12 +1472,17 @@ def fileindexer_children(
         loc_id = _resolve_location_id(loc_by_id, location)
         loc_row = loc_by_id[loc_id]
         loc_uri = str(loc_row.get("uri") or "").rstrip("/")
-        child_locs = children_of.get(loc_id, [])
+        child_locs = list(children_of.get(loc_id, []))
+        seen_child_ids = {str(r["id"]) for r in child_locs}
+        for cid in cat_children.get(loc_id, ()):
+            if cid not in seen_child_ids and cid in loc_by_id:
+                child_locs.append(loc_by_id[cid])
+                seen_child_ids.add(cid)
         loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs], synced_map)
         entries = [
             _location_entry_dict(
                 r,
-                has_children=bool(children_of.get(str(r["id"]))),
+                has_children=bool(children_of.get(str(r["id"])) or cat_children.get(str(r["id"]))),
                 agg=loc_aggs.get(str(r["id"])),
                 host_name=host_name,
                 synced=synced_map.get(str(r["id"])),
@@ -1490,7 +1510,7 @@ def fileindexer_children(
         direct_params: list[Any] = []
         for pid, pref in parent_prefixes:
             direct_params.extend((pid, pref))
-        direct_params.extend((OUT_OF_SIGHT_MASK, loc_id, list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
+        direct_params.extend((loc_id, list(FOLDER_TYPES), max(1, min(2000, int(limit)))))
 
         frows = _exec_rows(
             con,
@@ -1508,8 +1528,7 @@ def fileindexer_children(
                        END AS rel
                 FROM ONLY fs.files f
                 JOIN bases b ON f.parent_id = b.pid
-                WHERE f.status IS DISTINCT FROM 'rejected'
-                  AND (coalesce(f.flags, 0) & %s) = 0
+                WHERE {_visible_file_sql("f")}
             )
             SELECT id, parent_id, type, kind, title, uri, span_start, span_end, data, meta, updated
             FROM rel_rows
@@ -1618,7 +1637,20 @@ def fileindexer_children(
     group_entries: list[dict[str, Any]] = []
     for cat_key, group_id, group_title in CATALOG_GROUPS:
         members = grouped[cat_key]
-        m_aggs = [top_aggs[str(r["id"])] for r in members if str(r["id"]) in top_aggs]
+        sibling_non_cat_descs: set[str] = set()
+        for r in members:
+            rid = str(r["id"])
+            if rid not in cat_children:
+                sibling_non_cat_descs.update(_descendant_location_ids(loc_by_id, rid))
+        m_aggs = [
+            top_aggs[str(r["id"])]
+            for r in members
+            if str(r["id"]) in top_aggs
+            and not (
+                str(r["id"]) in cat_children
+                and all(cid in sibling_non_cat_descs for cid in cat_children[str(r["id"])])
+            )
+        ]
         total_files = sum(int(a.get("files") or 0) for a in m_aggs)
         total_folders = sum(int(a.get("folders") or 0) for a in m_aggs)
         total_bytes = sum(int(a.get("bytes") or 0) for a in m_aggs)
@@ -1657,7 +1689,7 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
     synced_map = _load_synced_links(con)
     lid = _resolve_location_id(loc_by_id, location_id)
     row = loc_by_id[lid]
-    has_children = any(r.get("parent_id") == lid for r in locs)
+    has_children = any(r.get("parent_id") == lid for r in locs) or bool(_catalog_children_map(loc_by_id).get(lid))
     desc_set = _descendant_location_ids(loc_by_id, lid)
     all_desc_ids: set[str] = set(desc_set)
     for d in desc_set:
@@ -1691,8 +1723,7 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
             WHERE fm.depth < 32
               AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
               AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
-              AND f.status IS DISTINCT FROM 'rejected'
-              AND (coalesce(f.flags, 0) & %s) = 0
+              AND """ + _visible_file_sql("f") + """
         )
         SELECT CASE
                    WHEN f.type = 'photo' AND lower(coalesce(f.kind, '')) = 'lrc_video' THEN 'video'
@@ -1701,14 +1732,13 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
                count(*)::int AS cnt
         FROM folder_map fm
         JOIN ONLY fs.files f ON f.parent_id = fm.node_id
-        WHERE f.status IS DISTINCT FROM 'rejected'
-          AND (coalesce(f.flags, 0) & %s) = 0
+        WHERE """ + _visible_file_sql("f") + """
           AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
         GROUP BY 1
         ORDER BY 2 DESC, 1 ASC
         LIMIT 12
         """,
-        (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES), OUT_OF_SIGHT_MASK, OUT_OF_SIGHT_MASK),
+        (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES)),
     )
     entry = _location_entry_dict(
         row,

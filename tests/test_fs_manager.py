@@ -418,5 +418,21 @@ def test_fileindexer_progress_returns_s1_m365_locations_and_route() -> None:
         lrc = next(loc for loc in prog["locations"] if loc["name"] == "Lightroom Classic")
         assert lrc["indexed"] is True and lrc["files"] > 0
 
+        # Catalog tree rollups stay consistent with progress for OpenViking (status='new' folders),
+        # Lightroom Classic (catalog_uri library), and karelin OneDrive for Business.
+        ws_kids = cli.file_indexer_children(location="group:workstations")
+        lrc_node = next(loc for loc in ws_kids if loc["name"] == "Lightroom Classic")
+        assert lrc_node["summary"]["file_count"] > 1000
+        assert lrc_node["has_child_locations"] is True
+
+        srv_kids = cli.file_indexer_children(location="group:servers")
+        ov_node = next(loc for loc in srv_kids if loc["name"] == "OpenViking")
+        assert ov_node["summary"]["file_count"] > 1000
+
+        cloud_kids = cli.file_indexer_children(location="group:clouds")
+        kar_node = next(loc for loc in cloud_kids if loc["name"] == "karelin")
+        assert kar_node["summary"]["file_count"] > 1000
+
+
 
 
