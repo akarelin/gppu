@@ -1801,15 +1801,7 @@ def register_session_copies_to_d26(
                         ON CONFLICT (id) DO UPDATE SET
                             kind = coalesce(sessions.sessions.kind, EXCLUDED.kind),
                             parent_id = coalesce(sessions.sessions.parent_id, EXCLUDED.parent_id),
-                            span = CASE
-                                WHEN sessions.sessions.span IS NULL THEN EXCLUDED.span
-                                WHEN EXCLUDED.span IS NULL THEN sessions.sessions.span
-                                ELSE tstzrange(
-                                    least(lower(sessions.sessions.span), lower(EXCLUDED.span)),
-                                    greatest(upper(sessions.sessions.span), upper(EXCLUDED.span)),
-                                    '[]'
-                                )
-                            END,
+                            span = coalesce(sessions.sessions.span, EXCLUDED.span),
                             data = EXCLUDED.data,
                             meta = EXCLUDED.meta,
                             updated = now()
@@ -1820,6 +1812,30 @@ def register_session_copies_to_d26(
                         upsert_rows,
                         template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::tstzrange, %s::jsonb, %s::jsonb, now())",
                         page_size=250,
+                    )
+                    # Clamp sessions.sessions.span strictly to actual MIN(m.ts)..MAX(m.ts) of stored messages
+                    # so metadata-only fs.files mtime never stretches upper(span).
+                    cur.execute(
+                        f"""
+                        WITH msg_bounds AS (
+                            SELECT
+                                parent_id,
+                                min(ts) AS m_lo,
+                                max(ts) AS m_hi
+                            FROM ONLY sessions.messages
+                            WHERE parent_id = ANY(%s::uuid[])
+                              AND ts IS NOT NULL
+                            GROUP BY parent_id
+                        )
+                        UPDATE sessions.sessions s
+                        SET span = tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]'),
+                            updated = now()
+                        FROM msg_bounds mb
+                        WHERE s.id = mb.parent_id
+                          AND (s.flags & {int(READ_ONLY)}) = 0
+                          AND s.span IS DISTINCT FROM tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]')
+                        """,
+                        ([r[0] for r in upsert_rows],),
                     )
 
                 if link_rows:

@@ -208,3 +208,15 @@ def test_collect_manus_genspark_monica_oneoffs(tmp_path: Path) -> None:
     assert len(mon_obs) == 1
     assert mon_obs[0]["harness"] == "monica"
     assert mon_obs[0]["uid"] == "cd2ba209-127d-474b-8bd2-e46aaa94e3c0"
+
+
+def test_register_session_copies_does_not_stretch_span_with_greatest_and_clamps_from_messages() -> None:
+    import inspect
+    from gppu.sessions.register import register_session_copies_to_d26
+
+    src = inspect.getsource(register_session_copies_to_d26)
+    assert "greatest(upper(sessions.sessions.span)" not in src
+    assert "span = coalesce(sessions.sessions.span, EXCLUDED.span)" in src
+    assert "FROM ONLY sessions.messages" in src
+    assert "min(ts) AS m_lo" in src
+    assert "max(ts) AS m_hi" in src
