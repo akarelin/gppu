@@ -8,6 +8,7 @@ Colors: TColor names (DC DY BG DR DM DB DIM GRAY2 …)
 CONTEXT_BAR_WIDTH = 60
 GIT_TTL = 10
 JSONL_TTL = 2
+LD_TTL = 15
 OV_TTL = 5
 
 # region - element colors
@@ -16,7 +17,7 @@ OV_TTL = 5
 # .. every other color is just that element's identity.
 # endregion
 LINE1 = "{{ model }}{{ effort_icon }} {{ context_pct }}{{ limit_7d|sep }}{{ user_turns|c('DC','🐯 ')|sep }} {{ assistant_msgs|c('BP','🤖 ') }}{{ top_tools|sep }}{{ started_ago|c('DGOLD','🕐 ')|sep }}{{ wall_time|c('BO','⏱️ ')|sep }}{{ api_time|c('DPINK','⚙️ ')|sep }}"
-LINE2 = "{{ project|c('BGOLD') }} {{ project_folder|c('GRAY4','📂 ') }}{{ hostname|c('DM','💻 ')|sep }}{{ git_remote|c('DB')|sep }}{{ git_branch|sep }}{{ lines_changed|sep }}{{ ov_score|sep }}{{ ov_recall|sep }}{{ ov_state|sep }}{{ ov_capture|sep }}"
+LINE2 = "{{ project|c('BGOLD') }} {{ project_folder|c('GRAY4','📂 ') }}{{ ld_task|sep }}{{ hostname|c('DM','💻 ')|sep }}{{ git_remote|c('DB')|sep }}{{ git_branch|sep }}{{ lines_changed|sep }}{{ ov_score|sep }}{{ ov_recall|sep }}{{ ov_state|sep }}{{ ov_capture|sep }}"
 LINE2_INDENT = "  "
 
 # region - tool icons
@@ -150,6 +151,14 @@ _OV_SCORE = """
 {%- endif %}
 """
 
+_LD_TASK = """
+{% if ld and ld.epic -%}
+  {{ ('🎯 ' ~ ld.epic) | c('BG') -}}
+  {% if ld.kind -%}{{ ('·' ~ ld.kind) | c('GRAY3') -}}{% endif -%}
+  {% if ld.extra -%}{{ (' +' ~ ld.extra) | c('GRAY2') -}}{% endif -%}
+{%- endif %}
+"""
+
 _OV_CAPTURE = """
 {% if ov.capture -%}
   {% if ov.capture.turns_failed -%}
@@ -200,6 +209,7 @@ TEMPLATES = {
     "ov_recall": _OV_RECALL,
     "ov_score": _OV_SCORE,
     "ov_capture": _OV_CAPTURE,
+    "ld_task": _LD_TASK,
     "tool_calls": "{{ tools | counter_sum }}",
     "top_tools": "{{ tools | top_tools(5) }}",
     "user_turns": "{{ counts.user | nonzero }}",
