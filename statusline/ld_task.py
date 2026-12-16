@@ -10,21 +10,11 @@ from gppu import Env, Warn
 from gppu.gppu import Path
 
 from statusline.cache import cached
+from statusline.templates import KIND_ICONS
 
 LD_TTL = 15
 PROBE_TIMEOUT = 0.8
 CLOSED_STATES = frozenset({"completed", "abandoned", "superseded"})
-KIND_LABELS = {
-    "feature": "feature",
-    "problem": "bugfix",
-    "breakfix": "breakfix",
-    "chore": "chore",
-    "experiment": "exp",
-    "plan": "plan",
-    "idea": "idea",
-    "question": "question",
-    "ongoing": "ongoing",
-}
 
 
 def _state_file():
@@ -64,6 +54,11 @@ def _select_open_task(entry):
         t for t in tasks
         if isinstance(t, dict) and str(t.get("work_state") or "").lower() not in CLOSED_STATES
     ]
+    active_ids = {str(i) for i in (entry.get("active_work_ids") or []) if i}
+    if active_ids:
+        narrowed = [t for t in open_tasks if str(t.get("id") or "") in active_ids]
+        if narrowed:
+            open_tasks = narrowed
     if not open_tasks:
         return None, 0
     active_id = str(entry.get("active_work_id") or "").strip()
@@ -118,10 +113,10 @@ def _format_selected(selected, extra):
         return {}
     epic = _extract_epic(selected)
     raw_kind = str(selected.get("kind") or "").strip().lower()
-    kind_label = KIND_LABELS.get(raw_kind, raw_kind)
-    if not epic and not kind_label:
+    kind_icon = KIND_ICONS.get(raw_kind, "")
+    if not epic and not raw_kind:
         return {}
-    return {"epic": epic, "kind": kind_label, "extra": extra}
+    return {"epic": epic, "kind": raw_kind, "kind_icon": kind_icon, "extra": extra}
 
 
 def ld_task_stats(session_id, ttl=LD_TTL):

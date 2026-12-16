@@ -28,20 +28,41 @@ LINE2_INDENT = "  "
 # endregion
 SHELL_ICON = "❯"
 MCP_ICON = "🔌"
+DEFAULT_KIND_ICON = "🎯"
+KIND_ICONS = {
+    "feature": "✨",
+    "problem": "🐛",
+    "breakfix": "🩹",
+    "chore": "🧹",
+    "experiment": "🧪",
+    "plan": "📐",
+    "idea": "💡",
+    "question": "❔",
+    "ongoing": "♾️",
+}
 TOOL_ICONS = {
-    "Bash": SHELL_ICON, "PowerShell": SHELL_ICON,
-    "Read": "📖", "Edit": "✏️", "Write": "📝", "NotebookEdit": "📓",
-    "Glob": "📁", "Grep": "🔍", "Artifact": "📦", "SendUserFile": "📤",
-    "Task": "👥", "Agent": "👥", "ListAgents": "👥", "Workflow": "🔄",
-    "TaskCreate": "☑️", "TaskList": "☑️", "TaskOutput": "☑️",
-    "TaskStop": "☑️", "TaskUpdate": "☑️", "TodoWrite": "☑️",
-    "SendMessage": "💬", "SendFeedback": "💬", "AskUserQuestion": "❓",
-    "PushNotification": "🔔",
-    "WebFetch": "🌐", "WebSearch": "🌐",
+    "Bash": SHELL_ICON, "PowerShell": SHELL_ICON, "KillShell": SHELL_ICON, "BashOutput": SHELL_ICON,
+    "code_execution": SHELL_ICON,
+    "Read": "📖", "Edit": "✏️", "MultiEdit": "✏️", "Write": "📝",
+    "NotebookEdit": "📓", "NotebookRead": "📓",
+    "Glob": "📁", "LS": "📁", "Grep": "🔍",
+    "Artifact": "📦", "ArtifactData": "📦", "ArtifactCheck": "📦", "ArtifactComments": "📦",
+    "SendUserFile": "📤",
+    "Task": "👥", "Agent": "👥", "ListAgents": "👥", "TeamCreate": "👥", "TeamDelete": "👥",
+    "SubagentHandback": "🤝", "Workflow": "🔄",
+    "TaskCreate": "☑️", "TaskGet": "☑️", "TaskList": "☑️", "TaskOutput": "☑️",
+    "TaskStop": "☑️", "TaskUpdate": "☑️", "TodoWrite": "☑️", "TodoRead": "☑️",
+    "SendMessage": "💬", "SendFeedback": "💬", "SendUserMessage": "💬", "AskUserQuestion": "❓",
+    "PushNotification": "🔔", "ReadNotifications": "📬",
+    "WebFetch": "🌐", "WebSearch": "🌐", "web_fetch": "🌐", "web_search": "🌐",
     "ToolSearch": "🧰", "Skill": "🎓", "StructuredOutput": "🧾",
-    "EnterPlanMode": "🗺️", "ExitPlanMode": "🗺️", "EnterWorktree": "⑂",
+    "EnterPlanMode": "🗺️", "ExitPlanMode": "🗺️", "EnterWorktree": "⑂", "ExitWorktree": "⑂",
     "CronCreate": "⏰", "CronDelete": "⏰", "CronList": "⏰",
-    "ScheduleWakeup": "⏰", "Monitor": "👁️",
+    "ScheduleWakeup": "⏰", "RemoteTrigger": "📡", "Monitor": "👁️",
+    "LSP": "🧭", "Sleep": "💤", "Brief": "📋", "Config": "🔧", "SetGoal": "🎯",
+    "Computer": "🖥️", "advisor": "🦉",
+    "ListMcpResourcesTool": MCP_ICON, "ReadMcpResourceTool": MCP_ICON,
+    "ReadMcpResourceDirTool": MCP_ICON, "ListMcpResources": MCP_ICON, "ReadMcpResource": MCP_ICON,
 }
 
 # region - model colors
@@ -153,8 +174,9 @@ _OV_SCORE = """
 
 _LD_TASK = """
 {% if ld and ld.epic -%}
-  {{ ('🎯 ' ~ ld.epic) | c('BG') -}}
-  {% if ld.kind -%}{{ ('·' ~ ld.kind) | c('GRAY3') -}}{% endif -%}
+  {% set icon = ld.kind_icon or '🎯' -%}
+  {{ (icon ~ ' ' ~ ld.epic) | c('BG') -}}
+  {% if ld.kind and not ld.kind_icon -%}{{ ('·' ~ ld.kind) | c('GRAY3') -}}{% endif -%}
   {% if ld.extra -%}{{ (' +' ~ ld.extra) | c('GRAY2') -}}{% endif -%}
 {%- endif %}
 """

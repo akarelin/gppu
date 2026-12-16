@@ -6,7 +6,7 @@ import urllib.error
 
 from statusline import ld_task
 from statusline.status_line import _pre_render, _render_template
-from statusline.templates import LINE2, TEMPLATES
+from statusline.templates import KIND_ICONS, LINE2, TEMPLATES
 
 
 def _plain(value):
@@ -19,11 +19,12 @@ def _write_state(tmp_path, sessions):
     )
 
 
-def test_reads_active_task_maps_kind_and_counts_parallel_siblings(tmp_path, monkeypatch):
+def test_reads_active_task_maps_kind_icon_and_counts_parallel_siblings(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
     _write_state(tmp_path, {
         "s1": {
             "active_work_id": "t2",
+            "active_work_ids": ["t2", "t3"],
             "tasks": [
                 {
                     "id": "t1",
@@ -46,12 +47,19 @@ def test_reads_active_task_maps_kind_and_counts_parallel_siblings(tmp_path, monk
                     "work_state": "active",
                     "kind": "feature",
                 },
+                {
+                    "id": "t4",
+                    "title": "Unhydrated closed task not in active_work_ids",
+                    "path": "Linked Data > Old task",
+                    "work_state": "active",
+                    "kind": "feature",
+                },
             ],
         },
     })
 
     info = ld_task.ld_task_stats("s1")
-    assert info == {"epic": "Linked Data", "kind": "bugfix", "extra": 1}
+    assert info == {"epic": "Linked Data", "kind": "problem", "kind_icon": "🐛", "extra": 1}
 
     stats = {
         "project_name": "RAN",
@@ -60,9 +68,27 @@ def test_reads_active_task_maps_kind_and_counts_parallel_siblings(tmp_path, monk
         "ld": info,
     }
     rendered = _pre_render(stats)
-    assert _plain(rendered["ld_task"]) == "🎯 Linked Data·bugfix +1"
+    assert _plain(rendered["ld_task"]) == "🐛 Linked Data +1"
     line2 = _plain(_render_template(LINE2, {**stats, **rendered}))
-    assert "📂 ~/Dev | 🎯 Linked Data·bugfix +1 | 💻 alex-pc" in line2
+    assert "📂 ~/Dev | 🐛 Linked Data +1 | 💻 alex-pc" in line2
+
+
+def test_every_canonical_kind_has_distinct_icon_and_unknown_falls_back(tmp_path, monkeypatch):
+    assert len(KIND_ICONS) == 9
+    assert len(set(KIND_ICONS.values())) == len(KIND_ICONS)
+
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    _write_state(tmp_path, {
+        "s_feat": {"tasks": [{"id": "t1", "path": "Linked Data > Build", "work_state": "active", "kind": "feature"}]},
+        "s_unk": {"tasks": [{"id": "t2", "path": "Linked Data > Custom", "work_state": "active", "kind": "custom"}]},
+    })
+
+    feat = ld_task.ld_task_stats("s_feat")
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": feat})) == "✨ Linked Data"
+
+    unk = ld_task.ld_task_stats("s_unk")
+    assert unk == {"epic": "Linked Data", "kind": "custom", "kind_icon": "", "extra": 0}
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": unk})) == "🎯 Linked Data·custom"
 
 
 def test_ignored_or_closed_only_session_renders_nothing(tmp_path, monkeypatch):
@@ -98,7 +124,7 @@ def test_api_fallback_hydrates_or_fails_open(tmp_path, monkeypatch):
         raise AssertionError(f"Unexpected URL {url}")
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
-    assert ld_task.ld_task_stats("s-remote") == {"epic": "Game Studio", "kind": "feature", "extra": 0}
+    assert ld_task.ld_task_stats("s-remote") == {"epic": "Game Studio", "kind": "feature", "kind_icon": "✨", "extra": 0}
 
     def fail_get(url):
         raise urllib.error.URLError("offline")

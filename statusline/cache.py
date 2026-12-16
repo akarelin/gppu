@@ -11,9 +11,9 @@ CACHE_DIR = Path(tempfile.gettempdir()) / "claude_statusline_cache"
 # region - SCHEMA
 # .. Bump when the meaning of a cached count changes: entries accumulate from a byte
 # .. offset, so a parser fix cannot correct totals already stored under the old key.
-# .. v6: offset only through the last complete line; no system count; a session entry is its result.
+# .. v7: include server_tool_use blocks (e.g. advisor) in tool counts.
 # endregion
-SCHEMA = "v6"
+SCHEMA = "v7"
 
 _dc = Cache(str(CACHE_DIR), ttl=86400, backend='sqlite')
 
@@ -91,7 +91,7 @@ def _parse_from_offset(path, offset):
                 for block in msg.get("content", []):
                     if not isinstance(block, dict):
                         continue
-                    if block.get("type") == "tool_use":
+                    if block.get("type") in ("tool_use", "server_tool_use"):
                         tools[block.get("name", "?")] += 1
                     elif block.get("type") == "text" and block.get("text", "").startswith(("Error:", "❌")):
                         counts["errors"] += 1

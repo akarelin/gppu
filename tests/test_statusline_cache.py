@@ -35,6 +35,21 @@ def test_parse_counts_prompts_not_tool_traffic(tmp_path):
     assert offset > 0
 
 
+def test_parse_counts_server_tool_use_blocks(tmp_path):
+    entries = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "server_tool_use", "name": "advisor"},
+            {"type": "tool_use", "name": "ReadNotifications"},
+        ]}},
+    ]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+
+    tools, counts, _, _ = _parse_from_offset(str(path), 0)
+    assert counts["assistant"] == 1
+    assert tools == {"advisor": 1, "ReadNotifications": 1}
+
+
 def test_a_line_being_written_is_read_next_time(tmp_path):
     done = {"type": "user", "message": {"content": "first question"}}
     partial = json.dumps({"type": "user", "message": {"content": "second question"}})

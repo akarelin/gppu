@@ -27,16 +27,31 @@ def test_shared_icons_merge_into_one_entry():
 
 def test_supported_claude_tools_have_icons():
     names = {
-        "Agent", "Artifact", "AskUserQuestion", "Bash",
+        "Agent", "Artifact", "ArtifactCheck", "ArtifactComments", "ArtifactData",
+        "AskUserQuestion", "Bash", "BashOutput", "Brief", "Computer", "Config",
         "CronCreate", "CronDelete", "CronList", "Edit",
-        "EnterPlanMode", "EnterWorktree", "ExitPlanMode", "Glob", "Grep",
-        "ListAgents", "Monitor", "PowerShell", "PushNotification", "Read",
-        "ScheduleWakeup", "SendFeedback", "SendMessage", "SendUserFile", "Skill",
-        "StructuredOutput", "TaskCreate", "TaskList", "TaskOutput", "TaskStop",
-        "TaskUpdate", "TodoWrite", "ToolSearch", "WebFetch", "WebSearch",
-        "Workflow", "Write",
+        "EnterPlanMode", "EnterWorktree", "ExitPlanMode", "ExitWorktree",
+        "Glob", "Grep", "KillShell", "LS", "LSP",
+        "ListAgents", "ListMcpResources", "ListMcpResourcesTool", "Monitor",
+        "MultiEdit", "NotebookEdit", "NotebookRead", "PowerShell",
+        "PushNotification", "Read", "ReadMcpResource", "ReadMcpResourceDirTool",
+        "ReadMcpResourceTool", "ReadNotifications", "RemoteTrigger",
+        "ScheduleWakeup", "SendFeedback", "SendMessage", "SendUserFile",
+        "SendUserMessage", "SetGoal", "Skill", "Sleep", "StructuredOutput",
+        "SubagentHandback", "TaskCreate", "TaskGet", "TaskList", "TaskOutput",
+        "TaskStop", "TaskUpdate", "TeamCreate", "TeamDelete", "TodoRead",
+        "TodoWrite", "ToolSearch", "WebFetch", "WebSearch", "Workflow", "Write",
+        "advisor", "code_execution", "web_fetch", "web_search",
     }
     assert [name for name in sorted(names) if _tool_icon(name) == name] == []
+
+
+def test_artifact_variants_merge_and_advisor_has_icon():
+    tools = Counter({
+        "Artifact": 2, "ArtifactData": 4, "ArtifactCheck": 1, "ArtifactComments": 3,
+        "advisor": 5, "SubagentHandback": 2, "ReadNotifications": 3,
+    })
+    assert _plain(_ftop_tools(tools)) == "📦 10 🦉 5 📬 3 🤝 2"
 
 
 def test_unknown_tool_name_remains_visible():
