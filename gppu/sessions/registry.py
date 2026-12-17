@@ -27,6 +27,34 @@ _AGENT_COMPOSITE_RE = re.compile(
 _BARE_AGENT_RE = re.compile(r"^agent-(?P<agent>.+)$", re.I)
 _UID_PREFIX_RE = re.compile(r"^(?:cc|cx|mcp)-", re.I)
 _CWD_SLUG_RE = re.compile(r"^(?:[A-Za-z]--|-(?:home|Users)-)")
+_WIN_CWD_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|[A-Za-z]--)")
+ARCHIVE_HOSTS: frozenset[str] = frozenset({"s1", "s2", "s9"})
+WINDOWS_HOSTS: frozenset[str] = frozenset({"alex-pc", "alex-laptop"})
+MACOS_HOSTS: frozenset[str] = frozenset({"alex-mac"})
+LINUX_HOSTS: frozenset[str] = frozenset({"trix", "five", "seven", "iot", "kolme"})
+INVALID_HOST_TOKENS: frozenset[str] = frozenset(
+    {
+        "",
+        "?",
+        "-",
+        "--",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "nil",
+        "unset",
+        "undefined",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "codex",
+        "claude-code",
+        "claude_code",
+    }
+)
+_LIVE_HOST_STORES: frozenset[str] = frozenset({"hook", "live_session_watcher", "agy_bridge", "admin_ui", "api"})
 _HARNESS_HOST_SEG_RE = re.compile(
     r"^(?:Codex|Claude Code|Claude|Hermes|OpenClaw|Langfuse)[ _-]+(?P<host>[A-Za-z][A-Za-z0-9-]*)$"
 )
@@ -44,7 +72,9 @@ _NON_HOST_TOKENS = frozenset(
     {
         "agent",
         "agents",
+        "agy",
         "ai",
+        "antigravity",
         "api",
         "app",
         "archive",
@@ -54,16 +84,23 @@ _NON_HOST_TOKENS = frozenset(
         "batch",
         "bot",
         "cache",
+        "chatgpt",
+        "claude",
         "cli",
+        "cline",
         "cloud",
         "code",
+        "codex",
         "config",
         "configs",
         "contacts",
+        "copilot",
         "copy",
         "crap",
+        "cursor",
         "d26",
         "data",
+        "deepseek",
         "desktop",
         "dev",
         "docs",
@@ -71,20 +108,35 @@ _NON_HOST_TOKENS = frozenset(
         "export",
         "exports",
         "game",
+        "gemini",
+        "genspark",
         "gppu",
+        "grok",
+        "hermes",
         "history",
         "home",
         "inbox",
+        "kimi",
         "kit",
+        "llm",
+        "llms",
         "local",
         "log",
         "logs",
+        "manus",
         "max",
         "mcp",
         "mirror",
+        "monica",
         "notes",
+        "openai",
+        "openclaw",
+        "opencode",
+        "openviking",
         "outbox",
+        "perplexity",
         "plans",
+        "poe",
         "pro",
         "project",
         "projects",
@@ -104,6 +156,7 @@ _NON_HOST_TOKENS = frozenset(
         "user",
         "users",
         "web",
+        "windsurf",
         "work",
     }
 )
@@ -226,6 +279,106 @@ def normalize_harness(raw: str | None) -> str | None:
     if cleaned in HARNESS_ALIASES:
         return HARNESS_ALIASES[cleaned]
     return re.sub(r"[^0-9a-z_-]+", "_", cleaned).strip("_-") or None
+
+
+def normalize_host(raw: Any) -> str | None:
+    """Normalize a session host string to canonical lowercase short hostname.
+
+    - Lowercases and trims whitespace and trailing dots.
+    - Strips `.local`, `.karel.in`, and other FQDN domain suffixes while preserving `.wsl`
+      (e.g. `Alex-PC` -> `alex-pc`, `s1.karel.in` -> `s1`, `Alex-PC.WSL` -> `alex-pc.wsl`).
+    - Rejects sentinel / placeholder / non-host values (`''`, `'?'`, `'unknown'`, `'-'`, `'none'`, `'localhost'`, etc.).
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip().lower().rstrip(".")
+    if not s or s in INVALID_HOST_TOKENS:
+        return None
+    if s.endswith(".local"):
+        s = s[: -len(".local")].rstrip(".")
+    elif s.endswith(".karel.in"):
+        s = s[: -len(".karel.in")].rstrip(".")
+    elif "." in s and not s.endswith(".wsl"):
+        s = s.split(".", 1)[0].rstrip(".")
+    if not s or s in INVALID_HOST_TOKENS:
+        return None
+    return s
+
+
+def resolve_session_host(
+    hosts: Iterable[Any],
+    *,
+    cwd: str | None = None,
+    written_on: str | None = None,
+    host_recency: Mapping[str, tuple[int, datetime | None]] | None = None,
+) -> str | None:
+    """Resolve the canonical primary host from observed hosts, path-origin, cwd, and active recency.
+
+    - Filters out NAS/archive storage hosts (`s1`, `s2`, `s9`) whenever any compute host exists.
+    - Disambiguates multiple compute hosts using `cwd` (Windows drive/slug, macOS `/Users/`, Linux `/home/`).
+    - Breaks remaining ties using live provenance tier (`hook`/`live_session_watcher`/`agy_bridge`/`admin_ui`/`api`)
+      and strictly latest valid active timestamp (`host_recency`), keeping genuinely ambiguous multi-host ties unset.
+    - Preserves a single normalized archive host (e.g. `s1`) only when no compute host was observed.
+    """
+    norm_written = normalize_host(written_on)
+    if norm_written and norm_written not in ARCHIVE_HOSTS:
+        return norm_written
+
+    norm_hosts: set[str] = set()
+    for raw in hosts:
+        nh = normalize_host(raw)
+        if nh:
+            norm_hosts.add(nh)
+    if not norm_hosts:
+        return None
+
+    compute_hosts = sorted(h for h in norm_hosts if h not in ARCHIVE_HOSTS)
+    if not compute_hosts:
+        return next(iter(norm_hosts)) if len(norm_hosts) == 1 else None
+    if len(compute_hosts) == 1:
+        return compute_hosts[0]
+
+    narrowed = list(compute_hosts)
+    cwd_s = str(cwd or "").strip()
+    if cwd_s:
+        if _WIN_CWD_RE.match(cwd_s):
+            win_matches = [h for h in narrowed if h in WINDOWS_HOSTS]
+            if len(win_matches) == 1:
+                return win_matches[0]
+            if win_matches:
+                narrowed = win_matches
+        elif cwd_s.startswith("/Users/") or cwd_s.startswith("-Users-"):
+            mac_matches = [h for h in narrowed if h in MACOS_HOSTS]
+            if len(mac_matches) == 1:
+                return mac_matches[0]
+            if mac_matches:
+                narrowed = mac_matches
+        elif cwd_s.startswith("/home/") or cwd_s.startswith("-home-"):
+            linux_matches = [h for h in narrowed if h in LINUX_HOSTS or h.endswith(".wsl")]
+            if len(linux_matches) == 1:
+                return linux_matches[0]
+            if linux_matches:
+                narrowed = linux_matches
+
+    if host_recency:
+        best_tier = max((host_recency.get(h, (0, None))[0] for h in narrowed), default=0)
+        if best_tier > 0:
+            live_winners = [h for h in narrowed if host_recency.get(h, (0, None))[0] == best_tier]
+            if len(live_winners) == 1:
+                return live_winners[0]
+            narrowed = live_winners
+        timed = [
+            (host_recency[h][1], h)
+            for h in narrowed
+            if h in host_recency and host_recency[h][1] is not None
+        ]
+        if timed:
+            max_ts = max(t for t, _ in timed)
+            ts_winners = [h for t, h in timed if t == max_ts]
+            if len(ts_winners) == 1:
+                return ts_winners[0]
+
+    return None
 
 
 def normalize_session_uid(
@@ -635,8 +788,9 @@ def reconstruct_session(
       - Span widens to `[min(valid_starts), max(valid_ends)]` inside `[2023-01-01, now + 1d]`.
       - Counts (`turns`, `messages`, `human`) take the largest value reported across copies.
       - `topic` takes the longest non-empty human prompt; human-edited `display_name` is preserved.
-      - `models`, `aliases`, `hosts`, `stores`, `source_roots` are unions.
-      - `host` is path-origin host if confirmed, else the unanimous single host, else None when stores disagree.
+      - `models`, `aliases`, `hosts`, `stores`, `source_roots` are unions (with `hosts` normalized to canonical lowercase short hostnames).
+      - `host` is path-origin compute host if confirmed, else the unique compute host (filtering archive NAS hosts `s1`/`s2`/`s9`),
+        disambiguated by `cwd` and most recent active host copy, else single archive host if archive-only, else None when genuinely ambiguous.
     """
     existing = existing or {}
     old_data = dict(existing.get("data") or {})
@@ -669,9 +823,14 @@ def reconstruct_session(
 
     models: set[str] = {str(m) for m in (old_data.get("models") or ()) if m}
     aliases: set[str] = {str(a) for a in (old_meta.get("aliases") or ()) if a and str(a).lower() != uid}
-    hosts: set[str] = {str(h) for h in (old_meta.get("hosts") or ()) if h}
-    if old_data.get("host"):
-        hosts.add(str(old_data["host"]))
+    hosts: set[str] = set()
+    for raw_h in old_meta.get("hosts") or ():
+        nh = normalize_host(raw_h)
+        if nh:
+            hosts.add(nh)
+    old_host = normalize_host(old_data.get("host"))
+    if old_host:
+        hosts.add(old_host)
     stores: list[str] = [str(s) for s in (old_meta.get("stores") or ()) if s]
     source_roots: set[str] = {str(r) for r in (old_data.get("source_roots") or ()) if r}
     if old_data.get("source_root"):
@@ -683,6 +842,33 @@ def reconstruct_session(
     has_conflict = copy_status == "conflict"
     has_transcript = False
 
+    host_recency: dict[str, tuple[int, datetime | None]] = {}
+
+    def _record_host_recency(host_val: str | None, *, tier: int, ts: datetime | None) -> None:
+        if not host_val or host_val in ARCHIVE_HOSTS:
+            return
+        prev = host_recency.get(host_val)
+        if prev is None:
+            host_recency[host_val] = (tier, ts)
+            return
+        prev_tier, prev_ts = prev
+        best_tier = max(prev_tier, tier)
+        if prev_ts is None:
+            best_ts = ts
+        elif ts is None:
+            best_ts = prev_ts
+        else:
+            best_ts = max(prev_ts, ts)
+        host_recency[host_val] = (best_tier, best_ts)
+
+    old_src = str(old_meta.get("source") or "").strip().lower()
+    if old_host and old_host not in ARCHIVE_HOSTS and old_src in _LIVE_HOST_STORES:
+        old_live_ts = valid_session_time(
+            old_meta.get("last_live_at") or existing.get("span_end") or existing.get("span_start"),
+            now=now,
+        )
+        _record_host_recency(old_host, tier=1, ts=old_live_ts)
+
     starts: list[datetime] = []
     ends: list[datetime] = []
     for k, bucket in (("span_start", starts), ("span_end", ends)):
@@ -693,18 +879,23 @@ def reconstruct_session(
     # First pass: collect known hosts across observations so path extraction only confirms known hosts.
     host_lookup: dict[str, str] = {}
     if isinstance(known_hosts, Mapping):
-        host_lookup.update({k.lower(): v for k, v in known_hosts.items()})
+        for k, v in known_hosts.items():
+            nk = normalize_host(k)
+            nv = normalize_host(v)
+            if nk and nv:
+                host_lookup[nk] = nv
     else:
         for h in known_hosts:
-            if str(h).strip():
-                host_lookup[str(h).strip().lower()] = str(h).strip()
+            nh = normalize_host(h)
+            if nh:
+                host_lookup[nh] = nh
     for h in hosts:
-        host_lookup[h.lower()] = h
+        host_lookup[h] = h
     for obs in ordered:
         for h in [obs.get("host"), *(obs.get("hosts") or ())]:
-            if h and str(h).strip():
-                hs = str(h).strip()
-                host_lookup[hs.lower()] = hs
+            nh = normalize_host(h)
+            if nh:
+                host_lookup[nh] = nh
 
     for obs in ordered:
         src = str(obs.get("source") or "").strip()
@@ -764,15 +955,28 @@ def reconstruct_session(
         if obs.get("raw_uid") and str(obs["raw_uid"]).strip().lower() != uid:
             aliases.add(str(obs["raw_uid"]).strip())
 
-        if obs.get("host") and str(obs["host"]).strip():
-            hosts.add(str(obs["host"]).strip())
+        obs_host = normalize_host(obs.get("host"))
+        if obs_host:
+            hosts.add(obs_host)
+            obs_tier = 1 if src.lower() in _LIVE_HOST_STORES else 0
+            obs_ts = valid_session_time(
+                obs.get("ended_at")
+                or obs.get("end_ts")
+                or obs.get("observed_at")
+                or obs.get("began_at")
+                or obs.get("start_ts"),
+                now=now,
+            )
+            _record_host_recency(obs_host, tier=obs_tier, ts=obs_ts)
         for h in obs.get("hosts") or ():
-            if h and str(h).strip():
-                hosts.add(str(h).strip())
-        path_host = host_from_path(addr, host_lookup)
+            nh = normalize_host(h)
+            if nh:
+                hosts.add(nh)
+        path_host = normalize_host(host_from_path(addr, host_lookup))
         if path_host:
             hosts.add(path_host)
-            written_on = written_on or path_host
+            if path_host not in ARCHIVE_HOSTS:
+                written_on = written_on or path_host
 
         if obs.get("source_root"):
             source_roots.add(str(obs["source_root"]))
@@ -805,7 +1009,12 @@ def reconstruct_session(
     if span_start and span_end and span_end < span_start:
         span_end = span_start
 
-    resolved_host = written_on or (next(iter(hosts)) if len(hosts) == 1 else None)
+    resolved_host = resolve_session_host(
+        hosts,
+        cwd=cwd,
+        written_on=written_on,
+        host_recency=host_recency,
+    )
     if resolved_host:
         hosts.add(resolved_host)
 
@@ -869,6 +1078,8 @@ def reconstruct_session(
         meta["aliases"] = sorted(aliases)
     if hosts:
         meta["hosts"] = sorted(hosts)
+    else:
+        meta.pop("hosts", None)
     if not is_human_name:
         meta["named"] = display_name
 

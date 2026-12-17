@@ -140,7 +140,7 @@ def test_reconstruct_session_merges_multi_store_evidence_and_preserves_human_nam
     assert rec["data"]["human"] == 6
     assert rec["data"]["topic"] == "Longer original human prompt from transcript"
     assert rec["data"]["cwd"] == "D--Dev-RAN"
-    assert rec["data"]["host"] == "Alex-PC"
+    assert rec["data"]["host"] == "alex-pc"
     assert rec["data"]["models"] == ["claude-opus-5-5", "claude-sonnet"]
     assert rec["data"]["copy_status"] == "ready"
     assert rec["meta"]["display_name"] == "Alex custom title"
@@ -156,7 +156,7 @@ def test_reconstruct_session_keeps_ambiguous_hosts_unset():
     ]
     rec = reconstruct_session("s2", None, obs, now=now)
     assert "host" not in rec["data"]
-    assert rec["meta"]["hosts"] == ["Alex-PC", "alex-mac"]
+    assert rec["meta"]["hosts"] == ["alex-mac", "alex-pc"]
 
 
 def test_compare_transcript_copies_prefix_identical_conversion_and_conflict():
