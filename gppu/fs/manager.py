@@ -218,6 +218,8 @@ def _sync_provider_for(target_uri: str | None, link_kind: str | None) -> str:
         return "Obsidian"
     if low.startswith(("google://", "gd://", "gdrive://")) or lk == "google_drive":
         return "Google Drive"
+    if low.startswith("dropbox://") or lk == "dropbox":
+        return "Dropbox"
     if low.startswith(("git://", "github://")) or lk in ("git", "github"):
         return "Git"
     if low.startswith(("s3://", "aws://")) or lk in ("s3", "aws_s3", "s3_bucket"):
@@ -237,9 +239,9 @@ def location_category(row: Mapping[str, Any]) -> str:
 
     if (
         scheme in _CLOUD_SCHEMES
-        or kind.startswith(("m365_", "git", "github", "google_drive", "s3", "aws_", "azure_", "cloud_"))
+        or kind.startswith(("m365_", "git", "github", "google_drive", "dropbox", "s3", "aws_", "azure_", "cloud_"))
         or kind in ("gd", "gdrive", "onedrive", "sharepoint", "s3_bucket", "azure_bucket", "azure_blob")
-        or service in ("m365", "google_drive", "github", "git", "aws_s3", "s3", "azure_blob", "azure_bucket", "azure", "onedrive", "sharepoint")
+        or service in ("m365", "google_drive", "dropbox", "github", "git", "aws_s3", "s3", "azure_blob", "azure_bucket", "azure", "onedrive", "sharepoint")
     ):
         return "cloud"
     if (
@@ -316,6 +318,7 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
         "sessionfolder",
         "photos",
         "google_drive",
+        "dropbox",
         "m365_onedrive",
         "m365_onedrive_service",
         "m365_onedrive_personal",
@@ -334,6 +337,8 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
         return "obsidian_vault"
     if service == "google_drive":
         return "google_drive"
+    if service == "dropbox" or uri.casefold().startswith("dropbox://"):
+        return "dropbox"
     if data.get("catalog_uri") or service == "lightroom":
         return "photos"
     if root_key == "projects" or tail in ("projects", "projects everlasting"):
@@ -749,6 +754,14 @@ def _location_entry_dict(
             "title": "Google Drive",
             "kind": "google_drive",
             "provider": "Google Drive",
+        }
+    elif sync_payload is None and special_kind == "dropbox":
+        sync_payload = {
+            "id": None,
+            "uri": None,
+            "title": "Dropbox",
+            "kind": "dropbox",
+            "provider": "Dropbox",
         }
     sync_provider = str(sync_payload["provider"]) if sync_payload and sync_payload.get("provider") else None
     span_obj = _serialize_span((agg or {}).get("span_start"), (agg or {}).get("span_end"), is_photo=True)

@@ -434,5 +434,74 @@ def test_fileindexer_progress_returns_s1_m365_locations_and_route() -> None:
         assert kar_node["summary"]["file_count"] > 1000
 
 
+def test_dropbox_location_classification_sync_and_ignores(tmp_path) -> None:
+    from gppu.fs.handlers import probe
+    from gppu.fs.identify import IGNORED_DIR_NAMES
+    from gppu.fs.manager import (
+        _location_entry_dict,
+        _special_kind_for,
+        _sync_provider_for,
+        location_category,
+    )
+
+    cloud_row = {
+        "id": "10010101-a281-8d00-0000-000000000001",
+        "parent_id": None,
+        "type": "location",
+        "kind": "dropbox",
+        "title": "Dropbox",
+        "uri": "dropbox://karelin",
+        "data": {"scheme": "dropbox", "service": "dropbox"},
+        "meta": {"uri": "dropbox://karelin"},
+    }
+    local_row = {
+        "id": "10010101-a281-8d00-0000-000000000002",
+        "parent_id": "10010101-a261-8203-9fe3-bbf64504af92",
+        "type": "location",
+        "kind": "local_folder",
+        "title": "DropBox",
+        "uri": "file://alex-pc/D:/DropBox",
+        "data": {"host": "alex-pc", "scheme": "file", "local_path": "D:/DropBox", "sync_client": "dropbox"},
+        "meta": {"uri": "file://alex-pc/D:/DropBox"},
+    }
+    synced = {
+        "id": cloud_row["id"],
+        "uri": "dropbox://karelin",
+        "title": "Dropbox",
+        "kind": "dropbox",
+        "provider": _sync_provider_for("dropbox://karelin", "dropbox"),
+    }
+
+    assert synced["provider"] == "Dropbox"
+    assert _sync_provider_for("dropbox://karelin/docs", None) == "Dropbox"
+    assert location_category(cloud_row) == "cloud"
+    assert location_category(local_row) == "workstation"
+    assert _special_kind_for(cloud_row) == "dropbox"
+
+    cloud_entry = _location_entry_dict(cloud_row, has_children=False, agg=None, host_name="alex-pc")
+    assert cloud_entry["location_category"] == "cloud"
+    assert cloud_entry["special_kind"] == "dropbox"
+    assert cloud_entry["sync_provider"] == "Dropbox"
+    assert cloud_entry["is_cloud_synced"] is True
+
+    local_entry = _location_entry_dict(local_row, has_children=False, agg=None, host_name="alex-pc", synced=synced)
+    assert local_entry["location_category"] == "workstation"
+    assert local_entry["sync_provider"] == "Dropbox"
+    assert local_entry["synced_to_uri"] == "dropbox://karelin"
+    assert local_entry["is_cloud_synced"] is True
+
+    assert ".dropbox.cache" in IGNORED_DIR_NAMES
+    db_file = tmp_path / ".dropbox"
+    db_file.write_text("info", encoding="utf-8")
+    db_attr = tmp_path / ".dropbox.attr"
+    db_attr.write_text("attr", encoding="utf-8")
+    db_cache = tmp_path / ".dropbox.cache"
+    db_cache.mkdir()
+    assert probe(db_file).type == "ignored"
+    assert probe(db_attr).type == "ignored"
+    assert probe(db_cache).type == "ignored"
+
+
+
 
 

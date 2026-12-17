@@ -78,6 +78,7 @@ IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         ".ritemark",
         ".SynologyWorking Directory",
         ".SynologyWorkingDirectory",
+        ".dropbox.cache",
         "#recycle",
         "#snapshot",
         "@eaDir",

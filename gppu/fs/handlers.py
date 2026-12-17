@@ -1820,6 +1820,7 @@ _PROBE_CONFIG = {
   "ignored_prefixes": ("~$", ".~"),
   "ignored_names": (
     "Thumbs.db", "ehthumbs.db", ".DS_Store", "desktop.ini",
+    ".dropbox", ".dropbox.attr",
     "NTUSER.DAT", "ntuser.ini", "pagefile.sys", "hiberfil.sys", "swapfile.sys",
     "DumpStack.log", "DumpStack.log.tmp",
   ),
