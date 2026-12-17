@@ -13,7 +13,10 @@ All DB helpers accept any DB-API 2.0 connection (`psycopg` or `psycopg2`) and ne
 from __future__ import annotations
 
 import json
+import logging
 import socket
+import threading
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -26,9 +29,24 @@ from urllib.parse import unquote, urlsplit
 from ..core import INACTIVE, OUT_OF_SIGHT, Shard, ShardUUID
 from .handlers import is_ignored_folder
 
+_LOG = logging.getLogger(__name__)
+
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
+
+FS_ROLLUP_SOFT_TTL_S: float = 120.0
+FS_ROLLUP_HARD_TTL_S: float = 1800.0
+_FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("enable_sort", "off"),
+    ("jit", "off"),
+    ("work_mem", "64MB"),
+    ("max_parallel_workers_per_gather", "8"),
+)
+_UNSET = object()
+_FS_ROLLUP_LOCK = threading.Lock()
+_FS_ROLLUP_CACHE: dict[str, dict[str, Any]] = {}
+_FS_ROLLUP_INFLIGHT: dict[str, threading.Event] = {}
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
@@ -389,7 +407,274 @@ def list_fs_locations(con: Any) -> dict[str, Any]:
     return {"total": len(items), "items": items}
 
 
-def fileindexer_stats(con: Any) -> dict[str, Any]:
+def _pg_cache_key(con: Any) -> str | None:
+    """Derive a stable per-database cache key for real psycopg/psycopg2 connections; None for test doubles."""
+    info = getattr(con, "info", None)
+    if info is None:
+        return None
+    dbname = getattr(info, "dbname", None)
+    if dbname:
+        host = getattr(info, "host", None) or ""
+        port = getattr(info, "port", None) or ""
+        return f"{host}:{port}/{dbname}"
+    dsn_params = getattr(info, "dsn_parameters", None)
+    if isinstance(dsn_params, Mapping) and dsn_params.get("dbname"):
+        return f"{dsn_params.get('host') or ''}:{dsn_params.get('port') or ''}/{dsn_params['dbname']}"
+    return None
+
+
+def _exec_rows_with_pg_settings(
+    con: Any,
+    query: str,
+    params: Sequence[Any],
+    settings: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Run a read-only aggregation query with scoped Postgres planner hints restored immediately afterward."""
+    if not settings or _pg_cache_key(con) is None:
+        return _exec_rows(con, query, params)
+
+    keys = [k for k, _ in settings]
+    vals = [v for _, v in settings]
+    autocommit = bool(getattr(con, "autocommit", False))
+
+    if autocommit:
+        with con.cursor() as cur:
+            cur.execute("BEGIN READ ONLY")
+            try:
+                cur.execute(
+                    "SELECT set_config(k, v, true) FROM unnest(%s::text[], %s::text[]) AS t(k, v)",
+                    (keys, vals),
+                )
+                cur.execute(query, params)
+                cols = [d[0] for d in (cur.description or ())]
+                rows = [_row_to_dict(r, cols) for r in cur.fetchall()]
+            finally:
+                cur.execute("ROLLBACK")
+            return rows
+
+    with con.cursor() as cur:
+        cur.execute(
+            "SELECT k, current_setting(k) AS v FROM unnest(%s::text[]) AS t(k)",
+            (keys,),
+        )
+        prev_pairs = cur.fetchall()
+        prev_keys = [r["k"] if isinstance(r, Mapping) else r[0] for r in prev_pairs]
+        prev_vals = [r["v"] if isinstance(r, Mapping) else r[1] for r in prev_pairs]
+        cur.execute(
+            "SELECT set_config(k, v, true) FROM unnest(%s::text[], %s::text[]) AS t(k, v)",
+            (keys, vals),
+        )
+        cur.execute(query, params)
+        cols = [d[0] for d in (cur.description or ())]
+        rows = [_row_to_dict(r, cols) for r in cur.fetchall()]
+        cur.execute(
+            "SELECT set_config(k, v, true) FROM unnest(%s::text[], %s::text[]) AS t(k, v)",
+            (prev_keys, prev_vals),
+        )
+        return rows
+
+
+def invalidate_fileindexer_cache(cache_key: str | None = None) -> None:
+    """Clear cached estate-wide `fs.files` rollup snapshots (one DB key or all)."""
+    with _FS_ROLLUP_LOCK:
+        if cache_key is None:
+            _FS_ROLLUP_CACHE.clear()
+        else:
+            _FS_ROLLUP_CACHE.pop(cache_key, None)
+
+
+def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
+    """Single-pass Parallel HashAggregate rollup across `ONLY fs.files` feeding both stats and progress."""
+    raw_rows = _exec_rows_with_pg_settings(
+        con,
+        """
+        WITH base AS (
+            SELECT split_part(uri, '/', 1) || '//' || split_part(uri, '/', 3) AS root_host,
+                   loc_uri AS location_uri,
+                   CASE WHEN starts_with(uri, 'smb://s1.karel.in/')
+                        THEN split_part(substring(uri FROM 19), '/', 1)
+                        ELSE '' END AS s1_share,
+                   (uri <> '') AS has_uri,
+                   (type <> ALL(%s::text[]) AND NOT coalesce((data->>'is_folder')::boolean, false)) AS is_file,
+                   CASE WHEN (data->>'size') ~ '^[0-9]+$'
+                        THEN (data->>'size')::bigint ELSE 0 END AS sz,
+                   ((coalesce(flags, 0) & 2) = 0 AND (status = 'new' OR (coalesce(flags, 0) & 8) = 0)) AS is_vis,
+                   type,
+                   lower(span) AS span_lo,
+                   coalesce(upper(span), lower(span)) AS span_hi,
+                   updated
+            FROM (
+                SELECT coalesce(meta->>'uri', '') AS uri,
+                       coalesce(meta->>'location_uri', '') AS loc_uri,
+                       type, status, flags, data, span, updated
+                FROM ONLY fs.files
+                WHERE status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(flags, 0) & %s) = 0
+            ) s
+        )
+        SELECT root_host, location_uri, s1_share, has_uri,
+               count(*)::bigint AS nodes,
+               count(*) FILTER (WHERE is_file)::bigint AS files,
+               coalesce(sum(sz) FILTER (WHERE is_file), 0)::bigint AS bytes,
+               max(updated) AS last_updated,
+               count(*) FILTER (WHERE is_vis AND NOT is_file)::bigint AS vis_folders,
+               count(*) FILTER (WHERE is_vis AND is_file)::bigint AS vis_files,
+               coalesce(sum(sz) FILTER (WHERE is_vis AND is_file), 0)::bigint AS vis_bytes,
+               count(*) FILTER (WHERE is_vis AND type = 'markdown')::bigint AS vis_notes,
+               count(*) FILTER (WHERE is_vis AND type = 'session')::bigint AS vis_sessions,
+               min(span_lo) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_lo", "type") + """) AS first_modified,
+               max(span_hi) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_hi", "type") + """) AS last_modified,
+               max(updated) FILTER (WHERE is_vis) AS vis_last_seen
+        FROM base
+        GROUP BY 1, 2, 3, 4
+        """,
+        (list(FOLDER_TYPES), INACTIVE_MASK),
+        _FS_ROLLUP_PG_SETTINGS,
+    )
+
+    agg_rows: list[dict[str, Any]] = []
+    vis_folders = 0
+    vis_files = 0
+    vis_bytes = 0
+    vis_notes = 0
+    vis_sessions = 0
+    first_modified: Any = None
+    last_modified: Any = None
+    vis_last_seen: Any = None
+
+    for r in raw_rows:
+        if r.get("has_uri", True):
+            agg_rows.append({
+                "root_host": r.get("root_host") or "",
+                "location_uri": r.get("location_uri") or "",
+                "s1_share": r.get("s1_share") or "",
+                "nodes": int(r.get("nodes") or 0),
+                "files": int(r.get("files") or 0),
+                "bytes": int(r.get("bytes") or 0),
+                "last_updated": r.get("last_updated"),
+            })
+        vis_folders += int(r.get("vis_folders") or 0)
+        vis_files += int(r.get("vis_files") or 0)
+        vis_bytes += int(r.get("vis_bytes") or 0)
+        vis_notes += int(r.get("vis_notes") or 0)
+        vis_sessions += int(r.get("vis_sessions") or 0)
+        fm = r.get("first_modified")
+        if fm is not None and (first_modified is None or fm < first_modified):
+            first_modified = fm
+        lm = r.get("last_modified")
+        if lm is not None and (last_modified is None or lm > last_modified):
+            last_modified = lm
+        ls = r.get("vis_last_seen")
+        if ls is not None and (vis_last_seen is None or ls > vis_last_seen):
+            vis_last_seen = ls
+
+    return {
+        "agg_rows": agg_rows,
+        "stats": {
+            "folders": vis_folders,
+            "files": vis_files,
+            "bytes": vis_bytes,
+            "notes": vis_notes,
+            "sessions": vis_sessions,
+            "first_modified": first_modified,
+            "last_modified": last_modified,
+            "last_seen": vis_last_seen,
+        },
+    }
+
+
+def _get_fs_files_rollup(
+    con: Any,
+    *,
+    refresh: bool = False,
+    cache_key: Any = _UNSET,
+    soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
+    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch estate-wide `fs.files` rollup with stampede-protected SWR caching per database."""
+    key = _pg_cache_key(con) if cache_key is _UNSET else cache_key
+    if not key or soft_ttl_s <= 0:
+        return _query_fs_files_rollup(con)
+
+    now = time.monotonic()
+    bg_ev: threading.Event | None = None
+    cached_val: dict[str, Any] | None = None
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
+
+    with _FS_ROLLUP_LOCK:
+        entry = _FS_ROLLUP_CACHE.get(key)
+        if entry is not None and not refresh:
+            age = now - float(entry["ts"])
+            if age < soft_ttl_s:
+                return entry["data"]
+            if age < hard_ttl_s and refresh_connect is not None:
+                cached_val = entry["data"]
+                if key not in _FS_ROLLUP_INFLIGHT:
+                    bg_ev = threading.Event()
+                    _FS_ROLLUP_INFLIGHT[key] = bg_ev
+                else:
+                    return cached_val
+        if cached_val is None:
+            existing_ev = _FS_ROLLUP_INFLIGHT.get(key)
+            if existing_ev is not None and not refresh:
+                wait_ev = existing_ev
+            else:
+                own_ev = threading.Event()
+                _FS_ROLLUP_INFLIGHT[key] = own_ev
+
+    if cached_val is not None and bg_ev is not None and refresh_connect is not None:
+        def _bg_refresh() -> None:
+            try:
+                with refresh_connect() as bg_con:
+                    fresh = _query_fs_files_rollup(bg_con)
+                with _FS_ROLLUP_LOCK:
+                    _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
+            except Exception as exc:  # noqa: BLE001 - background thread cannot raise into caller
+                _LOG.warning("FileIndexer SWR rollup refresh failed for %s: %s", key, exc)
+            finally:
+                with _FS_ROLLUP_LOCK:
+                    if _FS_ROLLUP_INFLIGHT.get(key) is bg_ev:
+                        _FS_ROLLUP_INFLIGHT.pop(key, None)
+                bg_ev.set()
+
+        threading.Thread(target=_bg_refresh, daemon=True, name="gppu-fs-rollup-swr").start()
+        return cached_val
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=60.0)
+        with _FS_ROLLUP_LOCK:
+            entry = _FS_ROLLUP_CACHE.get(key)
+            if entry is not None:
+                return entry["data"]
+        fresh = _query_fs_files_rollup(con)
+        with _FS_ROLLUP_LOCK:
+            _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
+        return fresh
+
+    assert own_ev is not None
+    try:
+        fresh = _query_fs_files_rollup(con)
+        with _FS_ROLLUP_LOCK:
+            _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
+        return fresh
+    finally:
+        with _FS_ROLLUP_LOCK:
+            if _FS_ROLLUP_INFLIGHT.get(key) is own_ev:
+                _FS_ROLLUP_INFLIGHT.pop(key, None)
+        own_ev.set()
+
+
+def fileindexer_stats(
+    con: Any,
+    *,
+    refresh: bool = False,
+    cache_key: Any = _UNSET,
+    soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
+    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> dict[str, Any]:
     """Aggregate FileIndexer statistics across `d26.fs.locations` and `d26.fs.files`."""
     loc_row = _exec_one(
         con,
@@ -401,35 +686,15 @@ def fileindexer_stats(con: Any) -> dict[str, Any]:
         """,
         (OUT_OF_SIGHT_MASK,),
     )
-    file_row = _exec_one(
+    rollup = _get_fs_files_rollup(
         con,
-        """
-        SELECT
-            count(*) FILTER (
-                WHERE type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false)
-            )::int AS folders,
-            count(*) FILTER (
-                WHERE NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
-            )::int AS files,
-            coalesce(sum(
-                CASE
-                    WHEN NOT (type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))
-                     AND (data->>'size') ~ '^[0-9]+$'
-                    THEN (data->>'size')::bigint
-                    ELSE 0
-                END
-            ), 0)::bigint AS bytes,
-            count(*) FILTER (WHERE type = 'markdown')::int AS notes,
-            count(*) FILTER (WHERE type = 'session')::int AS sessions,
-            min(lower(span)) FILTER (WHERE """ + _valid_span_sql("lower(span)", "type") + """) AS first_modified,
-            max(coalesce(upper(span), lower(span))) FILTER (WHERE """ + _valid_span_sql("coalesce(upper(span), lower(span))", "type") + """) AS last_modified,
-            max(updated) AS last_seen
-        FROM ONLY fs.files
-        WHERE """ + _visible_file_sql() + """
-        """,
-        (list(FOLDER_TYPES), list(FOLDER_TYPES), list(FOLDER_TYPES)),
+        refresh=refresh,
+        cache_key=cache_key,
+        soft_ttl_s=soft_ttl_s,
+        hard_ttl_s=hard_ttl_s,
+        refresh_connect=refresh_connect,
     )
-    fr = file_row or {}
+    fr = rollup["stats"]
     return {
         "locations": int((loc_row or {}).get("locations") or 0),
         "folders": int(fr.get("folders") or 0),
@@ -2149,6 +2414,11 @@ def fileindexer_progress(
     *,
     dagster_url: str = DEFAULT_DAGSTER_URL,
     include_dagster: bool = True,
+    refresh: bool = False,
+    cache_key: Any = _UNSET,
+    soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
+    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, Any]:
     """Unified backfill, indexing jobs, S1 share coverage, M365 progress, and workstation ingest status."""
     locs = _load_locations_rows(con)
@@ -2166,34 +2436,15 @@ def fileindexer_progress(
         (INACTIVE_MASK,),
     )
 
-    agg_rows = _exec_rows(
+    rollup = _get_fs_files_rollup(
         con,
-        """
-        SELECT split_part(meta->>'uri', '/', 1) || '//' || split_part(meta->>'uri', '/', 3) AS root_host,
-               coalesce(meta->>'location_uri', '') AS location_uri,
-               CASE WHEN meta->>'uri' LIKE 'smb://s1.karel.in/%%'
-                    THEN split_part(substring(meta->>'uri' FROM 19), '/', 1)
-                    ELSE '' END AS s1_share,
-               count(*) AS nodes,
-               count(*) FILTER (
-                   WHERE type <> ALL(%s::text[])
-                     AND NOT coalesce((data->>'is_folder')::boolean, false)
-               ) AS files,
-               coalesce(sum(
-                   CASE WHEN type <> ALL(%s::text[])
-                         AND NOT coalesce((data->>'is_folder')::boolean, false)
-                         AND (data->>'size') ~ '^[0-9]+$'
-                        THEN (data->>'size')::bigint ELSE 0 END
-               ), 0) AS bytes,
-               max(updated) AS last_updated
-        FROM ONLY fs.files
-        WHERE status IS DISTINCT FROM 'rejected'
-          AND (coalesce(flags, 0) & %s) = 0
-          AND meta->>'uri' IS NOT NULL
-        GROUP BY 1, 2, 3
-        """,
-        (list(FOLDER_TYPES), list(FOLDER_TYPES), INACTIVE_MASK),
+        refresh=refresh,
+        cache_key=cache_key,
+        soft_ttl_s=soft_ttl_s,
+        hard_ttl_s=hard_ttl_s,
+        refresh_connect=refresh_connect,
     )
+    agg_rows = rollup["agg_rows"]
 
     receipt_rows = _exec_rows(
         con,
@@ -2528,14 +2779,27 @@ def register_fileindexer_routes(
             return list_fs_locations(con)
 
     @app.get(f"{base}/stats")
-    def fi_stats() -> dict[str, Any]:
+    def fi_stats(refresh: bool = False) -> dict[str, Any]:
         with connect() as con:
-            return fileindexer_stats(con)
+            return fileindexer_stats(con, refresh=refresh, refresh_connect=connect)
 
     @app.get(f"{base}/progress")
-    def fi_progress(include_dagster: bool = True) -> dict[str, Any]:
+    def fi_progress(include_dagster: bool = True, refresh: bool = False) -> dict[str, Any]:
         with connect() as con:
-            return fileindexer_progress(con, include_dagster=include_dagster)
+            return fileindexer_progress(
+                con,
+                include_dagster=include_dagster,
+                refresh=refresh,
+                refresh_connect=connect,
+            )
+
+    def _warm_fileindexer_rollup() -> None:
+        with connect() as con:
+            _get_fs_files_rollup(con, refresh=False, refresh_connect=connect)
+
+    state = getattr(app, "state", None)
+    if state is not None:
+        state.warm_fileindexer_progress = _warm_fileindexer_rollup
 
     @app.get(f"{base}/children")
     def fi_children(
@@ -2694,8 +2958,11 @@ class D26FileIndexerClient:
     def file_indexer_stats(self) -> dict[str, Any]:
         return dict(self._get(f"{self.prefix}/stats"))
 
-    def file_indexer_progress(self, *, include_dagster: bool = True) -> dict[str, Any]:
-        return dict(self._get(f"{self.prefix}/progress", params={"include_dagster": "true" if include_dagster else "false"}))
+    def file_indexer_progress(self, *, include_dagster: bool = True, refresh: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"include_dagster": "true" if include_dagster else "false"}
+        if refresh:
+            params["refresh"] = "true"
+        return dict(self._get(f"{self.prefix}/progress", params=params))
 
     def file_indexer_children(self, location: str = "", folder: str = "", view: str = "host") -> list[dict[str, Any]]:
         rows = self._get(
