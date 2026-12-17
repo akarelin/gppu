@@ -1823,7 +1823,10 @@ def extract_account_hint_from_path(
 
     # Explicit Chase/Rho/Citi/Alfa/BoA/Raiffeisen numeric account markers in filename or parent folder
     is_check_or_payment_doc = bool(
-        re.search(r"\b(?:check\s+(?:cleared|mailed|from)|bounced\s+check|payments?\s+to\s+suntrust|scheduled\s+for\s+delivery|payment\s+(?:processed|cleared|sent))\b", joined, re.I)
+        re.search(r"\b(?:check|payments?\s+to\s+suntrust|scheduled\s+for\s+delivery|payment\s+(?:processed|cleared|sent))\b", joined, re.I)
+    )
+    is_report_or_message_doc = bool(
+        re.search(r"(?:messages/|infrastructure_|report_)", joined, re.I)
     )
     for text in (stem, " / ".join(parts[-3:])):
         if m := _ACCT_WORD_4_RE.search(text):
@@ -1837,7 +1840,7 @@ def extract_account_hint_from_path(
                     return f"****{d}"
                 if len(d) == 5:
                     return f"****{d}"
-        if m := _ACCT_UNDERSCORE_4_RE.search(text):
+        if not is_report_or_message_doc and (m := _ACCT_UNDERSCORE_4_RE.search(text)):
             d = m.group("d")
             if not _is_plausible_year_digits(d):
                 return f"****{d}"
