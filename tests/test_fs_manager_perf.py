@@ -125,6 +125,7 @@ class _FakePGConn:
             "jit": "on",
             "work_mem": "4MB",
             "max_parallel_workers_per_gather": "2",
+            "statement_timeout": "30s",
         }
         self.executed: list[tuple[str, Any]] = []
         self.rollup_calls = 0
@@ -214,6 +215,7 @@ def test_exec_rows_with_pg_settings_restores_gucs_and_handles_autocommit() -> No
         "jit": "on",
         "work_mem": "16MB",
         "max_parallel_workers_per_gather": "2",
+        "statement_timeout": "30s",
     }
     sqls = [" ".join(s.lower().split()) for s, _ in con.executed]
     assert any("select set_config(" in s for s in sqls)

@@ -35,13 +35,14 @@ DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/fs/indexer"
 DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 
-FS_ROLLUP_SOFT_TTL_S: float = 120.0
+FS_ROLLUP_SOFT_TTL_S: float = 300.0
 FS_ROLLUP_HARD_TTL_S: float = 1800.0
 _FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
     ("enable_sort", "off"),
     ("jit", "off"),
     ("work_mem", "64MB"),
     ("max_parallel_workers_per_gather", "8"),
+    ("statement_timeout", "120000"),
 )
 _UNSET = object()
 _FS_ROLLUP_LOCK = threading.Lock()
