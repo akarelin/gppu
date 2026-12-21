@@ -1,0 +1,301 @@
+"""Tests for unified statusline Antigravity (`--agy`) and Codex MCP (`--codex-mcp`) modes."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import time
+
+import pytest
+
+from statusline import agy, codex, ld_task, status_line
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def _write_state(tmp_path, sessions: dict) -> None:
+    (tmp_path / "task_state.json").write_text(
+        json.dumps({"sessions": sessions}), encoding="utf-8"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(monkeypatch):
+    monkeypatch.delenv("LD_API", raising=False)
+    monkeypatch.setattr(ld_task, "glob", lambda _key: None)
+
+
+def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agy, "_get_git", lambda _cwd: {})
+    monkeypatch.setattr(agy, "_get_ov", lambda _sid: {})
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "dev-host")
+    now = time.time()
+    _write_state(
+        tmp_path,
+        {
+            "s-bound": {
+                "last_checked_at": now,
+                "active_work_id": "t2",
+                "active_work_ids": ["t2", "t3"],
+                "tasks": [
+                    {"id": "t1", "path": "Platform > Old", "work_state": "completed", "kind": "chore"},
+                    {"id": "t2", "path": "Project Alpha > Tracker > Fix UI", "work_state": "active", "kind": "problem"},
+                    {"id": "t3", "path": "Project Alpha > Feature", "title": "Feature sibling", "work_state": "active", "kind": "feature"},
+                    {"id": "t4", "path": "Project Alpha > Stale task", "work_state": "active", "kind": "feature"},
+                ],
+            },
+            "s-ignored": {
+                "last_checked_at": now,
+                "ignored": True,
+                "tasks": [{"id": "t1", "path": "Project Alpha > Ignored", "work_state": "active", "kind": "feature"}],
+            },
+            "s-unknown-kind": {
+                "last_checked_at": now,
+                "tasks": [{"id": "t1", "path": "Project Alpha > Custom", "work_state": "active", "kind": "custom"}],
+            },
+        },
+    )
+
+    bound_lines = _plain(agy.format_agy_line({"session_id": "s-bound", "terminal_width": 160})).splitlines()
+    assert len(bound_lines) == 2
+    assert "💻 dev-host" in bound_lines[0]
+    assert "🐛 Project Alpha › Tracker · Fix UI" in bound_lines[1]
+    assert "+1 (Feature sibling)" in bound_lines[1]
+
+    by_conv = _plain(agy.format_agy_line({"conversation_id": "s-bound", "terminal_width": 160}))
+    assert "🐛 Project Alpha › Tracker · Fix UI" in by_conv
+
+    ignored_lines = _plain(agy.format_agy_line({"session_id": "s-ignored", "cwd": str(tmp_path)})).splitlines()
+    assert len(ignored_lines) == 2
+    assert "💻 dev-host" in ignored_lines[0]
+    assert "○ LD ignored" in ignored_lines[1]
+
+    unknown_lines = _plain(agy.format_agy_line({"session_id": "s-unknown-kind", "terminal_width": 160})).splitlines()
+    assert "🎯 Project Alpha · Custom·custom" in unknown_lines[1]
+
+    monkeypatch.setattr(ld_task, "_fetch_from_api", lambda _sid, **kw: {})
+    monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
+    unbound_lines = _plain(agy.format_agy_line({
+        "session_id": "s-missing",
+        "cwd": str(tmp_path),
+        "conversation_title": "Investigate status bar",
+        "terminal_width": 160,
+    })).splitlines()
+    assert "💻 dev-host" in unbound_lines[0]
+    assert "🔗 LD unbound" in unbound_lines[1]
+    assert "💬 Investigate status bar" in unbound_lines[1]
+
+
+def test_agy_wide_telemetry_self_harness_suppression_and_narrow_width(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        agy,
+        "_get_git",
+        lambda _cwd: {
+            "branch": "main",
+            "dirty": True,
+            "ahead": 2,
+            "behind": 0,
+            "stash": 1,
+            "remotes": [("origin", "org/demo-repo")],
+        },
+    )
+    monkeypatch.setattr(
+        agy,
+        "_get_ov",
+        lambda _sid: {"health": "ok", "latency_ms": 42, "recall": {"reason": "ok", "count": 5, "top_score": 0.76}},
+    )
+    monkeypatch.setattr(
+        ld_task,
+        "_fetch_work_detail",
+        lambda _wid, timeout=0.6: {
+            "path": "Platform > Infra > Tooling > Track release build numbers across services",
+            "title": "Track release build numbers across services",
+            "work_state": "active",
+            "assignee": "Antigravity",
+            "assignee_type": "agent",
+            "axes": ["Core"],
+            "changed_files": 4,
+            "total_files": 6,
+            "total_sessions": 2,
+        },
+    )
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "dev-host")
+    now = time.time()
+    _write_state(
+        tmp_path,
+        {
+            "s-wide": {
+                "last_checked_at": now,
+                "active_work_id": "w1",
+                "active_work_ids": ["w1", "w2"],
+                "tasks": [
+                    {
+                        "id": "w1",
+                        "title": "Track release build numbers across services",
+                        "path": "Track release build numbers across services",
+                        "work_state": "active",
+                        "kind": "feature",
+                    },
+                    {"id": "w2", "path": "Project Alpha > Sibling", "title": "Sibling task", "work_state": "active", "kind": "chore"},
+                ],
+            }
+        },
+    )
+
+    payload = {
+        "session_id": "s-wide",
+        "workspace": {"project_dir": "/work/demo-repo", "current_dir": "/work/demo-repo"},
+        "context_window": {
+            "total_input_tokens": 88244,
+            "total_output_tokens": 61074,
+            "current_usage": {"cache_read_input_tokens": 20857},
+        },
+        "subagents": [{"name": "research", "status": "running"}, {"name": "helper", "status": "completed"}],
+        "task_count": 1,
+        "artifact_count": 2,
+        "cost": {"total_usd": 0.42},
+        "terminal_width": 220,
+    }
+    wide_lines = _plain(agy.format_agy_line(payload)).splitlines()
+    assert len(wide_lines) == 2
+    row1, row2 = wide_lines
+    assert "org/demo-repo" in row1
+    assert "main *↑2≡1" in row1
+    assert "↓88.2k ↑61.1k r:20.9k" in row1
+    assert "👥 1/2" in row1
+    assert "⚙️ 1" in row1
+    assert "📦 2" in row1
+    assert "$0.42" in row1
+    assert "🧠 .76 ↩ 5 ⚡ 42ms" in row1
+    assert "💻 dev-host" in row1
+
+    assert "✨ Platform › Infra › Tooling · Track release build numbers across services" in row2
+    assert "Antigravity" not in row2
+    assert "📄 4/6" in row2
+    assert "💬 2s" in row2
+    assert "🏷️ Core" in row2
+    assert "+1 (Sibling task)" in row2
+
+    monkeypatch.setattr(
+        ld_task,
+        "_fetch_work_detail",
+        lambda _wid, timeout=0.6: {
+            "path": "Platform > Tracker > Pin favorite entities",
+            "title": "Pin favorite entities",
+            "work_state": "active",
+            "assignee": "Reviewer",
+            "assignee_type": "human",
+            "waiting_on": "Review view",
+        },
+    )
+    human_row2 = _plain(agy.format_agy_line(payload)).splitlines()[1]
+    assert "👤 Reviewer ⏳ Review view" in human_row2
+
+    narrow_payload = {**payload, "terminal_width": 75}
+    narrow_lines = agy.format_agy_line(narrow_payload).splitlines()
+    assert len(narrow_lines) == 2
+    assert agy._visible_len(narrow_lines[0]) <= 75
+    assert agy._visible_len(narrow_lines[1]) <= 75
+    assert "main *↑2≡1" in _plain(narrow_lines[0])
+
+
+def test_codex_mcp_handshake_and_ui_tree(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(codex.socket, "gethostname", lambda: "dev-host")
+    now = time.time()
+    _write_state(
+        tmp_path,
+        {
+            "cx-thread-1": {
+                "last_checked_at": now,
+                "active_work_id": "w1",
+                "active_work_ids": ["w1", "w2"],
+                "tasks": [
+                    {"id": "w1", "path": "Platform > Tooling > Status line", "work_state": "active", "kind": "feature"},
+                    {"id": "w2", "path": "Project Alpha > Parallel", "work_state": "active", "kind": "chore"},
+                ],
+            }
+        },
+    )
+
+    init = codex.mcp_respond("initialize", {})
+    assert init["serverInfo"]["name"] == "ld-statusline"
+
+    tools = codex.mcp_respond("tools/list", {})
+    entrypoints = tools["tools"][0]["_meta"]["openai/ui"]["entrypoints"]
+    assert entrypoints == [{"type": "statusline", "resourceUri": "ui://ld-statusline/footer"}]
+
+    read_res = codex.mcp_respond(
+        "resources/read",
+        {
+            "uri": "ui://ld-statusline/footer",
+            "_meta": {
+                "com.openai/codex-statusline-state": {
+                    "account": {
+                        "workspace": {"headline": "Personal"},
+                        "rate_limits": [
+                            {
+                                "limit_id": "codex",
+                                "secondary_limit": {
+                                    "used_percent": 20,
+                                    "resets_at": time.time() + 72 * 3600,
+                                },
+                            }
+                        ],
+                    },
+                    "thread": {
+                        "id": "cx-thread-1",
+                        "name": "Wire unified statusline in Codex",
+                        "model": {"display_name": "gpt-test", "reasoning_level": "max"},
+                        "workspace": {"cwd": "/work/repo"},
+                        "usage": {"context": {"used_percentage": 42}},
+                    },
+                }
+            },
+        },
+    )
+
+    tree = json.loads(read_res["contents"][0]["text"])
+    rendered_json = json.dumps(tree, ensure_ascii=False)
+    assert "✨ Platform" in rendered_json
+    assert " +1" in rendered_json
+    assert "gpt-test (max)" in rendered_json
+    assert "ctx 42%" in rendered_json
+    assert "📅 80%" in rendered_json
+    assert "Personal" in rendered_json
+
+
+def test_main_dispatches_agy_and_codex_mcp_flags(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agy, "_get_git", lambda _cwd: {})
+    monkeypatch.setattr(agy, "_get_ov", lambda _sid: {})
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "dev-host")
+    _write_state(
+        tmp_path,
+        {
+            "s-cli": {
+                "last_checked_at": time.time(),
+                "active_work_id": "w1",
+                "tasks": [{"id": "w1", "path": "Platform > CLI > Unified binary", "work_state": "in_progress", "kind": "feature"}],
+            }
+        },
+    )
+
+    monkeypatch.setattr(agy.sys, "stdin", io.StringIO(json.dumps({"session_id": "s-cli", "terminal_width": 140})))
+    status_line.main(["--agy"])
+    out_agy = _plain(capsys.readouterr().out)
+    assert "✨ Platform › CLI · Unified binary" in out_agy
+
+    req = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {}}) + "\n"
+    monkeypatch.setattr(codex.sys, "stdin", type("_Buf", (), {"buffer": io.BytesIO(req.encode("utf-8"))})())
+    status_line.main(["--codex-mcp"])
+    reply = json.loads(capsys.readouterr().out.strip())
+    assert reply["id"] == 7
+    assert reply["result"]["serverInfo"]["name"] == "ld-statusline"

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Claude Code 2-line status line, on gppu.
+"""Cross-harness status line on gppu: Claude Code (default), Antigravity (`--agy`), and Codex (`--codex-mcp`).
 
-Run it as the status line command; Claude Code writes its JSON to stdin:
+Run it as the status line command; Claude Code / Antigravity write JSON to stdin:
   python -m statusline < input.json
+  python -m statusline --agy < input.json
+  python -m statusline --codex-mcp
 
 build_stats() → {**stdin_data, enrichments} — raw merged dicts
 line1/line2: Jinja templates with pre-rendered widget values.
@@ -21,7 +23,9 @@ from gppu import App, TColor, Env, Warn
 from gppu.gppu import Path, _colorize
 from jinja2 import Environment, Undefined
 
+from statusline.agy import run_agy
 from statusline.cache import cached, transcript_stats_cached
+from statusline.codex import run_codex_mcp
 from statusline.ld_task import ld_task_stats
 from statusline.ov import ov_stats
 from statusline.stats import git_info
@@ -384,9 +388,19 @@ class StatusLine(App):
     """The status line is an app with no environment: starting it gives Env its home, host, user and os."""
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
     StatusLine()
-    data = json.loads(sys.stdin.read())
+    if "--codex-mcp" in args:
+        run_codex_mcp()
+        return
+    if "--agy" in args:
+        run_agy()
+        return
+    raw = sys.stdin.read().lstrip("\ufeff")
+    if not raw.strip():
+        return
+    data = json.loads(raw)
     stats = build_stats(data)
     rendered = _pre_render(stats)
     ctx = {**stats, **rendered}
