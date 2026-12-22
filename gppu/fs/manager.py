@@ -37,6 +37,8 @@ DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 
 FS_ROLLUP_SOFT_TTL_S: float = 300.0
 FS_ROLLUP_HARD_TTL_S: float = 1800.0
+FS_ROLLUP_RETRY_S: float = 180.0
+FS_ROLLUP_CACHE_TABLE_KEY: str = "fs_indexer:rollup"
 _FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
     ("enable_sort", "off"),
     ("jit", "off"),
@@ -48,6 +50,7 @@ _UNSET = object()
 _FS_ROLLUP_LOCK = threading.Lock()
 _FS_ROLLUP_CACHE: dict[str, dict[str, Any]] = {}
 _FS_ROLLUP_INFLIGHT: dict[str, threading.Event] = {}
+_FS_ROLLUP_ERRORS: dict[str, tuple[float, str]] = {}
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
@@ -476,12 +479,188 @@ def _exec_rows_with_pg_settings(
 
 
 def invalidate_fileindexer_cache(cache_key: str | None = None) -> None:
-    """Clear cached estate-wide `fs.files` rollup snapshots (one DB key or all)."""
+    """Clear in-memory estate-wide `fs.files` rollup snapshots and error state (one DB key or all)."""
     with _FS_ROLLUP_LOCK:
         if cache_key is None:
             _FS_ROLLUP_CACHE.clear()
+            _FS_ROLLUP_ERRORS.clear()
         else:
             _FS_ROLLUP_CACHE.pop(cache_key, None)
+            _FS_ROLLUP_ERRORS.pop(cache_key, None)
+
+
+class _RollupResult(NamedTuple):
+    rollup: dict[str, Any]
+    cached_at: str | None
+    stale: bool
+    refreshing: bool
+    refresh_error: str | None
+
+
+def _epoch_to_iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat()
+
+
+def _format_rollup_error(exc: BaseException) -> str:
+    msg = str(exc)
+    first_line = msg.splitlines()[0] if msg else ""
+    return f"{type(exc).__name__}: {first_line}" if first_line else type(exc).__name__
+
+
+def _is_readonly_conn(con: Any) -> bool:
+    if bool(getattr(con, "read_only", False)) or bool(getattr(con, "readonly", False)):
+        return True
+    info = getattr(con, "info", None)
+    param_status = getattr(info, "parameter_status", None) if info is not None else None
+    if callable(param_status):
+        try:
+            if (
+                param_status("transaction_read_only") == "on"
+                or param_status("default_transaction_read_only") == "on"
+            ):
+                return True
+        except Exception:  # noqa: BLE001 - best-effort driver introspection
+            pass
+    return False
+
+
+def _serialize_rollup_payload(rollup: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a computed `fs.files` rollup into a JSON-safe snapshot dict."""
+    agg_rows: list[dict[str, Any]] = []
+    for r in rollup.get("agg_rows") or ():
+        agg_rows.append({
+            "root_host": str(r.get("root_host") or ""),
+            "location_uri": str(r.get("location_uri") or ""),
+            "s1_share": str(r.get("s1_share") or ""),
+            "nodes": int(r.get("nodes") or 0),
+            "files": int(r.get("files") or 0),
+            "bytes": int(r.get("bytes") or 0),
+            "last_updated": _iso_or_none(r.get("last_updated")),
+        })
+    st = rollup.get("stats") or {}
+    return {
+        "agg_rows": agg_rows,
+        "stats": {
+            "folders": int(st.get("folders") or 0),
+            "files": int(st.get("files") or 0),
+            "bytes": int(st.get("bytes") or 0),
+            "notes": int(st.get("notes") or 0),
+            "sessions": int(st.get("sessions") or 0),
+            "first_modified": _iso_or_none(st.get("first_modified")),
+            "last_modified": _iso_or_none(st.get("last_modified")),
+            "last_seen": _iso_or_none(st.get("last_seen")),
+        },
+    }
+
+
+def _deserialize_rollup_payload(raw: Any) -> dict[str, Any] | None:
+    """Validate and hydrate a persisted JSON rollup payload from `cache.ld_table_stats`."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, Mapping):
+        return None
+    agg = raw.get("agg_rows")
+    st = raw.get("stats")
+    if not isinstance(agg, list) or not isinstance(st, Mapping):
+        return None
+    if not all(k in st for k in ("folders", "files", "bytes", "notes", "sessions")):
+        return None
+    return _serialize_rollup_payload(raw)
+
+
+def _load_persisted_fs_rollup(con: Any) -> tuple[dict[str, Any], float] | None:
+    """Read the persisted `fs.files` rollup snapshot from `cache.ld_table_stats` when present."""
+    if _pg_cache_key(con) is None:
+        return None
+    cap = _exec_one(
+        con,
+        """
+        SELECT to_regclass('cache.ld_table_stats') IS NOT NULL AS has_table,
+               CASE WHEN to_regclass('cache.ld_table_stats') IS NOT NULL
+                    THEN has_table_privilege('cache.ld_table_stats', 'SELECT')
+                    ELSE false
+               END AS can_read
+        """,
+    )
+    if not cap or not cap.get("has_table") or not cap.get("can_read"):
+        return None
+    row = _exec_one(
+        con,
+        """
+        SELECT stats_json,
+               extract(epoch FROM updated_at)::double precision AS updated_epoch
+        FROM cache.ld_table_stats
+        WHERE table_name = %s
+        """,
+        (FS_ROLLUP_CACHE_TABLE_KEY,),
+    )
+    if not row or row.get("stats_json") is None or row.get("updated_epoch") is None:
+        return None
+    payload = _deserialize_rollup_payload(row["stats_json"])
+    if payload is None:
+        _LOG.warning("Ignoring malformed persisted FileIndexer rollup in cache.ld_table_stats")
+        return None
+    return payload, float(row["updated_epoch"])
+
+
+def _save_persisted_fs_rollup(
+    con: Any,
+    rollup: Mapping[str, Any],
+    updated_epoch: float,
+    *,
+    commit_if_needed: bool = False,
+) -> bool:
+    """Persist the `fs.files` rollup snapshot into `cache.ld_table_stats` if writable and present."""
+    if _pg_cache_key(con) is None or _is_readonly_conn(con):
+        return False
+    cap = _exec_one(
+        con,
+        """
+        SELECT to_regclass('cache.ld_table_stats') IS NOT NULL AS has_table,
+               current_setting('transaction_read_only') = 'on' AS is_ro,
+               CASE WHEN to_regclass('cache.ld_table_stats') IS NOT NULL
+                    THEN has_table_privilege('cache.ld_table_stats', 'INSERT, UPDATE')
+                    ELSE false
+               END AS can_write
+        """,
+    )
+    if not cap or not cap.get("has_table") or cap.get("is_ro") or not cap.get("can_write"):
+        return False
+
+    payload_json = json.dumps(_serialize_rollup_payload(rollup))
+    autocommit = bool(getattr(con, "autocommit", False))
+    use_savepoint = not autocommit and not commit_if_needed
+    upsert_sql = """
+        INSERT INTO cache.ld_table_stats AS s (
+            table_name, approved, proposed, strict_rejected, stats_json, updated_at
+        )
+        VALUES (%s, 0, 0, 0, %s::jsonb, to_timestamp(%s))
+        ON CONFLICT (table_name) DO UPDATE
+            SET stats_json = EXCLUDED.stats_json,
+                updated_at = EXCLUDED.updated_at
+        WHERE s.updated_at <= EXCLUDED.updated_at
+    """
+    with con.cursor() as cur:
+        if use_savepoint:
+            cur.execute("SAVEPOINT _gppu_fs_rollup_save")
+        try:
+            cur.execute(upsert_sql, (FS_ROLLUP_CACHE_TABLE_KEY, payload_json, float(updated_epoch)))
+            if use_savepoint:
+                cur.execute("RELEASE SAVEPOINT _gppu_fs_rollup_save")
+        except Exception:
+            if use_savepoint:
+                cur.execute("ROLLBACK TO SAVEPOINT _gppu_fs_rollup_save")
+            raise
+    if commit_if_needed and not autocommit:
+        commit_fn = getattr(con, "commit", None)
+        if callable(commit_fn):
+            commit_fn()
+    return True
 
 
 def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
@@ -584,40 +763,93 @@ def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
     }
 
 
-def _get_fs_files_rollup(
+def _get_fs_files_rollup_with_meta(
     con: Any,
     *,
     refresh: bool = False,
     cache_key: Any = _UNSET,
     soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
-    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    hard_ttl_s: float | None = None,
     refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
-) -> dict[str, Any]:
-    """Fetch estate-wide `fs.files` rollup with stampede-protected SWR caching per database."""
+    retry_s: float = FS_ROLLUP_RETRY_S,
+) -> _RollupResult:
+    """Fetch estate-wide `fs.files` rollup with persistent `cache.ld_table_stats` backing and SWR refresh."""
     key = _pg_cache_key(con) if cache_key is _UNSET else cache_key
     if not key or soft_ttl_s <= 0:
-        return _query_fs_files_rollup(con)
+        fresh = _query_fs_files_rollup(con)
+        return _RollupResult(fresh, _epoch_to_iso(time.time()), False, False, None)
 
-    now = time.monotonic()
-    bg_ev: threading.Event | None = None
-    cached_val: dict[str, Any] | None = None
-    wait_ev: threading.Event | None = None
-    own_ev: threading.Event | None = None
-
+    now_wall = time.time()
     with _FS_ROLLUP_LOCK:
         entry = _FS_ROLLUP_CACHE.get(key)
-        if entry is not None and not refresh:
-            age = now - float(entry["ts"])
+        err_rec = _FS_ROLLUP_ERRORS.get(key)
+        err_text = err_rec[1] if err_rec is not None else None
+        inflight = key in _FS_ROLLUP_INFLIGHT
+
+    if entry is not None and not refresh:
+        age = max(0.0, now_wall - float(entry["cached_at"]))
+        if age < soft_ttl_s:
+            return _RollupResult(entry["data"], _epoch_to_iso(entry["cached_at"]), False, inflight, err_text)
+
+    if entry is None and not refresh:
+        persisted = _load_persisted_fs_rollup(con)
+        if persisted is not None:
+            persisted_data, persisted_epoch = persisted
+            with _FS_ROLLUP_LOCK:
+                cur = _FS_ROLLUP_CACHE.get(key)
+                if cur is None or float(cur["cached_at"]) < persisted_epoch:
+                    _FS_ROLLUP_CACHE[key] = {"cached_at": persisted_epoch, "data": persisted_data}
+                entry = _FS_ROLLUP_CACHE[key]
+                err_rec = _FS_ROLLUP_ERRORS.get(key)
+                err_text = err_rec[1] if err_rec is not None else None
+                inflight = key in _FS_ROLLUP_INFLIGHT
+            age = max(0.0, time.time() - float(entry["cached_at"]))
             if age < soft_ttl_s:
-                return entry["data"]
-            if age < hard_ttl_s and refresh_connect is not None:
-                cached_val = entry["data"]
-                if key not in _FS_ROLLUP_INFLIGHT:
-                    bg_ev = threading.Event()
-                    _FS_ROLLUP_INFLIGHT[key] = bg_ev
-                else:
-                    return cached_val
-        if cached_val is None:
+                return _RollupResult(entry["data"], _epoch_to_iso(entry["cached_at"]), False, inflight, err_text)
+
+    bg_ev: threading.Event | None = None
+    cached_entry: dict[str, Any] | None = None
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
+    final_err_text: str | None = None
+
+    with _FS_ROLLUP_LOCK:
+        now_wall = time.time()
+        entry = _FS_ROLLUP_CACHE.get(key)
+        err_rec = _FS_ROLLUP_ERRORS.get(key)
+        final_err_text = err_rec[1] if err_rec is not None else None
+        if entry is not None and not refresh:
+            age = max(0.0, now_wall - float(entry["cached_at"]))
+            if age < soft_ttl_s:
+                return _RollupResult(
+                    entry["data"],
+                    _epoch_to_iso(entry["cached_at"]),
+                    False,
+                    key in _FS_ROLLUP_INFLIGHT,
+                    final_err_text,
+                )
+            can_swr = refresh_connect is not None and (hard_ttl_s is None or age < hard_ttl_s)
+            if can_swr:
+                cached_entry = entry
+                if key in _FS_ROLLUP_INFLIGHT:
+                    return _RollupResult(
+                        entry["data"],
+                        _epoch_to_iso(entry["cached_at"]),
+                        True,
+                        True,
+                        final_err_text,
+                    )
+                if err_rec is not None and (now_wall - err_rec[0]) < retry_s:
+                    return _RollupResult(
+                        entry["data"],
+                        _epoch_to_iso(entry["cached_at"]),
+                        True,
+                        False,
+                        final_err_text,
+                    )
+                bg_ev = threading.Event()
+                _FS_ROLLUP_INFLIGHT[key] = bg_ev
+        if cached_entry is None:
             existing_ev = _FS_ROLLUP_INFLIGHT.get(key)
             if existing_ev is not None and not refresh:
                 wait_ev = existing_ev
@@ -625,15 +857,35 @@ def _get_fs_files_rollup(
                 own_ev = threading.Event()
                 _FS_ROLLUP_INFLIGHT[key] = own_ev
 
-    if cached_val is not None and bg_ev is not None and refresh_connect is not None:
+    if cached_entry is not None and bg_ev is not None and refresh_connect is not None:
         def _bg_refresh() -> None:
+            started_wall = round(time.time(), 3)
             try:
                 with refresh_connect() as bg_con:
                     fresh = _query_fs_files_rollup(bg_con)
+                    save_err: str | None = None
+                    try:
+                        _save_persisted_fs_rollup(bg_con, fresh, started_wall, commit_if_needed=True)
+                    except Exception as save_exc:  # noqa: BLE001 - surface persistence error without hiding it
+                        save_err = _format_rollup_error(save_exc)
+                        _LOG.warning("FileIndexer rollup persist failed for %s: %s", key, save_err)
                 with _FS_ROLLUP_LOCK:
-                    _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
+                    cur = _FS_ROLLUP_CACHE.get(key)
+                    if cur is None or float(cur["cached_at"]) <= started_wall:
+                        _FS_ROLLUP_CACHE[key] = {"cached_at": started_wall, "data": fresh}
+                    if save_err is not None:
+                        _FS_ROLLUP_ERRORS[key] = (time.time(), save_err)
+                    else:
+                        _FS_ROLLUP_ERRORS.pop(key, None)
+                    if _FS_ROLLUP_INFLIGHT.get(key) is bg_ev:
+                        _FS_ROLLUP_INFLIGHT.pop(key, None)
             except Exception as exc:  # noqa: BLE001 - background thread cannot raise into caller
-                _LOG.warning("FileIndexer SWR rollup refresh failed for %s: %s", key, exc)
+                err_msg = _format_rollup_error(exc)
+                with _FS_ROLLUP_LOCK:
+                    _FS_ROLLUP_ERRORS[key] = (time.time(), err_msg)
+                    if _FS_ROLLUP_INFLIGHT.get(key) is bg_ev:
+                        _FS_ROLLUP_INFLIGHT.pop(key, None)
+                _LOG.warning("FileIndexer SWR rollup refresh failed for %s: %s", key, err_msg)
             finally:
                 with _FS_ROLLUP_LOCK:
                     if _FS_ROLLUP_INFLIGHT.get(key) is bg_ev:
@@ -641,30 +893,91 @@ def _get_fs_files_rollup(
                 bg_ev.set()
 
         threading.Thread(target=_bg_refresh, daemon=True, name="gppu-fs-rollup-swr").start()
-        return cached_val
+        return _RollupResult(
+            cached_entry["data"],
+            _epoch_to_iso(cached_entry["cached_at"]),
+            True,
+            True,
+            final_err_text,
+        )
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=60.0)
+        wait_ev.wait(timeout=125.0)
         with _FS_ROLLUP_LOCK:
             entry = _FS_ROLLUP_CACHE.get(key)
+            err_rec = _FS_ROLLUP_ERRORS.get(key)
+            err_text = err_rec[1] if err_rec is not None else None
             if entry is not None:
-                return entry["data"]
+                age = max(0.0, time.time() - float(entry["cached_at"]))
+                return _RollupResult(
+                    entry["data"],
+                    _epoch_to_iso(entry["cached_at"]),
+                    age >= soft_ttl_s,
+                    key in _FS_ROLLUP_INFLIGHT,
+                    err_text,
+                )
+        started_wall = round(time.time(), 3)
         fresh = _query_fs_files_rollup(con)
+        save_err = None
+        try:
+            _save_persisted_fs_rollup(con, fresh, started_wall, commit_if_needed=False)
+        except Exception as save_exc:  # noqa: BLE001 - surface persistence error without aborting caller
+            save_err = _format_rollup_error(save_exc)
+            _LOG.warning("FileIndexer rollup persist failed for %s: %s", key, save_err)
         with _FS_ROLLUP_LOCK:
-            _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
-        return fresh
+            cur = _FS_ROLLUP_CACHE.get(key)
+            if cur is None or float(cur["cached_at"]) <= started_wall:
+                _FS_ROLLUP_CACHE[key] = {"cached_at": started_wall, "data": fresh}
+            if save_err is not None:
+                _FS_ROLLUP_ERRORS[key] = (time.time(), save_err)
+            else:
+                _FS_ROLLUP_ERRORS.pop(key, None)
+        return _RollupResult(fresh, _epoch_to_iso(started_wall), False, False, save_err)
 
     assert own_ev is not None
+    started_wall = round(time.time(), 3)
     try:
         fresh = _query_fs_files_rollup(con)
+        save_err = None
+        try:
+            _save_persisted_fs_rollup(con, fresh, started_wall, commit_if_needed=False)
+        except Exception as save_exc:  # noqa: BLE001 - surface persistence error without aborting caller
+            save_err = _format_rollup_error(save_exc)
+            _LOG.warning("FileIndexer rollup persist failed for %s: %s", key, save_err)
         with _FS_ROLLUP_LOCK:
-            _FS_ROLLUP_CACHE[key] = {"ts": time.monotonic(), "data": fresh}
-        return fresh
+            cur = _FS_ROLLUP_CACHE.get(key)
+            if cur is None or float(cur["cached_at"]) <= started_wall:
+                _FS_ROLLUP_CACHE[key] = {"cached_at": started_wall, "data": fresh}
+            if save_err is not None:
+                _FS_ROLLUP_ERRORS[key] = (time.time(), save_err)
+            else:
+                _FS_ROLLUP_ERRORS.pop(key, None)
+        return _RollupResult(fresh, _epoch_to_iso(started_wall), False, False, save_err)
     finally:
         with _FS_ROLLUP_LOCK:
             if _FS_ROLLUP_INFLIGHT.get(key) is own_ev:
                 _FS_ROLLUP_INFLIGHT.pop(key, None)
         own_ev.set()
+
+
+def _get_fs_files_rollup(
+    con: Any,
+    *,
+    refresh: bool = False,
+    cache_key: Any = _UNSET,
+    soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
+    hard_ttl_s: float | None = None,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch estate-wide `fs.files` rollup with stampede-protected SWR + persistent caching per database."""
+    return _get_fs_files_rollup_with_meta(
+        con,
+        refresh=refresh,
+        cache_key=cache_key,
+        soft_ttl_s=soft_ttl_s,
+        hard_ttl_s=hard_ttl_s,
+        refresh_connect=refresh_connect,
+    ).rollup
 
 
 def fileindexer_stats(
@@ -673,7 +986,7 @@ def fileindexer_stats(
     refresh: bool = False,
     cache_key: Any = _UNSET,
     soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
-    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    hard_ttl_s: float | None = None,
     refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate FileIndexer statistics across `d26.fs.locations` and `d26.fs.files`."""
@@ -687,7 +1000,7 @@ def fileindexer_stats(
         """,
         (OUT_OF_SIGHT_MASK,),
     )
-    rollup = _get_fs_files_rollup(
+    rollup_res = _get_fs_files_rollup_with_meta(
         con,
         refresh=refresh,
         cache_key=cache_key,
@@ -695,7 +1008,7 @@ def fileindexer_stats(
         hard_ttl_s=hard_ttl_s,
         refresh_connect=refresh_connect,
     )
-    fr = rollup["stats"]
+    fr = rollup_res.rollup["stats"]
     return {
         "locations": int((loc_row or {}).get("locations") or 0),
         "folders": int(fr.get("folders") or 0),
@@ -707,6 +1020,10 @@ def fileindexer_stats(
         "first_modified": _iso_or_none(fr.get("first_modified")),
         "last_modified": _iso_or_none(fr.get("last_modified")),
         "last_seen": _iso_or_none(fr.get("last_seen")),
+        "cached_at": rollup_res.cached_at,
+        "stale": rollup_res.stale,
+        "refreshing": rollup_res.refreshing,
+        "refresh_error": rollup_res.refresh_error,
     }
 
 
@@ -2418,7 +2735,7 @@ def fileindexer_progress(
     refresh: bool = False,
     cache_key: Any = _UNSET,
     soft_ttl_s: float = FS_ROLLUP_SOFT_TTL_S,
-    hard_ttl_s: float = FS_ROLLUP_HARD_TTL_S,
+    hard_ttl_s: float | None = None,
     refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, Any]:
     """Unified backfill, indexing jobs, S1 share coverage, M365 progress, and workstation ingest status."""
@@ -2437,7 +2754,7 @@ def fileindexer_progress(
         (INACTIVE_MASK,),
     )
 
-    rollup = _get_fs_files_rollup(
+    rollup_res = _get_fs_files_rollup_with_meta(
         con,
         refresh=refresh,
         cache_key=cache_key,
@@ -2445,7 +2762,7 @@ def fileindexer_progress(
         hard_ttl_s=hard_ttl_s,
         refresh_connect=refresh_connect,
     )
-    agg_rows = rollup["agg_rows"]
+    agg_rows = rollup_res.rollup["agg_rows"]
 
     receipt_rows = _exec_rows(
         con,
@@ -2736,6 +3053,10 @@ def fileindexer_progress(
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "cached_at": rollup_res.cached_at,
+        "stale": rollup_res.stale,
+        "refreshing": rollup_res.refreshing,
+        "refresh_error": rollup_res.refresh_error,
         "dagster": _fetch_dagster_fs_status(dagster_url) if include_dagster else {
             "url": dagster_url,
             "error": None,
@@ -2779,24 +3100,35 @@ def register_fileindexer_routes(
         with connect() as con:
             return list_fs_locations(con)
 
+    def _commit_if_writable(con: Any) -> None:
+        if not getattr(con, "autocommit", False) and not _is_readonly_conn(con):
+            commit_fn = getattr(con, "commit", None)
+            if callable(commit_fn):
+                commit_fn()
+
     @app.get(f"{base}/stats")
     def fi_stats(refresh: bool = False) -> dict[str, Any]:
         with connect() as con:
-            return fileindexer_stats(con, refresh=refresh, refresh_connect=connect)
+            res = fileindexer_stats(con, refresh=refresh, refresh_connect=connect)
+            _commit_if_writable(con)
+            return res
 
     @app.get(f"{base}/progress")
     def fi_progress(include_dagster: bool = True, refresh: bool = False) -> dict[str, Any]:
         with connect() as con:
-            return fileindexer_progress(
+            res = fileindexer_progress(
                 con,
                 include_dagster=include_dagster,
                 refresh=refresh,
                 refresh_connect=connect,
             )
+            _commit_if_writable(con)
+            return res
 
     def _warm_fileindexer_rollup() -> None:
         with connect() as con:
             _get_fs_files_rollup(con, refresh=False, refresh_connect=connect)
+            _commit_if_writable(con)
 
     state = getattr(app, "state", None)
     if state is not None:

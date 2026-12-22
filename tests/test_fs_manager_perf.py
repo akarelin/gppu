@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 import threading
 import time
 from typing import Any
@@ -16,6 +17,7 @@ from gppu import glob
 from gppu.fs.manager import (
     _FS_ROLLUP_PG_SETTINGS,
     FOLDER_TYPES,
+    FS_ROLLUP_CACHE_TABLE_KEY,
     INACTIVE_MASK,
     _exec_rows_with_pg_settings,
     _pg_cache_key,
@@ -66,7 +68,39 @@ class _RecordingCursor:
                 self._con.gucs[k] = v
             self.description = [("set_config",)]
             self._rows = [{"set_config": "ok"}]
-        elif low in ("begin read only", "rollback"):
+        elif low in ("begin read only", "rollback") or low.startswith(("savepoint ", "release savepoint ", "rollback to savepoint ")):
+            self.description = []
+            self._rows = []
+        elif "to_regclass('cache.ld_table_stats')" in low:
+            has_table = self._con.persisted_cache is not None
+            if "can_write" in low:
+                self.description = [("has_table",), ("is_ro",), ("can_write",)]
+                self._rows = [{
+                    "has_table": has_table,
+                    "is_ro": bool(self._con.read_only),
+                    "can_write": has_table and bool(self._con.can_write_cache),
+                }]
+            else:
+                self.description = [("has_table",), ("can_read",)]
+                self._rows = [{"has_table": has_table, "can_read": has_table}]
+        elif "from cache.ld_table_stats" in low:
+            self._con.cache_reads += 1
+            store = self._con.persisted_cache
+            self.description = [("stats_json",), ("updated_epoch",)]
+            if store is not None and params and params[0] in store:
+                payload, epoch = store[params[0]]
+                self._rows = [{"stats_json": payload, "updated_epoch": epoch}]
+            else:
+                self._rows = []
+        elif "insert into cache.ld_table_stats" in low:
+            self._con.cache_writes += 1
+            if self._con.persist_hook is not None:
+                self._con.persist_hook()
+            if self._con.persisted_cache is not None:
+                tname, raw_json, epoch = params
+                existing = self._con.persisted_cache.get(tname)
+                if existing is None or existing[1] <= float(epoch):
+                    self._con.persisted_cache[tname] = (json.loads(raw_json), float(epoch))
             self.description = []
             self._rows = []
         elif "from only fs.locations" in low and "count(*)" in low:
@@ -114,12 +148,23 @@ class _FakePGConn:
         with_info: bool = True,
         dbname: str = "d26_unit_test",
         autocommit: bool = False,
+        read_only: bool = False,
+        can_write_cache: bool = True,
+        persisted_cache: dict[str, tuple[dict[str, Any], float]] | None = None,
+        persist_hook: Any = None,
         rollup_rows: list[dict[str, Any]] | None = None,
         rollup_hook: Any = None,
     ) -> None:
         if with_info:
             self.info = _FakeInfo(dbname=dbname)
         self.autocommit = autocommit
+        self.read_only = read_only
+        self.can_write_cache = can_write_cache
+        self.persisted_cache = persisted_cache
+        self.persist_hook = persist_hook
+        self.commits = 0
+        self.cache_reads = 0
+        self.cache_writes = 0
         self.gucs = {
             "enable_sort": "on",
             "jit": "on",
@@ -203,6 +248,9 @@ class _FakePGConn:
 
     def cursor(self) -> _RecordingCursor:
         return _RecordingCursor(self)
+
+    def commit(self) -> None:
+        self.commits += 1
 
 
 def test_exec_rows_with_pg_settings_restores_gucs_and_handles_autocommit() -> None:
@@ -366,6 +414,376 @@ def test_register_fileindexer_routes_supports_refresh_and_exposes_warm_hook() ->
             r3 = tc.get("/api/fs/indexer/progress", params={"include_dagster": "false", "refresh": "true"})
             assert r3.status_code == 200
             assert con.rollup_calls == 2
+    finally:
+        invalidate_fileindexer_cache(cache_key)
+
+
+def _generic_rollup_rows(files: int = 420) -> list[dict[str, Any]]:
+    now = datetime(2026, 12, 17, 7, 0, tzinfo=timezone.utc)
+    return [
+        {
+            "root_host": "smb://nas.example.test",
+            "location_uri": "smb://nas.example.test/data",
+            "s1_share": "",
+            "has_uri": True,
+            "nodes": files + 80,
+            "files": files,
+            "bytes": files * 1000,
+            "last_updated": now,
+            "vis_folders": 80,
+            "vis_files": files,
+            "vis_bytes": files * 1000,
+            "vis_notes": 12,
+            "vis_sessions": 5,
+            "first_modified": datetime(2025, 1, 1, tzinfo=timezone.utc),
+            "last_modified": now,
+            "vis_last_seen": now,
+        },
+    ]
+
+
+def test_persisted_rollup_survives_cold_restart_without_scanning_fs_files() -> None:
+    dbname = "persist_restart_test_db"
+    cache_key = f"localhost:5432/{dbname}"
+    invalidate_fileindexer_cache(cache_key)
+    persisted_store: dict[str, tuple[dict[str, Any], float]] = {}
+
+    try:
+        # Process 1 computes the rollup once and persists it into cache.ld_table_stats
+        con1 = _FakePGConn(
+            with_info=True,
+            dbname=dbname,
+            autocommit=True,
+            persisted_cache=persisted_store,
+            rollup_rows=_generic_rollup_rows(files=512),
+        )
+        st1 = fileindexer_stats(con1, cache_key=cache_key)
+        assert con1.rollup_calls == 1
+        assert con1.cache_writes == 1
+        assert FS_ROLLUP_CACHE_TABLE_KEY in persisted_store
+        assert st1["files"] == 512
+        assert st1["stale"] is False
+        assert st1["refreshing"] is False
+        assert st1["cached_at"] is not None
+        assert st1["refresh_error"] is None
+
+        # Simulate cold container restart: clear in-memory cache completely
+        invalidate_fileindexer_cache(cache_key)
+
+        # Process 2 loads directly from cache.ld_table_stats with ZERO fs.files scans
+        con2 = _FakePGConn(
+            with_info=True,
+            dbname=dbname,
+            autocommit=True,
+            persisted_cache=persisted_store,
+            rollup_rows=_generic_rollup_rows(files=999),
+        )
+        p2 = fileindexer_progress(con2, include_dagster=False, cache_key=cache_key)
+        st2 = fileindexer_stats(con2, cache_key=cache_key)
+        assert con2.rollup_calls == 0
+        assert con2.cache_reads == 1
+        assert st2["files"] == 512
+        assert p2["stale"] is False
+        assert p2["refreshing"] is False
+        assert p2["cached_at"] == st1["cached_at"]
+        assert p2["refresh_error"] is None
+    finally:
+        invalidate_fileindexer_cache(cache_key)
+
+
+def test_stale_persisted_rollup_serves_immediately_and_refreshes_in_background() -> None:
+    dbname = "persist_swr_test_db"
+    cache_key = f"localhost:5432/{dbname}"
+    invalidate_fileindexer_cache(cache_key)
+    old_epoch = round(time.time() - 7200.0, 3)  # 2 hours old (beyond both soft and legacy hard TTL)
+    persisted_store: dict[str, tuple[dict[str, Any], float]] = {
+        FS_ROLLUP_CACHE_TABLE_KEY: (
+            {
+                "agg_rows": [
+                    {
+                        "root_host": "smb://nas.example.test",
+                        "location_uri": "smb://nas.example.test/data",
+                        "s1_share": "",
+                        "nodes": 400,
+                        "files": 320,
+                        "bytes": 320000,
+                        "last_updated": "2026-12-17T07:00:00+00:00",
+                    }
+                ],
+                "stats": {
+                    "folders": 80,
+                    "files": 320,
+                    "bytes": 320000,
+                    "notes": 4,
+                    "sessions": 2,
+                    "first_modified": "2025-01-01T00:00:00+00:00",
+                    "last_modified": "2026-12-17T07:00:00+00:00",
+                    "last_seen": "2026-12-17T07:00:00+00:00",
+                },
+            },
+            old_epoch,
+        )
+    }
+
+    bg_started = threading.Event()
+    bg_release = threading.Event()
+    bg_done = threading.Event()
+
+    def _hold_bg() -> None:
+        bg_started.set()
+        bg_release.wait(timeout=5.0)
+
+    fg_con = _FakePGConn(
+        with_info=True,
+        dbname=dbname,
+        autocommit=True,
+        persisted_cache=persisted_store,
+        rollup_rows=_generic_rollup_rows(files=888),
+    )
+    bg_con = _FakePGConn(
+        with_info=True,
+        dbname=dbname,
+        autocommit=False,
+        persisted_cache=persisted_store,
+        rollup_rows=_generic_rollup_rows(files=888),
+        rollup_hook=_hold_bg,
+    )
+
+    @contextmanager
+    def connect_bg():
+        try:
+            yield bg_con
+        finally:
+            bg_done.set()
+
+    try:
+        # Cold restart hits stale persisted snapshot: returns immediately with explicit stale+refreshing flags
+        st_stale = fileindexer_stats(fg_con, cache_key=cache_key, refresh_connect=connect_bg)
+        assert fg_con.rollup_calls == 0
+        assert st_stale["files"] == 320
+        assert st_stale["stale"] is True
+        assert st_stale["refreshing"] is True
+        assert st_stale["refresh_error"] is None
+        assert st_stale["cached_at"] == datetime.fromtimestamp(old_epoch, tz=timezone.utc).isoformat()
+        assert bg_started.wait(timeout=5.0), "background refresh did not start"
+
+        # A second concurrent reader during background refresh also returns immediately without starting a second scan
+        p_during = fileindexer_progress(fg_con, include_dagster=False, cache_key=cache_key, refresh_connect=connect_bg)
+        assert fg_con.rollup_calls == 0
+        assert p_during["stale"] is True
+        assert p_during["refreshing"] is True
+
+        bg_release.set()
+        assert bg_done.wait(timeout=5.0), "background refresh did not finish"
+
+        # Wait for in-memory cache update and verify persisted store + commit were updated
+        st_fresh = st_stale
+        for _ in range(50):
+            st_fresh = fileindexer_stats(fg_con, cache_key=cache_key, refresh_connect=connect_bg)
+            if st_fresh["files"] == 888 and st_fresh["stale"] is False:
+                break
+            time.sleep(0.01)
+        assert st_fresh["files"] == 888
+        assert st_fresh["stale"] is False
+        assert st_fresh["refreshing"] is False
+        assert st_fresh["refresh_error"] is None
+        assert st_fresh["cached_at"] != st_stale["cached_at"]
+        assert bg_con.rollup_calls == 1
+        assert bg_con.cache_writes == 1
+        assert bg_con.commits == 1
+        assert persisted_store[FS_ROLLUP_CACHE_TABLE_KEY][0]["stats"]["files"] == 888
+    finally:
+        bg_release.set()
+        invalidate_fileindexer_cache(cache_key)
+
+
+def test_background_rollup_refresh_error_is_surfaced_and_respects_retry_cooldown() -> None:
+    dbname = "persist_err_test_db"
+    cache_key = f"localhost:5432/{dbname}"
+    invalidate_fileindexer_cache(cache_key)
+    old_epoch = round(time.time() - 3600.0, 3)
+    persisted_store: dict[str, tuple[dict[str, Any], float]] = {
+        FS_ROLLUP_CACHE_TABLE_KEY: (
+            {
+                "agg_rows": [],
+                "stats": {
+                    "folders": 10,
+                    "files": 123,
+                    "bytes": 456,
+                    "notes": 1,
+                    "sessions": 0,
+                    "first_modified": None,
+                    "last_modified": None,
+                    "last_seen": None,
+                },
+            },
+            old_epoch,
+        )
+    }
+
+    bg_attempts = {"n": 0}
+    bg_failed = threading.Event()
+
+    def _boom() -> None:
+        bg_attempts["n"] += 1
+        raise RuntimeError("statement timeout exceeded")
+
+    @contextmanager
+    def failing_connect():
+        try:
+            yield _FakePGConn(
+                with_info=True,
+                dbname=dbname,
+                persisted_cache=persisted_store,
+                rollup_hook=_boom,
+            )
+        finally:
+            bg_failed.set()
+
+    fg_con = _FakePGConn(
+        with_info=True,
+        dbname=dbname,
+        autocommit=True,
+        persisted_cache=persisted_store,
+        rollup_rows=_generic_rollup_rows(files=654),
+    )
+
+    try:
+        r1 = fileindexer_stats(fg_con, cache_key=cache_key, refresh_connect=failing_connect)
+        assert r1["files"] == 123
+        assert r1["stale"] is True
+        assert r1["refreshing"] is True
+        assert bg_failed.wait(timeout=5.0)
+
+        # Wait briefly for error state to be recorded after context exit
+        r2 = r1
+        for _ in range(50):
+            r2 = fileindexer_stats(fg_con, cache_key=cache_key, refresh_connect=failing_connect)
+            if r2["refresh_error"] is not None:
+                break
+            time.sleep(0.01)
+        assert r2["files"] == 123
+        assert r2["stale"] is True
+        assert r2["refreshing"] is False
+        assert "RuntimeError: statement timeout exceeded" in (r2["refresh_error"] or "")
+        assert bg_attempts["n"] == 1  # retry cooldown prevents hammering DB on every request
+
+        # Explicit refresh=True bypasses cooldown, recomputes, persists, and clears refresh_error
+        r3 = fileindexer_stats(fg_con, refresh=True, cache_key=cache_key, refresh_connect=failing_connect)
+        assert r3["files"] == 654
+        assert r3["stale"] is False
+        assert r3["refreshing"] is False
+        assert r3["refresh_error"] is None
+    finally:
+        invalidate_fileindexer_cache(cache_key)
+
+
+def test_readonly_and_missing_cache_table_skip_persistence_cleanly() -> None:
+    dbname_ro = "readonly_persist_test_db"
+    key_ro = f"localhost:5432/{dbname_ro}"
+    dbname_missing = "no_cache_table_test_db"
+    key_missing = f"localhost:5432/{dbname_missing}"
+    invalidate_fileindexer_cache(key_ro)
+    invalidate_fileindexer_cache(key_missing)
+
+    try:
+        # 1. Read-only connection computes without attempting INSERT into cache.ld_table_stats
+        persisted_store: dict[str, tuple[dict[str, Any], float]] = {}
+        ro_con = _FakePGConn(
+            with_info=True,
+            dbname=dbname_ro,
+            read_only=True,
+            persisted_cache=persisted_store,
+            rollup_rows=_generic_rollup_rows(files=250),
+        )
+        st_ro = fileindexer_stats(ro_con, cache_key=key_ro)
+        assert st_ro["files"] == 250
+        assert ro_con.cache_writes == 0
+        assert persisted_store == {}
+
+        # 2. Generic DB without cache.ld_table_stats falls back cleanly to in-memory cache only
+        plain_con = _FakePGConn(
+            with_info=True,
+            dbname=dbname_missing,
+            persisted_cache=None,
+            rollup_rows=_generic_rollup_rows(files=333),
+        )
+        st_plain = fileindexer_stats(plain_con, cache_key=key_missing)
+        assert st_plain["files"] == 333
+        assert plain_con.cache_reads == 0
+        assert plain_con.cache_writes == 0
+        assert st_plain["refresh_error"] is None
+    finally:
+        invalidate_fileindexer_cache(key_ro)
+        invalidate_fileindexer_cache(key_missing)
+
+
+def test_startup_warmup_uses_persisted_snapshot_without_cold_scan() -> None:
+    dbname = "warm_persisted_route_db"
+    cache_key = f"localhost:5432/{dbname}"
+    invalidate_fileindexer_cache(cache_key)
+    fresh_epoch = round(time.time() - 10.0, 3)
+    persisted_store: dict[str, tuple[dict[str, Any], float]] = {
+        FS_ROLLUP_CACHE_TABLE_KEY: (
+            {
+                "agg_rows": [
+                    {
+                        "root_host": "smb://nas.example.test",
+                        "location_uri": "smb://nas.example.test/data",
+                        "s1_share": "",
+                        "nodes": 200,
+                        "files": 150,
+                        "bytes": 150000,
+                        "last_updated": "2026-12-17T07:00:00+00:00",
+                    }
+                ],
+                "stats": {
+                    "folders": 50,
+                    "files": 150,
+                    "bytes": 150000,
+                    "notes": 3,
+                    "sessions": 1,
+                    "first_modified": "2025-01-01T00:00:00+00:00",
+                    "last_modified": "2026-12-17T07:00:00+00:00",
+                    "last_seen": "2026-12-17T07:00:00+00:00",
+                },
+            },
+            fresh_epoch,
+        )
+    }
+    con = _FakePGConn(
+        with_info=True,
+        dbname=dbname,
+        autocommit=True,
+        persisted_cache=persisted_store,
+        rollup_rows=_generic_rollup_rows(files=999),
+    )
+
+    @contextmanager
+    def connect():
+        yield con
+
+    app = FastAPI()
+    register_fileindexer_routes(app, connect, prefix="/api/fs/indexer")
+
+    try:
+        with TestClient(app) as tc:
+            app.state.warm_fileindexer_progress()
+            assert con.rollup_calls == 0
+            assert con.cache_reads == 1
+
+            r_prog = tc.get("/api/fs/indexer/progress", params={"include_dagster": "false"})
+            assert r_prog.status_code == 200
+            body = r_prog.json()
+            assert body["stale"] is False
+            assert body["refreshing"] is False
+            assert body["cached_at"] is not None
+            assert con.rollup_calls == 0
+
+            r_stat = tc.get("/api/fs/indexer/stats")
+            assert r_stat.status_code == 200
+            assert r_stat.json()["files"] == 150
+            assert con.rollup_calls == 0
     finally:
         invalidate_fileindexer_cache(cache_key)
 
