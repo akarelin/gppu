@@ -91,24 +91,44 @@ jobs:
       - name: Build binary (Linux)
         if: matrix.os == 'linux'
         run: |
-          "$HOME/.local/bin/uv" pip install --python "$HOME/.venv/bin/python" pyinstaller jinja2
-          "$HOME/.local/bin/uv" pip install --python "$HOME/.venv/bin/python" -e .
-          "$HOME/.venv/bin/pyinstaller" --onefile --name statusline --hidden-import=gppu --hidden-import=gppu.gppu --hidden-import=gppu.ad --hidden-import=jinja2 --hidden-import=yaml --collect-all jinja2 --copy-metadata gppu statusline/__main__.py
+          rm -rf .build-venv dist build
+          "$HOME/.local/bin/uv" venv .build-venv --python "$HOME/.venv/bin/python"
+          "$HOME/.local/bin/uv" pip install --python .build-venv/bin/python pyinstaller jinja2 pyyaml
+          "$HOME/.local/bin/uv" pip install --python .build-venv/bin/python --no-deps -e .
+          STATUSLINE_MODE=onedir .build-venv/bin/pyinstaller --noconfirm --clean statusline/statusline.spec
+          .build-venv/bin/python statusline/pack_posix.py dist/statusline dist/${{ matrix.artifact }}
+          SMOKE_DIR=$(mktemp -d)
+          echo '{"session_id":"ci-smoke","cwd":"."}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_TASK_STATE_DIR="$SMOKE_DIR/ld" OPENVIKING_HOME="$SMOKE_DIR/ov" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} --agy
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" ./dist/${{ matrix.artifact }} --codex-mcp
+          rm -rf "$SMOKE_DIR"
 
-      - name: Build binary
-        if: matrix.os != 'linux'
+      - name: Build binary (macOS)
+        if: matrix.os == 'macos'
         run: |
-          pip install pyinstaller jinja2
-          pip install -e .
-          pyinstaller --onefile --name statusline --hidden-import=gppu --hidden-import=gppu.gppu --hidden-import=gppu.ad --hidden-import=jinja2 --hidden-import=yaml --collect-all jinja2 --copy-metadata gppu statusline/__main__.py
+          python -m venv .build-venv
+          .build-venv/bin/pip install pyinstaller jinja2 pyyaml
+          .build-venv/bin/pip install --no-deps -e .
+          STATUSLINE_MODE=onedir .build-venv/bin/pyinstaller --noconfirm --clean statusline/statusline.spec
+          .build-venv/bin/python statusline/pack_posix.py dist/statusline dist/${{ matrix.artifact }}
+          SMOKE_DIR=$(mktemp -d)
+          echo '{"session_id":"ci-smoke","cwd":"."}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_TASK_STATE_DIR="$SMOKE_DIR/ld" OPENVIKING_HOME="$SMOKE_DIR/ov" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} --agy
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" ./dist/${{ matrix.artifact }} --codex-mcp
+          rm -rf "$SMOKE_DIR"
 
-      - name: Rename artifact
-        if: matrix.os != 'windows'
-        run: mv dist/statusline dist/${{ matrix.artifact }}
-
-      - name: Rename artifact (Windows)
+      - name: Build binary (Windows)
         if: matrix.os == 'windows'
-        run: Move-Item dist/statusline.exe dist/${{ matrix.artifact }}
+        run: |
+          python -m venv .build-venv
+          .build-venv\Scripts\pip install pyinstaller jinja2 pyyaml tzdata
+          .build-venv\Scripts\pip install --no-deps -e .
+          $env:STATUSLINE_MODE = "onefile"
+          .build-venv\Scripts\pyinstaller --noconfirm --clean statusline\statusline.spec
+          Move-Item dist\statusline.exe dist\${{ matrix.artifact }}
+          $env:LD_API = "http://127.0.0.1:1"
+          '{"session_id":"ci-smoke","cwd":"."}' | .\dist\${{ matrix.artifact }} --agy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .\dist\${{ matrix.artifact }} --codex-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v7
         with:

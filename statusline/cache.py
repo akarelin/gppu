@@ -1,32 +1,75 @@
-"""Persistent cache for status line data (transcripts read incrementally from a byte offset + git TTL)."""
+"""Persistent stdlib JSON cache for status line data (transcripts read incrementally from a byte offset + TTL)."""
 
+from __future__ import annotations
+
+import hashlib
 import json
-import tempfile
+import os
+import threading
+import time
 from collections import Counter
+from pathlib import Path
+from typing import Any
 
-from gppu.data import Cache
-from gppu.gppu import Path
-
-CACHE_DIR = Path(tempfile.gettempdir()) / "claude_statusline_cache"
+CACHE_DIR = Path.home() / ".cache" / "statusline"
 # region - SCHEMA
 # .. Bump when the meaning of a cached count changes: entries accumulate from a byte
 # .. offset, so a parser fix cannot correct totals already stored under the old key.
 # .. v7: include server_tool_use blocks (e.g. advisor) in tool counts.
 # endregion
 SCHEMA = "v7"
+_MISS = object()
 
-_dc = Cache(str(CACHE_DIR), ttl=86400, backend='sqlite')
+
+def _cache_dir() -> Path:
+    override = os.environ.get("STATUSLINE_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return CACHE_DIR
 
 
-def cached(key, ttl, fn):
-    """fn()'s result, which Cache keeps for ttl seconds."""
+def _entry_path(key: str) -> Path:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return _cache_dir() / f"{digest}.json"
+
+
+def _cache_get(key: str) -> Any:
+    path = _entry_path(key)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        obj = json.loads(raw)
+    except (OSError, ValueError):
+        return _MISS
+    if not isinstance(obj, dict) or "v" not in obj:
+        return _MISS
+    exp = obj.get("exp")
+    if exp is not None and time.time() >= exp:
+        return _MISS
+    return obj["v"]
+
+
+def _cache_set(key: str, value: Any, ttl: float = 86400) -> None:
+    target = _entry_path(key)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        exp = (time.time() + ttl) if ttl else None
+        payload = json.dumps({"exp": exp, "v": value}, ensure_ascii=False)
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        return
+
+
+def cached(key: str, ttl: float, fn):
+    """fn()'s result, cached on disk as JSON for ttl seconds."""
     # .. The key carries SCHEMA: an older status line writes its own entry shape to the same cache folder.
-    key = f"{SCHEMA}:{key}"
-    hit = _dc.get(key)
-    if hit is not None:
+    full_key = f"{SCHEMA}:{key}"
+    hit = _cache_get(full_key)
+    if hit is not _MISS:
         return hit
     data = fn()
-    _dc.set(key, data, ttl=ttl)
+    _cache_set(full_key, data, ttl=ttl)
     return data
 
 
@@ -120,19 +163,9 @@ def _merge_meta(a, b):
     }
 
 
-def transcript_stats_cached(path, ttl):
-    """The transcript's counts, read again at most once per ttl seconds.
-
-    Returns (Counter of tools, counts dict, meta dict, subagent_count).
-    """
-    if not path or not Path(path).is_file():
-        return Counter(), _new_counts(), _new_meta(), 0
-    return cached(f"session:{SCHEMA}:{path}", ttl, lambda: _read_session(path))
-
-
-def _read_session(path):
-    """Read the transcript and its subagents, each file only from where the last read stopped."""
-    subagents_dir = Path(path.removesuffix(".jsonl")) / "subagents"
+def _read_session_raw(path):
+    """Read the transcript and its subagents, returning JSON-serializable state."""
+    subagents_dir = Path(str(path).removesuffix(".jsonl")) / "subagents"
     subagents = list(subagents_dir.glob("*.jsonl")) if subagents_dir.is_dir() else []
 
     tools, counts, meta = Counter(), _new_counts(), _new_meta()
@@ -143,8 +176,8 @@ def _read_session(path):
         # endregion
         size = fpath.stat().st_size
         file_key = f"jsonl:{SCHEMA}:{fpath}"
-        entry = _dc.get(file_key)
-        if entry and entry["offset"] > size:
+        entry = _cache_get(file_key)
+        if entry is _MISS or not isinstance(entry, dict) or entry.get("offset", 0) > size:
             entry = None
         if not entry or entry["offset"] < size:
             entry = entry or {"offset": 0, "tools": {}, "counts": _new_counts(), "meta": _new_meta()}
@@ -155,8 +188,25 @@ def _read_session(path):
                 "counts": _merge_counts(entry["counts"], new_counts),
                 "meta": _merge_meta(entry["meta"], new_meta),
             }
-            _dc.set(file_key, entry, ttl=0)
+            _cache_set(file_key, entry, ttl=0)
         tools.update(entry["tools"])
         counts = _merge_counts(counts, entry["counts"])
         meta = _merge_meta(meta, entry["meta"])
-    return tools, counts, meta, len(subagents)
+    return {"tools": dict(tools), "counts": counts, "meta": meta, "subagents": len(subagents)}
+
+
+def _read_session(path):
+    """Read the transcript and its subagents, each file only from where the last read stopped."""
+    raw = _read_session_raw(path)
+    return Counter(raw["tools"]), raw["counts"], raw["meta"], raw["subagents"]
+
+
+def transcript_stats_cached(path, ttl):
+    """The transcript's counts, read again at most once per ttl seconds.
+
+    Returns (Counter of tools, counts dict, meta dict, subagent_count).
+    """
+    if not path or not Path(path).is_file():
+        return Counter(), _new_counts(), _new_meta(), 0
+    raw = cached(f"session:{SCHEMA}:{path}", ttl, lambda: _read_session_raw(path))
+    return Counter(raw["tools"]), raw["counts"], raw["meta"], raw["subagents"]

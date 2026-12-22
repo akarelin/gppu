@@ -23,8 +23,9 @@ def _write_state(tmp_path, sessions: dict) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch):
+def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.delenv("LD_API", raising=False)
+    monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "_sl_cache"))
     monkeypatch.setattr(ld_task, "glob", lambda _key: None)
 
 

@@ -21,15 +21,6 @@ from .gppu import (
     mixin_Timers,
 )
 
-from .app import (
-    # .. MQTT services and REST surface
-    AsyncApp,
-    mixin_Rest,
-    mixin_Mqtt,
-    ServiceApp,
-    AppService,
-)
-
 from .core import (
     Activity,
     DataShard,
@@ -187,9 +178,24 @@ __all__ = [
 uuid_create = ShardUUID.create
 
 
+_LAZY_VAULT = frozenset({'Vault', 'VaultProviderAzure'})
+_LAZY_APP = frozenset({'AsyncApp', 'mixin_Rest', 'mixin_Mqtt', 'ServiceApp', 'AppService'})
+
+
 def __getattr__(name: str):
-  """The Vault names import gppu.vault on first use, which gives dict_from_yml ``!secret``."""
-  if name in ('Vault', 'VaultProviderAzure'):
+  """Lazy-load gppu.vault and gppu.app exports on first use."""
+  if name in _LAZY_VAULT:
     from . import vault
-    return getattr(vault, name)
+    val = getattr(vault, name)
+    globals()[name] = val
+    return val
+  if name in _LAZY_APP:
+    from . import app
+    val = getattr(app, name)
+    globals()[name] = val
+    return val
   raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__():
+  return sorted(set(globals()) | set(__all__))

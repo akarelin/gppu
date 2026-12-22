@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import socket
 import sys
+import threading
 from typing import Any
-
-from gppu import Env
-from gppu.gppu import Path
 
 from statusline.cache import cached
 from statusline.ld_task import ld_task_stats
@@ -24,7 +23,7 @@ _SEP = " \x1b[38;5;240m|\x1b[0m "
 def _home_rel(raw_dir: str) -> str:
     if not raw_dir:
         return ""
-    home = str(Env.home).replace("\\", "/")
+    home = str(Path.home()).replace("\\", "/")
     norm = raw_dir.replace("\\", "/")
     if norm.lower().startswith(home.lower()):
         return "~" + norm[len(home):]
@@ -335,6 +334,28 @@ def _get_ov(session_id: str) -> dict[str, Any]:
     return ov_stats(session_id, OV_TTL)
 
 
+def _run_parallel(*funcs):
+    """Run callables concurrently in threads, returning results in order."""
+    results: list[Any] = [None] * len(funcs)
+    errors: list[BaseException | None] = [None] * len(funcs)
+
+    def _worker(idx: int, fn) -> None:
+        try:
+            results[idx] = fn()
+        except BaseException as exc:
+            errors[idx] = exc
+
+    threads = [threading.Thread(target=_worker, args=(i, fn)) for i, fn in enumerate(funcs)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for exc in errors:
+        if exc is not None:
+            raise exc
+    return results
+
+
 def format_agy_line(data: dict[str, Any]) -> str:
     """Format a 2-line width-aware ANSI status bar for Antigravity CLI.
 
@@ -350,14 +371,19 @@ def format_agy_line(data: dict[str, Any]) -> str:
     cwd = str(ws.get("current_dir") or ws.get("project_dir") or data.get("cwd") or "").strip()
 
     ws_seg = _fmt_workspace(data, include_folder=True)
-    gi = _get_git(cwd) if cwd else {}
+    gi, ov, ld = _run_parallel(
+        (lambda: _get_git(cwd)) if cwd else (lambda: {}),
+        lambda: _get_ov(session_id),
+        lambda: ld_task_stats(session_id, hydrate=True),
+    )
+
     git_branch_seg = _fmt_git_branch(gi)
     git_remote_seg = _fmt_git_remote(gi)
     tokens_seg = _fmt_tokens(data)
     activity_seg = _fmt_activity(data)
     hostname = socket.gethostname()
     host_seg = f"\x1b[38;5;135m💻 {hostname}\x1b[0m" if hostname else ""
-    ov_seg = _fmt_ov(_get_ov(session_id))
+    ov_seg = _fmt_ov(ov)
 
     if _visible_len(ws_seg) > budget // 3:
         ws_seg = _fmt_workspace(data, include_folder=False)
@@ -385,7 +411,6 @@ def format_agy_line(data: dict[str, Any]) -> str:
     row1_segs = [s for s in (ws_seg, *ordered_right) if s]
     row1 = _SEP.join(row1_segs)
 
-    ld = ld_task_stats(session_id, hydrate=True)
     conv_title = str(data.get("conversation_title") or "").strip()
     row2 = _fmt_ld_row(ld, conv_title, budget)
 

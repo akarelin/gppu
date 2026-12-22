@@ -2,25 +2,20 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import time
-import urllib.parse
-import urllib.request
 from typing import Any
-
-from gppu import Env, Warn, glob
-from gppu.gppu import Path
 
 from statusline.cache import cached
 from statusline.templates import KIND_ICONS
 
 LD_TTL = 15.0
 LD_WORK_TTL = 30.0
+LD_API_CACHE_TTL = 300.0
 PROBE_TIMEOUT = 0.6
 API_BUDGET_SECONDS = 1.5
 CLOSED_STATES = frozenset({
@@ -52,11 +47,16 @@ _CONFIG_API_KEYS = (
 )
 
 
-def _api_base() -> str:
-    """Resolve the Linked Data API base URL from LD_API env or gppu global config. Empty when unconfigured."""
-    env_url = os.environ.get("LD_API", "").strip()
-    if env_url:
-        return env_url.rstrip("/")
+def _lazy_glob(key: str) -> Any:
+    """Lazily read a gppu global config key only when env and TTL cache are cold."""
+    from gppu import glob as _gppu_glob
+    return _gppu_glob(key)
+
+
+glob = _lazy_glob
+
+
+def _resolve_api_from_gppu() -> str:
     for key in _CONFIG_API_KEYS:
         try:
             val = glob(key)
@@ -67,13 +67,23 @@ def _api_base() -> str:
     return ""
 
 
+def _api_base() -> str:
+    """Resolve the Linked Data API base URL from LD_API env, 300s TTL cache, or lazy gppu.glob."""
+    env_url = os.environ.get("LD_API", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    if glob is not _lazy_glob:
+        return _resolve_api_from_gppu()
+    return str(cached("ld_api_url", LD_API_CACHE_TTL, _resolve_api_from_gppu) or "")
+
+
 def _state_file() -> Path:
     override = os.environ.get("LD_TASK_STATE_DIR", "").strip()
     if override:
         return Path(override).expanduser() / "task_state.json"
     if sys.platform == "win32":
         return Path("C:/.cache/d26-session-hooks/task_state.json")
-    return Env.home / ".cache" / "d26-session-hooks" / "task_state.json"
+    return Path.home() / ".cache" / "d26-session-hooks" / "task_state.json"
 
 
 def _read_state() -> dict[str, Any]:
@@ -84,7 +94,7 @@ def _read_state() -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError) as e:
-        Warn("unreadable ld task state", path, e)
+        print(f"statusline: unreadable ld task state {path}: {e}", file=sys.stderr)
         return {}
 
 
@@ -106,6 +116,7 @@ def _parse_ts(val: Any) -> float:
     elif re.search(r"[+-]\d{2}$", norm):
         norm = norm + ":00"
     try:
+        from datetime import datetime, timezone
         dt = datetime.fromisoformat(norm)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -253,6 +264,7 @@ def _format_selected(
 
 
 def _api_get(url: str, timeout: float = PROBE_TIMEOUT) -> dict[str, Any]:
+    import urllib.request
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
@@ -266,6 +278,7 @@ def _fetch_work_detail(work_id: str, timeout: float = PROBE_TIMEOUT) -> dict[str
         return {}
 
     def _load() -> dict[str, Any]:
+        import urllib.parse
         try:
             res = _api_get(f"{api}/pm/work/{urllib.parse.quote(work_id)}", timeout=timeout)
             w = res.get("work") if isinstance(res, dict) else None
@@ -323,6 +336,7 @@ def _item_to_task(
     if not work_state or not path:
         left = deadline - time.monotonic()
         if left > 0.15:
+            import urllib.parse
             try:
                 wdet = _api_get(
                     f"{api}/pm/work/{urllib.parse.quote(wid)}",
@@ -382,6 +396,7 @@ def _fetch_from_api_result(
     api = _api_base()
     if not api:
         return False, {}
+    import urllib.parse
     deadline = time.monotonic() + API_BUDGET_SECONDS
     try:
         sid = str(known_sid or "").strip()
@@ -412,6 +427,7 @@ def _fetch_from_api_result(
         if len(needs_remote) <= 1:
             hydrated = [_item_to_task(w, api=api, deadline=deadline) for w in raw_items]
         else:
+            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=min(5, len(needs_remote))) as ex:
                 hydrated = list(ex.map(lambda w: _item_to_task(w, api=api, deadline=deadline), raw_items))
 

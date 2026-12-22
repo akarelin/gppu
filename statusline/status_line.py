@@ -390,13 +390,13 @@ class StatusLine(App):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    StatusLine()
     if "--codex-mcp" in args:
         run_codex_mcp()
         return
     if "--agy" in args:
         run_agy()
         return
+    StatusLine()
     raw = sys.stdin.read().lstrip("\ufeff")
     if not raw.strip():
         return

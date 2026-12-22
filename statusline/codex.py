@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import socket
 import sys
 import time
 from typing import Any
-
-from gppu import Env
 
 from statusline.ld_task import ld_task_stats
 from statusline.templates import DEFAULT_KIND_ICON
@@ -31,7 +30,7 @@ CODEX_TOOL = {
 def _home_rel(raw_dir: str) -> str:
     if not raw_dir:
         return ""
-    home = str(Env.home).replace("\\", "/")
+    home = str(Path.home()).replace("\\", "/")
     norm = raw_dir.replace("\\", "/")
     if norm.lower().startswith(home.lower()):
         return "~" + norm[len(home):]

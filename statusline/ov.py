@@ -6,11 +6,9 @@ snapshots the OV hooks write under $OPENVIKING_HOME/state/.
 
 import json
 import os
+import sys
 import time
-import urllib.request
-
-from gppu import Env, Warn
-from gppu.gppu import Path
+from pathlib import Path
 
 from statusline.cache import cached
 
@@ -25,7 +23,7 @@ def _env(*names):
 
 def _ov_home():
     home = _env("OPENVIKING_HOME")
-    return Path(home).expanduser() if home else Env.home / ".openviking"
+    return Path(home).expanduser() if home else Path.home() / ".openviking"
 
 
 def _read_json(path):
@@ -33,9 +31,9 @@ def _read_json(path):
     if not Path(path).is_file():
         return None
     try:
-        return json.loads(Path(path).read_text())
-    except ValueError as e:
-        Warn("unreadable OpenViking file", path, e)
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"statusline: unreadable OpenViking file {path}: {e}", file=sys.stderr)
         return None
 
 
@@ -67,7 +65,16 @@ def _conf():
     return url.rstrip("/"), key
 
 
+def __getattr__(name):
+    if name == "urllib":
+        import urllib.request
+        globals()["urllib"] = urllib
+        return urllib
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _probe(url, key):
+    import urllib.request
     req = urllib.request.Request(f"{url}/health")
     if key:
         req.add_header("Authorization", f"Bearer {key}")
