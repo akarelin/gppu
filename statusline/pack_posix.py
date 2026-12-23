@@ -70,6 +70,7 @@ def pack_onedir(onedir: Path, output: Path, *, binary_name: str = "statusline") 
     stub_lines = [
         "#!/bin/sh",
         "set -eu",
+        'export STATUSLINE_EXE="$0"',  # .. the installed path, which `statusline hook` names in the commands it injects
         f'HASH="{digest}"',
         'BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/statusline/bin"',
         'DIR="$BASE/$HASH"',

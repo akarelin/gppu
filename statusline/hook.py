@@ -559,9 +559,10 @@ def latest_prompt(hook: dict[str, Any], p: dict[str, Any]) -> str:
 
 
 def task_cli() -> str:
-    """How an agent runs `statusline task` on this host: this binary, home-relative."""
+    """How an agent runs `statusline task` on this host: this binary, home-relative. The POSIX launcher execs a cached
+    copy, so the installed path is the one it exports; a Windows onefile binary is `sys.executable` itself."""
     if getattr(sys, "frozen", False):
-        exe = Path(sys.executable)
+        exe = Path(os.environ.get("STATUSLINE_EXE") or sys.executable).absolute()
         home = Path.home()
         return f"{'~/' + exe.relative_to(home).as_posix() if exe.is_relative_to(home) else exe.as_posix()} task"
     return f"{Path(sys.executable).as_posix()} -m statusline task"
