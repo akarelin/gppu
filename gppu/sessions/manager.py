@@ -931,8 +931,9 @@ def archive_session(
 
 
 # region - quotas and usage
-# .. Quota snapshots pushed by `statusline` (Claude Code, Codex, Antigravity) land in `sessions.quotas`; token usage the
-# .. hook sends with live-ingest is each session's total so far in `sessions.sessions.data->'usage'`. Rates live in the
+# .. Quota snapshots pushed by `statusline` (Claude Code, Codex, Antigravity) land in `sessions.quotas`, one quota per
+# .. `(provider, bucket, window_label, account)`; token usage the hook sends with live-ingest is each session's total so
+# .. far in `sessions.sessions.data->'usage'`, with 15-minute UTC `buckets` of the same counts. Rates live in the
 # .. caller's pricing YAML (`models: {name: {input, output, cache_read, cache_write}}` in USD per 1M tokens, `aliases`).
 # endregion
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -943,6 +944,7 @@ QUOTA_RETENTION_DAYS = 30
 QUOTA_PRUNE_EVERY_SECONDS = 3600
 BURN_MIN_MINUTES = 15
 BURN_MAX_MINUTES = 60
+FLOOR_PCT = 5.0  # .. remaining percentage whose crossing `quota_burn` projects besides exhaustion
 SAME_RESET_SECONDS = 300  # .. Codex derives resets_at from a countdown, so one window's snapshots differ by seconds
 USAGE_WINDOWS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "6h": timedelta(hours=6),
                  "24h": timedelta(hours=24), "7d": timedelta(days=7)}
@@ -1066,7 +1068,7 @@ def normalize_quota_snapshot(raw: Any) -> dict[str, Any]:
 
 def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Normalized snapshots stored, except one equal to a row of the last QUOTA_DEDUPE_SECONDS (same provider, bucket,
-    window, host, used_pct to 0.01 and reset): several hosts push one account's quota."""
+    window, account, host, used_pct to 0.01 and reset): several hosts push one account's quota."""
     inserted = 0
     with con.cursor() as cur:
         for s in snapshots:
@@ -1078,6 +1080,7 @@ def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> 
                 WHERE NOT EXISTS (
                     SELECT 1 FROM ONLY sessions.quotas q
                     WHERE q.provider = %s AND q.bucket = %s AND q.window_label = %s
+                      AND coalesce(q.account, '') = coalesce(%s, '')
                       AND q.host IS NOT DISTINCT FROM %s
                       AND round(q.used_pct::numeric, 2) = round(%s::numeric, 2)
                       AND q.resets_at IS NOT DISTINCT FROM %s::timestamptz
@@ -1087,7 +1090,7 @@ def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> 
                 (s["provider"], s["harness"], s["bucket"], s["window_label"], s["used_pct"], s["remaining_pct"],
                  s["resets_at"], s["host"], s["account"], s["captured_at"],
                  None if s["raw_json"] is None else json.dumps(s["raw_json"]),
-                 s["provider"], s["bucket"], s["window_label"], s["host"], s["used_pct"], s["resets_at"],
+                 s["provider"], s["bucket"], s["window_label"], s["account"], s["host"], s["used_pct"], s["resets_at"],
                  QUOTA_DEDUPE_SECONDS),
             )
             inserted += max(0, cur.rowcount or 0)
@@ -1107,14 +1110,20 @@ def _epoch(val: Any) -> float | None:
 
 
 def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, resets_at: Any, captured_at: Any,
-               now: datetime) -> dict[str, Any]:
+               now: datetime, floor_pct: float = FLOOR_PCT) -> dict[str, Any]:
     """Burn rate of one quota from its snapshots `[(captured_at, used_pct, resets_at), ...]`: the slope from the earliest
     snapshot of the same window within BURN_MAX_MINUTES before the latest, once they span BURN_MIN_MINUTES; the
-    exhaustion that slope projects; seconds since the latest snapshot."""
+    exhaustion that slope projects, and when `floor_pct` remains (already reached: the latest snapshot, 0 minutes);
+    seconds since the latest snapshot."""
     latest_t = _epoch(captured_at)
     reset_t = _epoch(resets_at)
     out: dict[str, Any] = {"burn_rate_pct_per_hr": None, "projected_exhaustion_at": None, "exhausts_before_reset": None,
+                           "projected_floor_pct": floor_pct, "projected_floor_at": None, "eta_floor_minutes": None,
+                           "floor_before_reset": None,
                            "stale_seconds": round(now.timestamp() - latest_t, 1) if latest_t else None}
+    if used_pct is not None and 100.0 - float(used_pct) <= floor_pct:
+        out["projected_floor_at"] = datetime.fromtimestamp(latest_t, UTC).isoformat() if latest_t else None
+        out["eta_floor_minutes"], out["floor_before_reset"] = 0.0, True
     same = []
     for t_raw, used, r_raw in history:
         t, r = _epoch(t_raw), _epoch(r_raw)
@@ -1135,21 +1144,29 @@ def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, rese
         exhaust = latest_t + max(0.0, 100.0 - float(used_pct)) / rate * 3600
         out["projected_exhaustion_at"] = datetime.fromtimestamp(exhaust, UTC).isoformat()
         out["exhausts_before_reset"] = exhaust < reset_t if reset_t else True
+        if out["eta_floor_minutes"] is None:
+            floor = latest_t + (100.0 - floor_pct - float(used_pct)) / rate * 3600
+            out["projected_floor_at"] = datetime.fromtimestamp(floor, UTC).isoformat()
+            out["eta_floor_minutes"] = round((floor - latest_t) / 60, 1)
+            out["floor_before_reset"] = floor < reset_t if reset_t else True
     return out
 
 
-def list_quotas(con: Any, *, now: datetime | None = None) -> dict[str, Any]:
-    """The latest snapshot of each `(provider, bucket, window_label)` with its burn rate, and per provider the quota
-    with the least headroom."""
+def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLOOR_PCT) -> dict[str, Any]:
+    """The latest snapshot of each `(provider, bucket, window_label, account)` with its burn rate and its ETA to
+    `floor_pct` remaining, and the quota with the least headroom per provider (`providers`) and per
+    `provider:account` (`accounts`)."""
+    if not 0.0 <= floor_pct < 100.0:
+        raise ValueError(f"floor_pct must be at least 0 and below 100: {floor_pct!r}")
     now = now or datetime.now(UTC)
     # ponytail: DISTINCT ON walks the whole index; a table of latest rows per key if 30 days of snapshots get slow
     rows = _exec_rows(
         con,
         """
         WITH latest AS (
-            SELECT DISTINCT ON (provider, bucket, window_label) *
+            SELECT DISTINCT ON (provider, bucket, window_label, coalesce(account, '')) *
             FROM ONLY sessions.quotas
-            ORDER BY provider, bucket, window_label, captured_at DESC
+            ORDER BY provider, bucket, window_label, coalesce(account, ''), captured_at DESC
         )
         SELECT l.provider, l.harness, l.bucket, l.window_label, l.used_pct, l.remaining_pct, l.resets_at, l.host,
                l.account, l.captured_at, l.raw_json, coalesce(h.history, '[]'::json) AS history
@@ -1158,14 +1175,16 @@ def list_quotas(con: Any, *, now: datetime | None = None) -> dict[str, Any]:
             SELECT json_agg(json_build_array(q.captured_at, q.used_pct, q.resets_at) ORDER BY q.captured_at) AS history
             FROM ONLY sessions.quotas q
             WHERE q.provider = l.provider AND q.bucket = l.bucket AND q.window_label = l.window_label
+              AND coalesce(q.account, '') = coalesce(l.account, '')
               AND q.captured_at >= l.captured_at - make_interval(mins => %s)
         ) h ON true
-        ORDER BY l.provider, l.bucket, l.window_label
+        ORDER BY l.provider, l.bucket, l.window_label, coalesce(l.account, '')
         """,
         (BURN_MAX_MINUTES,),
     )
     items: list[dict[str, Any]] = []
     providers: dict[str, dict[str, Any]] = {}
+    accounts: dict[str, dict[str, Any]] = {}
     for r in rows:
         history = r.get("history")
         history = json.loads(history) if isinstance(history, str) else history or []
@@ -1174,28 +1193,51 @@ def list_quotas(con: Any, *, now: datetime | None = None) -> dict[str, Any]:
         item["resets_at"] = _iso_or_none(r.get("resets_at"))
         item["captured_at"] = _iso_or_none(r.get("captured_at"))
         item.update(quota_burn(history, used_pct=r.get("used_pct"), resets_at=r.get("resets_at"),
-                               captured_at=r.get("captured_at"), now=now))
+                               captured_at=r.get("captured_at"), now=now, floor_pct=floor_pct))
         items.append(item)
         if item["remaining_pct"] is None:
             continue
-        head = providers.get(item["provider"])
-        if head is None or item["remaining_pct"] < head["min_remaining_pct"]:
-            providers[item["provider"]] = {
-                "min_remaining_pct": item["remaining_pct"], "bucket": item["bucket"], "window_label": item["window_label"],
-                "resets_at": item["resets_at"], "burn_rate_pct_per_hr": item["burn_rate_pct_per_hr"],
-                "projected_exhaustion_at": item["projected_exhaustion_at"], "stale_seconds": item["stale_seconds"],
-            }
-    return {"generated_at": now.isoformat(), "items": items, "providers": providers}
+        for tightest, key in ((providers, item["provider"]), (accounts, f"{item['provider']}:{item['account'] or ''}")):
+            head = tightest.get(key)
+            if head is None or item["remaining_pct"] < head["min_remaining_pct"]:
+                tightest[key] = {
+                    "min_remaining_pct": item["remaining_pct"], "account": item["account"], "bucket": item["bucket"],
+                    "window_label": item["window_label"], "resets_at": item["resets_at"],
+                    "burn_rate_pct_per_hr": item["burn_rate_pct_per_hr"],
+                    "projected_exhaustion_at": item["projected_exhaustion_at"],
+                    "projected_floor_at": item["projected_floor_at"], "eta_floor_minutes": item["eta_floor_minutes"],
+                    "stale_seconds": item["stale_seconds"],
+                }
+    return {"generated_at": now.isoformat(), "floor_pct": floor_pct, "items": items, "providers": providers,
+            "accounts": accounts}
 
 
 def _tokens(row: Mapping[str, Any]) -> int:
     return sum(int(row.get(k) or 0) for k in USAGE_KEYS)
 
 
+def window_usage(buckets: Mapping[str, Any], since: datetime) -> dict[str, Any]:
+    """Totals and `by_model` of the 15-minute usage buckets (`YYYY-MM-DDTHH:MMZ`) starting at or after `since`; `{}`
+    when none does."""
+    out: dict[str, Any] = {"by_model": {}}
+    for key, bucket in buckets.items():
+        if _ts_or_none(key, "usage bucket") < since:
+            continue
+        for model, row in (bucket.get("by_model") or {}).items():
+            acc = out["by_model"].setdefault(model, dict.fromkeys(USAGE_KEYS, 0))
+            for k in USAGE_KEYS:
+                n = int(row.get(k) or 0)
+                acc[k] += n
+                out[k] = out.get(k, 0) + n
+    return out if out["by_model"] else {}
+
+
 def usage_report(con: Any, *, window: str = "24h", group_by: str = "host", pricing: Mapping[str, Any] | None = None,
                  litellm_spend_fn: Callable[..., Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
-    """Token usage and its list-price cost over sessions active in `window`, grouped by `group_by`: fleet totals, each
-    group's share, the top sessions; `litellm_spend` from `litellm_spend_fn(window=, since=)` when given."""
+    """Token usage and its list-price cost in `window`, grouped by `group_by`: fleet totals, each group's share, the top
+    sessions; `litellm_spend` from `litellm_spend_fn(window=, since=)` when given. A session with usage `buckets` counts
+    only the buckets inside `window` and is left out without any; a session without them counts its whole total
+    (`legacy_sessions`)."""
     if window not in USAGE_WINDOWS:
         raise ValueError(f"window must be one of {', '.join(USAGE_WINDOWS)}: {window!r}")
     if group_by not in USAGE_GROUPS:
@@ -1237,9 +1279,17 @@ def usage_report(con: Any, *, window: str = "24h", group_by: str = "host", prici
     groups: dict[str, dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
     unpriced: set[str] = set()
+    bucketed = legacy = 0
     for r in rows:
         usage = r.get("usage")
         usage = json.loads(usage) if isinstance(usage, str) else usage or {}
+        if isinstance(usage.get("buckets"), Mapping) and usage["buckets"]:
+            usage = window_usage(usage["buckets"], since)
+            if not usage:
+                continue
+            bucketed += 1
+        else:
+            legacy += 1
         by_model = usage.get("by_model") if isinstance(usage.get("by_model"), Mapping) else {}
         cost = estimate_cost_usd(by_model, pricing)
         unpriced.update(cost["unpriced_models"])
@@ -1275,7 +1325,7 @@ def usage_report(con: Any, *, window: str = "24h", group_by: str = "host", prici
     totals["estimated_cost_usd"] = round(total_cost, 6)
     report: dict[str, Any] = {
         "window": window, "group_by": group_by, "since": since.isoformat(), "generated_at": now.isoformat(),
-        "totals": totals,
+        "totals": totals, "bucketed_sessions": bucketed, "legacy_sessions": legacy,
         "groups": sorted(groups.values(), key=lambda g: (-g["estimated_cost_usd"], -_tokens(g), g["key"])),
         "top_sessions": sorted(sessions, key=lambda s: (-s["estimated_cost_usd"], -_tokens(s)))[:TOP_SESSIONS],
         "unpriced_models": sorted(unpriced), "pricing_error": pricing.get("pricing_error"),
@@ -1332,10 +1382,10 @@ def register_session_manager_routes(
             return res
 
     @app.get(f"{base}/quotas")
-    def sm_list_quotas() -> dict[str, Any]:
+    def sm_list_quotas(floor_pct: float = Query(FLOOR_PCT, ge=0.0, lt=100.0)) -> dict[str, Any]:
         with connect() as con:
             quotas_ready(con)
-            return list_quotas(con)
+            return list_quotas(con, floor_pct=floor_pct)
 
     @app.get(f"{base}/usage")
     def sm_usage(window: str = "24h", group_by: str = "host") -> dict[str, Any]:

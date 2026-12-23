@@ -1,8 +1,8 @@
 """Quota snapshots of Claude Code, Codex and Antigravity to `POST {api}/sessions/manager/quotas`.
 
-At most one push a minute per `(provider, bucket, host)`, gated by `quota_push.json` in the status line cache; a failed
-push or probe is written to that file (`last_error`) and to stderr, never to stdout, and returns False. Stdlib only, and
-urllib is imported only when a push is due: the status line and hooks call this on every render.
+At most one push a minute per `(provider, bucket, host, account)`, gated by `quota_push.json` in the status line cache;
+a failed push or probe is written to that file (`last_error`) and to stderr, never to stdout, and returns False. Stdlib
+only, and urllib is imported only when a push is due: the status line and hooks call this on every render.
 """
 
 from __future__ import annotations
@@ -95,9 +95,19 @@ def _post(url: str, body: Any, timeout: float, headers: dict[str, str] | None = 
     return json.loads(raw) if raw.strip() else {}
 
 
-def discover_agy_quotas(timeout: float = 0.3, window_label: str = "rolling", host: str | None = None) -> list[dict[str, Any]]:
+def _agy_window(reset_time: Any) -> str:
+    """`5d` while the quota's reset is more than a day away, else `5h`; a quota without a parseable resetTime is an error."""
+    if not reset_time:
+        raise ValueError("Antigravity quota without resetTime")
+    reset = datetime.fromisoformat(str(reset_time))
+    reset = reset if reset.tzinfo else reset.replace(tzinfo=timezone.utc)
+    return "5d" if (reset - datetime.now(timezone.utc)).total_seconds() > 86400 else "5h"
+
+
+def discover_agy_quotas(timeout: float = 0.3, host: str | None = None) -> list[dict[str, Any]]:
     """Antigravity's quota per model family (the most used model of each) from the local hub's `GetUserStatus`, found by
-    its daemon file (port, CSRF token); the newest file whose hub answers wins. No daemon file: no snapshots."""
+    its daemon file (port, CSRF token); the newest file whose hub answers wins. No daemon file: no snapshots. The window
+    label comes from each family's resetTime (`_agy_window`), the account from the hub's user email."""
     files = sorted(AGY_DAEMON.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if AGY_DAEMON.is_dir() else []
     error: Exception | None = None
     for f in files:
@@ -127,8 +137,9 @@ def discover_agy_quotas(timeout: float = 0.3, window_label: str = "rolling", hos
         raw_plan = {"plan_name": (plan.get("planInfo") or {}).get("planName"),
                     "available_prompt_credits": plan.get("availablePromptCredits"),
                     "available_flow_credits": plan.get("availableFlowCredits")}
-        return [snapshot("google", "agy", family, window_label, (1.0 - v["rem"]) * 100.0, v["resets"], host=host,
-                         account=user.get("email"), raw={**raw_plan, "remaining_fraction": v["rem"], "models": v["models"]})
+        return [snapshot("google", "agy", family, _agy_window(v["resets"]), (1.0 - v["rem"]) * 100.0, v["resets"],
+                         host=host, account=user.get("email") or None,
+                         raw={**raw_plan, "remaining_fraction": v["rem"], "models": v["models"]})
                 for family, v in sorted(families.items())]
     if error:
         raise error
@@ -165,8 +176,8 @@ def _finish(path: Path, state: dict[str, Any], error: str | None) -> bool:
 
 def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, state_path: Any = None, timeout: float = 0.4,
                 min_interval_sec: float = 60) -> bool:
-    """The snapshots whose `(provider, bucket, host)` was not pushed in the last `min_interval_sec`, to the API; True when
-    sent. The attempt is stamped either way, so an unreachable API costs one timeout a minute."""
+    """The snapshots whose `(provider, bucket, host, account)` was not pushed in the last `min_interval_sec`, to the API;
+    True when sent. The attempt is stamped either way, so an unreachable API costs one timeout a minute."""
     if not snapshots:
         return False
     path = _state_path(state_path)
@@ -176,7 +187,7 @@ def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, sta
     for s in snapshots:
         s = {k: s.get(k) for k in FIELDS}
         s["host"] = s["host"] or _host()
-        key = f"{s['provider']}|{s['bucket']}|{s['host']}"
+        key = f"{s['provider']}|{s['bucket']}|{s['host']}|{s['account'] or ''}"
         if now - float(state.get(key) or 0) >= min_interval_sec:
             state[key] = now
             fresh.append(s)

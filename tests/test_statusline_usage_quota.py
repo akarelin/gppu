@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,14 +84,19 @@ def test_codex_rate_limits_from_status_line_snaps_and_transcript_windows(monkeyp
     assert other[0]["bucket"] == "spark/primary_limit"
 
 
+def _in(**delta) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def test_agy_quotas_group_models_by_family_from_the_live_hub(tmp_path, monkeypatch, api):
+    gemini_reset, orchestrator_reset, claude_reset = _in(days=5, minutes=2), _in(days=5), _in(hours=3)
     api.state.answer = {"userStatus": {
         "email": "someone@example.invalid",
         "planStatus": {"planInfo": {"planName": "Ultra"}, "availablePromptCredits": 500},
         "cascadeModelConfigData": {"clientModelConfigs": [
-            {"label": "Gemini Neon (High)", "quotaInfo": {"remainingFraction": 0.4, "resetTime": "2026-12-28T06:02:37Z"}},
-            {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-12-28T06:00:00Z"}},
-            {"label": "Claude Opus 5.5 (High)", "quotaInfo": {"resetTime": "2026-12-23T11:10:48Z"}},
+            {"label": "Gemini Neon (High)", "quotaInfo": {"remainingFraction": 0.4, "resetTime": gemini_reset}},
+            {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": orchestrator_reset}},
+            {"label": "Claude Opus 5.5 (High)", "quotaInfo": {"resetTime": claude_reset}},
             {"label": "No quota model"},
         ]}}}
     daemon = tmp_path / "agy-daemon"
@@ -99,14 +105,34 @@ def test_agy_quotas_group_models_by_family_from_the_live_hub(tmp_path, monkeypat
     time.sleep(0.01)
     (daemon / "ls_live.json").write_text(json.dumps({"httpPort": api.port, "csrfToken": "tok"}))
     snaps = quota_push.discover_agy_quotas(timeout=2)
-    assert [(s["bucket"], round(s["used_pct"], 2), s["resets_at"], s["window_label"]) for s in snaps] == [
-        ("claude", 100.0, "2026-12-23T11:10:48Z", "rolling"), ("gemini", 75.0, "2026-12-28T06:00:00Z", "rolling")]
+    assert [(s["bucket"], round(s["used_pct"], 2), s["resets_at"], s["window_label"], s["account"]) for s in snaps] == [
+        ("claude", 100.0, claude_reset, "5h", "someone@example.invalid"),
+        ("gemini", 75.0, orchestrator_reset, "5d", "someone@example.invalid")]
     assert snaps[1]["raw_json"]["plan_name"] == "Ultra" and snaps[1]["raw_json"]["models"] == ["Gemini Neon (High)", "Orchestrator (Neon)"]
     path, body, headers = api.calls[0]
     assert path == quota_push.AGY_STATUS and body == {} and headers["X-Codeium-Csrf-Token"] == "tok"
     (daemon / "ls_live.json").unlink()
     with pytest.raises(OSError):
         quota_push.discover_agy_quotas(timeout=0.3)  # .. only a dead hub's file left: the failure, not an empty answer
+
+
+def test_agy_window_is_5d_beyond_a_day_to_reset_else_5h_and_needs_a_reset_time(tmp_path, api):
+    assert quota_push._agy_window(_in(hours=24, minutes=1)) == "5d"
+    assert quota_push._agy_window(_in(hours=23, minutes=59)) == "5h"
+    assert quota_push._agy_window(_in(minutes=-5)) == "5h"
+    assert quota_push._agy_window((datetime.now(timezone.utc) + timedelta(days=2)).replace(tzinfo=None).isoformat()) == "5d"
+    for missing in (None, ""):
+        with pytest.raises(ValueError, match="without resetTime"):
+            quota_push._agy_window(missing)
+    with pytest.raises(ValueError):
+        quota_push._agy_window("next week")
+    api.state.answer = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+        {"label": "Gemini Neon (High)", "quotaInfo": {"remainingFraction": 0.5}}]}}}
+    daemon = tmp_path / "agy-daemon"
+    daemon.mkdir()
+    (daemon / "ls.json").write_text(json.dumps({"httpPort": api.port, "csrfToken": "tok"}))
+    with pytest.raises(ValueError, match="without resetTime"):
+        quota_push.discover_agy_quotas(timeout=2)  # .. no guessed window label
 # endregion
 
 
@@ -223,7 +249,7 @@ def test_live_ingest_carries_the_session_total_without_counting_twice(tmp_path, 
     monkeypatch.setattr(hook, "api_call", lambda base, method, path, body, timeout: api.calls.append((path, body, {})) or {})
     transcript = tmp_path / "t.jsonl"
     rec = lambda n, out: {"type": "PLANNER_RESPONSE", "step_index": n, "model": "gemini-pro", "input_tokens": 10,
-                          "output_tokens": out, "content": f"step {n}"}
+                          "output_tokens": out, "content": f"step {n}", "created_at": f"2026-12-22T10:{n * 10:02d}:00Z"}
     transcript.write_text(json.dumps(rec(1, 1)) + "\n" + json.dumps(rec(2, 2)) + "\n")
     hook.send(api.url, "agy", "sess", transcript, False)
     transcript.write_text(transcript.read_text() + json.dumps(rec(3, 4)) + "\n")
@@ -231,9 +257,33 @@ def test_live_ingest_carries_the_session_total_without_counting_twice(tmp_path, 
     hook.send(api.url, "agy", "sess", transcript, False, deadline=0)  # .. a replay from the top
     bodies = [b for p, b, _ in api.calls if p == "/sessions/live-ingest"]
     assert [b["usage"]["output_tokens"] for b in bodies] == [3, 7, 7]
+    assert [{k: v["output_tokens"] for k, v in b["usage"]["buckets"].items()} for b in bodies] == [
+        {"2026-12-22T10:00Z": 1, "2026-12-22T10:15Z": 2},
+        {"2026-12-22T10:00Z": 1, "2026-12-22T10:15Z": 2, "2026-12-22T10:30Z": 4},
+        {"2026-12-22T10:00Z": 1, "2026-12-22T10:15Z": 2, "2026-12-22T10:30Z": 4}]
     assert bodies[-1]["usage"]["by_model"]["gemini-pro"]["input_tokens"] == 30 and "rate_limits" not in bodies[-1]
     state = json.loads((tmp_path / "state" / "state.json").read_text())
     assert state[str(transcript)]["usage"]["output_tokens"] == 7
+
+
+def test_usage_buckets_floor_turn_timestamps_to_15_minutes_utc_and_skip_turns_without_one():
+    def rec(mid, ts, out):
+        return {"type": "assistant", "uuid": f"{mid}-{out}", **({"timestamp": ts} if ts else {}),
+                "message": {"id": mid, "model": "claude-opus-5-5", "content": [{"type": "text", "text": "x"}],
+                            "usage": {"input_tokens": 1, "output_tokens": out, "cache_read_input_tokens": 2,
+                                      "cache_creation_input_tokens": 3}}}
+    lines = [rec("m1", "2026-12-22T10:14:59.900Z", 10), rec("m1", "2026-12-22T10:15:01Z", 10),  # .. one response, two blocks
+             rec("m2", "2026-12-22T10:29:00+00:00", 20), rec("m3", "2026-12-22T02:45:00-08:00", 40), rec("m4", None, 80)]
+    _, hints = hook.parse_turns("cc", "s", _records(lines))
+    usage = hints["usage"]
+    assert usage["output_tokens"] == 150 and usage["by_model"]["claude-opus-5-5"]["input_tokens"] == 4
+    row = lambda out: {"input_tokens": 1, "output_tokens": out, "cache_read_tokens": 2, "cache_write_tokens": 3}
+    assert usage["buckets"] == {key: {**row(out), "by_model": {"claude-opus-5-5": row(out)}} for key, out in (
+        ("2026-12-22T10:00Z", 10), ("2026-12-22T10:15Z", 20), ("2026-12-22T10:45Z", 40))}  # .. m4 is in the totals only
+    before = json.dumps(usage, sort_keys=True)
+    twice = hook.merge_usage(usage, usage)
+    assert json.dumps(usage, sort_keys=True) == before  # .. the total merged into is not changed
+    assert twice["output_tokens"] == 300 and twice["buckets"]["2026-12-22T10:45Z"]["by_model"]["claude-opus-5-5"]["output_tokens"] == 80
 
 
 def test_cx_hook_pushes_transcript_rate_limits(tmp_path, monkeypatch, api):

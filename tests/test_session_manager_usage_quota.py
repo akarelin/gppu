@@ -124,6 +124,57 @@ def test_burn_rate_uses_the_same_window_over_15_to_60_minutes():
     assert slow["burn_rate_pct_per_hr"] == 2.0 and slow["exhausts_before_reset"] is True
 
 
+def test_floor_eta_projects_when_floor_pct_remains_and_is_zero_once_there():
+    reset = NOW + timedelta(hours=2)
+    history = [(NOW - timedelta(minutes=30), 30, reset), (NOW, 40, reset)]
+    burn = m.quota_burn(history, used_pct=40, resets_at=reset, captured_at=NOW, now=NOW, floor_pct=5)
+    assert burn["burn_rate_pct_per_hr"] == 20.0 and burn["projected_floor_pct"] == 5
+    assert burn["eta_floor_minutes"] == 165.0 and burn["floor_before_reset"] is False  # .. 55 points at 20 an hour
+    assert datetime.fromisoformat(burn["projected_floor_at"]) == NOW + timedelta(minutes=165)
+    assert burn["projected_exhaustion_at"] == (NOW + timedelta(hours=3)).isoformat() and burn["exhausts_before_reset"] is False
+    later = NOW + timedelta(hours=5)
+    soon = m.quota_burn([(NOW - timedelta(minutes=30), 30, later), (NOW, 40, later)], used_pct=40, resets_at=later,
+                        captured_at=NOW, now=NOW, floor_pct=20)
+    assert soon["eta_floor_minutes"] == 120.0 and soon["floor_before_reset"] is True
+    there = m.quota_burn([(NOW - timedelta(minutes=30), 90, reset), (NOW, 96, reset)], used_pct=96, resets_at=reset,
+                         captured_at=NOW, now=NOW)
+    assert there["eta_floor_minutes"] == 0.0 and there["projected_floor_at"] == NOW.isoformat() and there["floor_before_reset"] is True
+    flat = m.quota_burn([(NOW - timedelta(minutes=30), 40, reset), (NOW, 40, reset)], used_pct=40, resets_at=reset,
+                        captured_at=NOW, now=NOW)
+    assert flat["burn_rate_pct_per_hr"] == 0.0 and flat["eta_floor_minutes"] is None and flat["projected_floor_at"] is None
+    assert flat["floor_before_reset"] is None and flat["projected_floor_pct"] == m.FLOOR_PCT
+    with pytest.raises(ValueError, match="floor_pct"):
+        m.list_quotas(FakeConnection(), floor_pct=100)
+
+
+def test_quotas_of_two_accounts_keep_their_own_rows_history_and_dedupe():
+    con = FakeConnection()
+    snap = m.normalize_quota_snapshot({"provider": "google", "bucket": "gemini", "window_label": "5d", "used_pct": 10,
+                                       "account": "one@example.invalid", "host": "a"})
+    m.insert_quota_snapshots(con, [snap])
+    sql, params = con.calls[0]
+    assert "coalesce(q.account, '') = coalesce(%s, '')" in sql and params[14] == "one@example.invalid"
+    reset = NOW + timedelta(days=5)
+    row = lambda account, used, history: {
+        "provider": "google", "harness": "agy", "bucket": "gemini", "window_label": "5d", "used_pct": used,
+        "remaining_pct": 100.0 - used, "resets_at": reset, "host": "a", "account": account, "raw_json": {},
+        "captured_at": NOW, "history": history}
+    rows = [row("one@example.invalid", 50.0, [[(NOW - timedelta(minutes=30)).isoformat(), 40.0, reset.isoformat()]]),
+            row("two@example.invalid", 80.0, []), row(None, 20.0, [])]
+    con = FakeConnection(rows)
+    out = m.list_quotas(con, now=NOW, floor_pct=10)
+    sql = con.calls[0][0]
+    assert "DISTINCT ON (provider, bucket, window_label, coalesce(account, ''))" in sql
+    assert "coalesce(q.account, '') = coalesce(l.account, '')" in sql
+    assert [(i["account"], i["burn_rate_pct_per_hr"], i["projected_floor_pct"]) for i in out["items"]] == [
+        ("one@example.invalid", 20.0, 10), ("two@example.invalid", None, 10), (None, None, 10)]
+    assert out["floor_pct"] == 10 and out["items"][0]["eta_floor_minutes"] == 120.0
+    assert out["providers"] == {"google": out["accounts"]["google:two@example.invalid"]}
+    assert {k: v["min_remaining_pct"] for k, v in out["accounts"].items()} == {
+        "google:one@example.invalid": 50.0, "google:two@example.invalid": 20.0, "google:": 80.0}
+    assert out["accounts"]["google:one@example.invalid"]["projected_floor_at"] == (NOW + timedelta(hours=2)).isoformat()
+
+
 def test_list_quotas_reports_each_quota_and_the_tightest_per_provider():
     reset = NOW + timedelta(days=5)
     rows = [{"provider": "anthropic", "harness": "cc", "bucket": "five_hour", "window_label": "5h", "used_pct": 40.0,
@@ -183,6 +234,28 @@ def test_usage_report_groups_shares_top_sessions_and_spend():
         m.usage_report(FakeConnection(), window="2h", pricing=PRICING)
 
 
+def test_usage_report_counts_only_buckets_inside_the_window():
+    five_days = {**_usage("claude-opus-5-5", 5_000_000, 0), "buckets": {
+        "2026-12-17T12:00Z": _usage("claude-opus-5-5", 4_000_000, 0),
+        "2026-12-22T11:00Z": _usage("claude-opus-5-5", 600_000, 0),
+        "2026-12-22T11:45Z": _usage("claude-opus-5-5", 400_000, 0)}}
+    old_only = {**_usage("gemini-pro", 1_000_000, 0), "buckets": {"2026-12-21T09:15Z": _usage("gemini-pro", 1_000_000, 0)}}
+    rows = [_session("five", "a", "cc", five_days), _session("old", "b", "agy", json.dumps(old_only)),
+            _session("legacy", "c", "agy", _usage("gemini-pro", 2_000_000, 0))]
+
+    def report(window):
+        r = m.usage_report(FakeConnection(rows), window=window, group_by="session", pricing=PRICING, now=NOW)
+        return ([(s["id"], s["input_tokens"], s["estimated_cost_usd"]) for s in r["top_sessions"]], r["totals"]["sessions"],
+                r["totals"]["input_tokens"], r["bucketed_sessions"], r["legacy_sessions"])
+
+    assert report("15m") == ([("five", 400_000, 4.0), ("legacy", 2_000_000, 2.5)], 2, 2_400_000, 1, 1)
+    assert report("1h") == ([("five", 1_000_000, 10.0), ("legacy", 2_000_000, 2.5)], 2, 3_000_000, 1, 1)
+    assert report("7d") == ([("five", 5_000_000, 50.0), ("legacy", 2_000_000, 2.5), ("old", 1_000_000, 1.25)], 3, 8_000_000, 2, 1)
+    assert m.window_usage(five_days["buckets"], NOW + timedelta(hours=1)) == {}
+    with pytest.raises(ValueError, match="invalid usage bucket"):
+        m.window_usage({"lunchtime": {}}, NOW)
+
+
 def test_routes_validate_store_dedupe_and_serve(tmp_path):
     con = FakeConnection()
     app = FastAPI()
@@ -200,6 +273,8 @@ def test_routes_validate_store_dedupe_and_serve(tmp_path):
         assert con.calls[2][1][-1] == m.QUOTA_DEDUPE_SECONDS and con.calls[3][1] == (m.QUOTA_RETENTION_DAYS,)
         assert tc.post(f"{base}/quotas", json={"snapshots": [snap, snap]}).json() == {"inserted": 2, "deduped": 0}  # .. pruned once an hour
         assert tc.get(f"{base}/quotas").json()["items"] == []
+        assert tc.get(f"{base}/quotas", params={"floor_pct": 12.5}).json()["floor_pct"] == 12.5
+        assert [tc.get(f"{base}/quotas", params={"floor_pct": v}).status_code for v in (-1, 100, "low")] == [422, 422, 422]
         assert tc.get(f"{base}/usage", params={"group_by": "planet"}).status_code == 422
         usage = tc.get(f"{base}/usage", params={"window": "15m", "group_by": "agent"}).json()
         assert usage["window"] == "15m" and "missing.yaml" in usage["pricing_error"] and "litellm_spend" not in usage

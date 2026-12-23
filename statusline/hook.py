@@ -10,7 +10,7 @@ Each event runs independent steps; a failing step is reported (stderr, exit 1) a
   (`statusline clean`).
 - quotas: Antigravity's quotas from its local hub, and Codex `rate_limits` from its transcript, to
   `POST {api}/sessions/manager/quotas` at most once a minute (`statusline/quota_push.py`). Live-ingest bodies carry the
-  session's token `usage` so far and the last `rate_limits`.
+  session's token `usage` so far, with its 15-minute UTC `buckets`, and the last `rate_limits`.
 Stdlib only: hooks fire on every prompt.
 """
 
@@ -23,7 +23,7 @@ import platform
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -200,8 +200,9 @@ def cc_turn(rec: dict) -> dict:
     return {"role": "user"} if rec.get("promptSource") == "sdk" else {"role": "user", "turn": "prompt"}
 
 
-def add_usage(usage: dict[str, Any], model: Any, *counts: Any) -> None:
-    """`counts` (USAGE_KEYS order) added to `usage`'s totals and to its `by_model` row of `model`."""
+def add_usage(usage: dict[str, Any], model: Any, *counts: Any, ts: Any = None) -> None:
+    """`counts` (USAGE_KEYS order) added to `usage`'s totals and to its `by_model` row of `model`, and, when the record has
+    a timestamp, to the same rows of its 15-minute UTC bucket in `usage["buckets"]` (`YYYY-MM-DDTHH:MMZ`)."""
     counts = tuple(max(0, int(c or 0)) for c in counts)
     if not any(counts):
         return
@@ -209,10 +210,18 @@ def add_usage(usage: dict[str, Any], model: Any, *counts: Any) -> None:
     for key, n in zip(USAGE_KEYS, counts):
         row[key] += n
         usage[key] = usage.get(key, 0) + n
+    if t := _parse_ts(ts):  # .. no timestamp: the totals only
+        key = datetime.fromtimestamp(t - t % 900, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        add_usage(usage.setdefault("buckets", {}).setdefault(key, {}), model, *counts)
 
 
 def merge_usage(total: dict[str, Any], more: dict[str, Any]) -> dict[str, Any]:
+    """`more` added to `total` in a new dict; `total` is left as it was."""
     out = {**total, "by_model": {m: dict(r) for m, r in (total.get("by_model") or {}).items()}}
+    if total.get("buckets") or more.get("buckets"):
+        out["buckets"] = {k: merge_usage(b, {}) for k, b in (total.get("buckets") or {}).items()}
+        for key, bucket in (more.get("buckets") or {}).items():
+            out["buckets"][key] = merge_usage(out["buckets"].get(key) or {}, bucket)
     for model, row in (more.get("by_model") or {}).items():
         add_usage(out, model, *(row.get(k) for k in USAGE_KEYS))
     return out if out["by_model"] else {}
@@ -245,7 +254,7 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
             if (m := AGY_CWD_RE.search(text)) and m.group(1).strip():
                 cwd = m.group(1).strip()
         elif harness == "agy" and rtype.upper() == "PLANNER_RESPONSE":
-            add_usage(usage, rec.get("model"), *(rec.get(k) for k in USAGE_KEYS))
+            add_usage(usage, rec.get("model"), *(rec.get(k) for k in USAGE_KEYS), ts=ts)
         elif harness == "cc":
             if rec.get("cwd"):
                 cwd = str(rec["cwd"])
@@ -258,7 +267,7 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
             if rtype == "assistant" and isinstance(u := msg.get("usage"), dict) and not repeat:
                 cursor["cc_message"] = msg.get("id")
                 add_usage(usage, msg.get("model"), u.get("input_tokens"), u.get("output_tokens"),
-                          u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"))
+                          u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"), ts=ts)
         elif harness == "cx":
             payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
             if rtype in ("session_meta", "turn_context") and payload.get("model"):
@@ -276,7 +285,7 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                     cursor["cx_total"] = now
                     # .. OpenAI's input_tokens include the cached ones; here input is the uncached part, as Anthropic counts it
                     add_usage(usage, cursor.get("cx_model"), d["input_tokens"] - d["cached_input_tokens"], d["output_tokens"],
-                              d["cached_input_tokens"], 0)
+                              d["cached_input_tokens"], 0, ts=ts)
             if rtype == "session_meta" and payload.get("cwd"):
                 cwd = str(payload["cwd"])
             elif rtype == "response_item" and payload.get("type") in (None, "message"):

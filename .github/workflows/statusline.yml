@@ -123,7 +123,7 @@ jobs:
         if: matrix.os == 'windows'
         run: |
           Remove-Item -Recurse -Force .build-venv, dist, build -ErrorAction SilentlyContinue
-          python -m venv .build-venv
+          & "$env:pythonLocation\python.exe" -m venv .build-venv
           .build-venv\Scripts\pip install pyinstaller jinja2 pyyaml tzdata
           .build-venv\Scripts\pip install --no-deps -e .
           $env:STATUSLINE_MODE = "onefile"
