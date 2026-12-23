@@ -70,7 +70,7 @@ jobs:
             artifact: statusline-macos-arm64
             ext: ''
           - os: windows
-            runner: windows-latest
+            runner: [self-hosted, Windows]
             artifact: statusline-windows-amd64.exe
             ext: '.exe'
     name: build (${{ matrix.os }})
@@ -122,6 +122,7 @@ jobs:
       - name: Build binary (Windows)
         if: matrix.os == 'windows'
         run: |
+          Remove-Item -Recurse -Force .build-venv, dist, build -ErrorAction SilentlyContinue
           python -m venv .build-venv
           .build-venv\Scripts\pip install pyinstaller jinja2 pyyaml tzdata
           .build-venv\Scripts\pip install --no-deps -e .
@@ -132,6 +133,12 @@ jobs:
           '{"session_id":"ci-smoke","cwd":"."}' | .\dist\${{ matrix.artifact }} --agy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .\dist\${{ matrix.artifact }} --codex-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\${{ matrix.artifact }} hook --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\${{ matrix.artifact }} task --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\${{ matrix.artifact }} clean --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v7
