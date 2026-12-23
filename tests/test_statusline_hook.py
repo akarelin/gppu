@@ -1,0 +1,218 @@
+"""`statusline hook`: export, task context and task_state.json sync, SessionEnd cleanup, against a local stand-in for d26."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from statusline import clean, hook, ld_task
+
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+UID = "11111111-2222-4333-8444-555555555555"
+SID = "20010101-0000-8000-8000-000000000001"
+
+
+@pytest.fixture
+def ld():
+    """A d26 stand-in: `routes[(method, path prefix)]` answers an object, `(status, object)`, or a callable of the body."""
+    calls: list[tuple[str, str, object]] = []
+    routes: dict[tuple[str, str], object] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _serve(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(size) if size else b""
+            body = json.loads(raw) if raw.strip() else None
+            path = self.path.removeprefix("/ld/v1")
+            calls.append((self.command, path, body))
+            match = max((k for k in routes if k[0] == self.command and path.startswith(k[1])), key=lambda k: len(k[1]), default=None)
+            answer = routes[match] if match else (404, {"detail": "not found"})
+            answer = answer(body) if callable(answer) else answer
+            status, obj = answer if isinstance(answer, tuple) else (200, answer)
+            data = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_PATCH = do_PUT = _serve
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/ld/v1", calls=calls, routes=routes)
+    server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    for key in ("LD_API", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(ld_task, "glob", lambda _key: None)
+
+
+def _d26(ld, *, files=None, ingest_status=200):
+    ld.routes[("GET", "/agents")] = {"items": []}
+    ld.routes[("POST", "/sessions/live-ingest")] = lambda body: (ingest_status, {"detail": "down"}) if body["messages"] else {"session_id": SID}
+    ld.routes[("GET", f"/pm/sessions/{SID}/files")] = files or {"work_items": [], "current_work_id": None}
+    ld.routes[("GET", "/pm/work")] = {"items": [
+        {"id": "e1", "type": "epic", "path": "Platform", "status": "active"},
+        {"id": "t9", "type": "task", "path": "Platform > Open thing", "status": "active", "work_state": "planned"},
+    ]}
+
+
+def _cc_transcript(home: Path, lines: list[dict]) -> Path:
+    path = home / ".claude" / "projects" / "-work" / f"{UID}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    return path
+
+
+def _prompt(text: str, n: int = 1) -> dict:
+    return {"type": "user", "uuid": f"u{n}", "timestamp": "2026-12-22T10:00:00Z", "cwd": "/work",
+            "message": {"role": "user", "content": text}}
+
+
+def _answer(text: str, n: int = 2) -> dict:
+    return {"type": "assistant", "uuid": f"a{n}", "timestamp": "2026-12-22T10:00:05Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+def _run(monkeypatch, capsys, payload: dict, *argv: str) -> tuple[int, dict, str]:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    code = 0
+    try:
+        hook.main(list(argv))
+    except SystemExit as exc:
+        code = exc.code
+    out, err = capsys.readouterr()
+    return code, json.loads(out) if out.strip() else {}, err
+
+
+def _state(tmp_path: Path, name: str = "task_state.json") -> dict:
+    return json.loads((tmp_path / "state" / name).read_text(encoding="utf-8"))
+
+
+def test_prompt_exports_new_turns_injects_unbound_context_and_syncs_state(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    transcript = _cc_transcript(tmp_path, [_prompt("Fix the flaky export of sessions"), _answer("On it.")])
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": UID, "transcript_path": str(transcript), "cwd": "/work"}
+
+    code, out, err = _run(monkeypatch, capsys, payload, "--api", ld.url)
+
+    assert (code, err) == (0, "")
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert f'session_uid="{UID}"' in text and 'state="unbound"' in text and "[epic] e1  Platform" in text
+    assert "statusline task register --session" in text
+    sent = [b for m, p, b in ld.calls if p == "/sessions/live-ingest" and b["messages"]]
+    assert len(sent) == 1
+    assert [(t["role"], t.get("turn")) for t in sent[0]["messages"]] == [("user", "prompt"), ("assistant", None)]
+    assert sent[0]["harness"] == "cc" and sent[0]["status"] == "active" and sent[0]["cwd"] == "/work"
+    assert _state(tmp_path, "state.json")[os.path.normcase(str(transcript))]["bytes"] == transcript.stat().st_size
+    entry = _state(tmp_path)["sessions"][UID]
+    assert entry["session_id"] == SID and entry["harness"] == "cc" and entry["current_work"] is None
+
+    ld.calls.clear()
+    code, _, _ = _run(monkeypatch, capsys, payload, "--api", ld.url)
+    assert code == 0
+    assert not [c for c in ld.calls if c[1] == "/sessions/live-ingest"]  # .. nothing new: no export, no second stub
+
+
+def test_session_start_binds_current_work_the_status_line_renders(tmp_path, monkeypatch, capsys, ld):
+    work = {"work_id": "w1", "work_title": "Fix UI", "work_path": "Project Alpha > Tracker > Fix UI",
+            "work_state": "active", "work_kind": "problem", "link_status": "active", "assignee": "dev"}
+    _d26(ld, files={"work_items": [work], "current_work_id": "w1", "current_work_updated_at": "2026-12-22T10:00:00Z"})
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    payload = {"hook_event_name": "SessionStart", "session_id": UID, "source": "startup",
+               "transcript_path": str(tmp_path / ".claude" / "projects" / "-w" / f"{UID}.jsonl")}
+
+    code, out, _ = _run(monkeypatch, capsys, payload, "--api", ld.url)
+
+    assert code == 0
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert 'state="bound"' in text and "Project Alpha > Tracker > Fix UI (id=w1, work_state=active)" in text
+    entry = _state(tmp_path)["sessions"][UID]
+    assert entry["active_work_id"] == "w1" and entry["current_work"]["kind"] == "problem"
+    assert ld_task.ld_task_stats(UID) == {"epic": "Project Alpha", "kind": "problem", "kind_icon": "🐛", "extra": 0}
+
+
+def test_agy_first_invocation_injects_steps_and_later_invocations_do_not(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    first = {"hookEventName": "PreInvocation", "conversationId": UID, "invocationNum": 0, "transcriptPath": ""}
+    code, out, _ = _run(monkeypatch, capsys, first, "--api", ld.url)
+    assert code == 0 and "<ld-task-context" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    code, out, _ = _run(monkeypatch, capsys, {**first, "invocationNum": 3}, "--api", ld.url)
+    assert (code, out) == (0, {})
+
+
+def test_export_failure_is_reported_after_context_runs(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld, ingest_status=500)
+    transcript = _cc_transcript(tmp_path, [_prompt("Something to export"), _answer("ok")])
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": UID, "transcript_path": str(transcript)}
+    code, out, err = _run(monkeypatch, capsys, payload, "--api", ld.url)
+    assert code == 1 and "export: HTTP 500 POST" in err and "context" not in err
+    assert "<ld-task-context" in out["hookSpecificOutput"]["additionalContext"]
+    assert not (tmp_path / "state" / "state.json").exists()  # .. the mark stays, so the next event sends these lines
+
+
+def test_session_end_completes_and_archives_a_transcript_nobody_typed_in(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    archive = tmp_path / "archive"
+    monkeypatch.setattr(clean, "config", lambda: {"home": tmp_path, "roots": {"cc": [".claude/projects"], "cx": [], "agy": []},
+                                                  "archive": archive, "keep_hours": 24.0})
+    empty = _cc_transcript(tmp_path, [
+        {"type": "user", "uuid": "u1", "timestamp": "2026-12-22T10:00:00Z", "isMeta": True,
+         "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}},
+        {"type": "user", "uuid": "u2", "timestamp": "2026-12-22T10:00:01Z",
+         "message": {"role": "user", "content": "<command-name>/login</command-name>"}},
+    ])
+    (empty.with_suffix("") / "tool-results").mkdir(parents=True)
+    (empty.with_suffix("") / "tool-results" / "r.txt").write_text("x")
+    payload = {"hook_event_name": "SessionEnd", "session_id": UID, "transcript_path": str(empty)}
+
+    code, _, err = _run(monkeypatch, capsys, payload, "--api", ld.url, "--clean-empty")
+
+    assert (code, err) == (0, "")
+    assert [b["status"] for m, p, b in ld.calls if p == "/sessions/live-ingest"][-1] == "completed"
+    assert not empty.exists() and not empty.with_suffix("").exists()
+    moved = archive / ".claude" / "projects" / "-work"
+    assert (moved / empty.name).is_file() and (moved / UID / "tool-results" / "r.txt").read_text() == "x"
+
+
+def test_session_end_keeps_a_transcript_a_person_typed_in(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    monkeypatch.setattr(clean, "config", lambda: pytest.fail("a human transcript needs no archive configuration"))
+    transcript = _cc_transcript(tmp_path, [_prompt("Please refactor the exporter"), _answer("Done")])
+    payload = {"hook_event_name": "SessionEnd", "session_id": UID, "transcript_path": str(transcript)}
+    code, _, _ = _run(monkeypatch, capsys, payload, "--api", ld.url, "--clean-empty")
+    assert code == 0 and transcript.is_file()
+
+
+def test_hook_dispatch_imports_no_heavy_modules(tmp_path):
+    script = (
+        "import io, json, sys\n"
+        "sys.argv = ['statusline', 'hook', '--api', 'http://127.0.0.1:1']\n"
+        "sys.stdin = io.StringIO(json.dumps({'hook_event_name': 'Stop', 'session_id': 'sess-1', 'transcript_path': ''}))\n"
+        "from statusline.__main__ import _dispatch\n"
+        "try:\n    _dispatch()\nexcept SystemExit:\n    pass\n"
+        "print(json.dumps(sorted(m for m in ('gppu', 'jinja2', 'yaml', 'httpx') if m in sys.modules)), file=sys.stderr)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": REPO_ROOT, "LD_TASK_STATE_DIR": str(tmp_path), "STATUSLINE_CACHE_DIR": str(tmp_path)}
+    r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=30)
+    assert json.loads(r.stderr.strip().splitlines()[-1]) == []

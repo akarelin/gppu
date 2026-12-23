@@ -1,0 +1,818 @@
+"""`statusline hook`: the one hook of Claude Code, Codex and Antigravity events.
+
+Each event runs independent steps; a failing step is reported (stderr, exit 1) after the others ran:
+- export: the transcript's complete lines past the byte last sent, parsed into turns, to `POST {api}/sessions/live-ingest`,
+  offsets kept in `state.json` beside `task_state.json` (the `export_session.py` contract); with `--lake` and `--root`
+  the log is also copied into the Lake where the Lake's save says.
+- context: at SessionStart, UserPromptSubmit and Antigravity's first PreInvocation, `task_state.json` synced with d26 and
+  `<ld-task-context>` injected, with `<ld-agent-identity>` for a persistent agent's session.
+- clean: at SessionEnd with `--clean-empty`, after its export, a transcript nobody typed in is moved to the archive
+  (`statusline clean`).
+Stdlib only: hooks fire on every prompt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+from uuid import UUID, uuid5
+
+from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _is_open_task, _parse_ts, _state_file
+from statusline.task import (
+    UUID_RE, _strings, agents, api_call, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
+    work_summary, write_json,
+)
+
+EVENTS = ("SessionStart", "UserPromptSubmit", "PreInvocation", "PostInvocation", "PreCompact", "PostToolUse", "Stop",
+          "StopFailure", "SubagentStop", "SessionEnd")
+ENDS = ("SessionEnd", "SubagentStop")  # .. after these the session, or the subagent run, is completed
+CONTEXT_EVENTS = ("SessionStart", "UserPromptSubmit", "PreInvocation")
+SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+BUFFER_SIZE = 65536
+API_TIMEOUT = 25  # .. seconds the API may take with a part, inside the hook's 30
+DEADLINE = 1  # .. no part is begun after this many seconds; what is left goes with the next event
+CHUNK = 200  # .. turns per live-ingest call
+CONTEXT_TIMEOUT = 6.0
+CATALOG_TTL = 300.0
+TASK_REFRESH = 45.0
+MAX_ASSIGNED_SHOWN = 25
+FLAG_STATUS_MASK = 28  # .. DELETED (4) | HIDDEN/new (8) | ARCHIVED (16)
+CODEX_NAMESPACE = UUID("4936da84-fd80-59f2-90ef-1d5b9672ceb6")
+CODEX_INSTRUCTIONS = "# AGENTS.md instructions"
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+AGY_SUBAGENT_RE = re.compile(
+    r'You are running as a subagent,\s*invoked by a caller agent\s*\([^)]*?\bid:\s*"([0-9a-f-]{36})"', re.IGNORECASE)
+AGY_CWD_RE = re.compile(r"^Command Working Directory:\s*(.+)$", re.MULTILINE)
+# .. Teammate messages and slash-command echoes carry no marker in a Claude Code transcript, only these openings.
+CC_INJECTED = ("Another Claude session sent a message", "<teammate-message", "<command-name>", "<command-message>", "<local-command-")
+NON_CODING_KINDS = frozenset({"pm", "architect", "business", "intake", "ux"})
+NON_CODING_SLUGS = frozenset({"pm", "architect", "business-agent", "ld-intake", "ld-ux", "triage-agent"})
+NON_CODING_ROLES = ("project manager", "architect", "infrastructure manager", "smart home pm", "business operations", "chief of errors")
+TOPIC_STOPWORDS = frozenset("""
+the and for with that this from into onto about over under have has had was were are not but can could should would will
+just now then also only more some all any each other please make add fix update create build check show use get set run try
+let need want like look work task tasks session sessions project projects epic epics file files code support new
+""".split())
+
+
+class HookError(RuntimeError):
+    pass
+
+
+# region - hook input
+def infer_cc_or_cx(transcript: str) -> str:
+    env = os.environ
+    if env.get("CODEX_THREAD_ID") or env.get("CODEX_SANDBOX") or env.get("CODEX_HOME"):
+        return "cx"
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+        return "cc"
+    low = transcript.replace("\\", "/").lower()
+    if "/.codex/" in low:
+        return "cx"
+    if "/.claude/" in low:
+        return "cc"
+    if transcript and Path(transcript).is_file():
+        return head(Path(transcript))[0] or "cc"
+    return "cc"
+
+
+def parse_input(hook: dict[str, Any]) -> dict[str, Any]:
+    """`agy`, `harness`, `event`, `uid`, `cwd`, `transcript` of a hook payload (Antigravity's camelCase or the snake_case of the others)."""
+    if "conversationId" in hook or "hookEventName" in hook or "transcriptPath" in hook:
+        return {
+            "agy": True,
+            "harness": "agy",
+            "event": str(hook.get("hookEventName") or "").strip(),
+            "uid": str(hook.get("conversationId") or "").strip(),
+            "cwd": str(hook.get("cwd") or (hook.get("workspacePaths") or [""])[0] or "").strip() or None,
+            "transcript": str(hook.get("transcriptPath") or "").strip(),
+        }
+    transcript = str(hook.get("transcript_path") or "").strip()
+    return {
+        "agy": False,
+        "harness": infer_cc_or_cx(transcript),
+        "event": str(hook.get("hook_event_name") or "").strip(),
+        "uid": str(hook.get("session_id") or "").strip(),
+        "cwd": str(hook.get("cwd") or "").strip() or None,
+        "transcript": transcript,
+    }
+# endregion
+
+
+# region - transcript: head, turns
+def head(path: Path) -> tuple[str | None, datetime | None, bytes]:
+    """The harness and the session's start from the log's first lines, and those lines, which the Lake reads to place the log.
+
+    Codex writes session_meta and event_msg envelopes, Claude Code uuid-linked records, Antigravity step_index records;
+    None for what they do not tell yet."""
+    harness = start = None
+    first = b""
+    with path.open("rb") as f:
+        for line in f:
+            if harness and start or not line.endswith(b"\n"):
+                break
+            first += line
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if not harness:
+                rtype = str(record.get("type") or "")
+                if rtype in ("session_meta", "event_msg", "response_item"):
+                    harness = "cx"
+                elif record.get("uuid") or record.get("parentUuid"):
+                    harness = "cc"
+                elif "step_index" in record or rtype.upper() in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE"):
+                    harness = "agy"
+            ts = record.get("timestamp") or record.get("created_at") or record.get("ts")
+            if not start and ts:
+                start = datetime.fromisoformat(str(ts)).astimezone()
+    return harness, start, first
+
+
+def extract_text(obj: Any) -> str:
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                if str(item.get("type") or "").lower() in ("text", "input_text", "output_text") and item.get("text"):
+                    out.append(str(item["text"]))
+                elif isinstance(item.get("content"), str):
+                    out.append(item["content"])
+        return "\n".join(out).strip()
+    if isinstance(obj, dict):
+        for key in ("text", "content", "message"):
+            if key in obj and (text := extract_text(obj[key])):
+                return text
+    return ""
+
+
+def is_codex_preamble(text: str) -> bool:
+    return text.lstrip().startswith(CODEX_INSTRUCTIONS)
+
+
+def codex_uid(session_id: str, rec: dict, line_no: int) -> str:
+    pos = rec.get("ordinal") if rec.get("ordinal") is not None else line_no
+    return str(uuid5(CODEX_NAMESPACE, f"{session_id}/{pos}"))
+
+
+def cc_queued(rec: dict) -> dict:
+    """A prompt a person typed while the session worked is stored as an attachment; returned as the user record it is."""
+    att = rec.get("attachment")
+    if rec.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" and (att.get("origin") or {}).get("kind") == "human":
+        return {**rec, "type": "user", "origin": att["origin"], "message": {"role": "user", "content": att.get("prompt")}}
+    return rec
+
+
+def cc_turn(rec: dict) -> dict:
+    """Role of a Claude Code record: its transcript files tool results, skill bodies, summaries and notifications under `user` too."""
+    role = str(rec.get("type") or "").lower()
+    if role != "user":
+        return {"role": role}
+    msg = rec.get("message") or {}
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return {"role": "tool_result"}
+    origin = rec.get("origin")
+    origin_kind = origin.get("kind") if isinstance(origin, dict) else None
+    text = extract_text(content).lstrip()
+    if rec.get("isMeta") or rec.get("isCompactSummary") or origin_kind not in (None, "human") or (origin_kind is None and text.startswith(CC_INJECTED)):
+        return {"role": "system"}
+    # .. A prompt sent by a script (`claude -p`) is a user turn nobody typed.
+    return {"role": "user"} if rec.get("promptSource") == "sdk" else {"role": "user", "turn": "prompt"}
+
+
+def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, int]], *, cx_has_resp_user: bool = False,
+                cx_has_resp_asst: bool = False) -> tuple[list[tuple[dict, int, int]], dict]:
+    """`(turns, hints)` of `(record, end_byte, line_no)` records, without duplicating Codex envelopes."""
+    cwd = title = last_ts = parent_uid = None
+    subagent = False
+    has_user, has_asst = cx_has_resp_user, cx_has_resp_asst
+    asst_ids: set[str] = set()
+    asst_texts: set[str] = set()
+    for rec, _, _ in records:
+        ts = rec.get("timestamp") or rec.get("ts") or rec.get("created_at")
+        if isinstance(ts, str) and ts.strip():
+            last_ts = ts.strip()
+        rtype = str(rec.get("type") or "")
+        if harness == "agy" and rtype.upper() == "SYSTEM_MESSAGE":
+            text = extract_text(rec.get("content") or "")
+            if m := AGY_SUBAGENT_RE.search(text):
+                subagent, parent_uid = True, m.group(1).lower()
+            if (m := AGY_CWD_RE.search(text)) and m.group(1).strip():
+                cwd = m.group(1).strip()
+        elif harness == "cc":
+            if rec.get("cwd"):
+                cwd = str(rec["cwd"])
+            if rtype.lower() in ("custom-title", "ai-title", "agent-name"):
+                value = rec.get("customTitle") or rec.get("aiTitle") or rec.get("agentName")
+                if value and str(value).strip():
+                    title = str(value).strip()
+        elif harness == "cx":
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            if rtype == "session_meta" and payload.get("cwd"):
+                cwd = str(payload["cwd"])
+            elif rtype == "response_item" and payload.get("type") in (None, "message"):
+                role = str(payload.get("role") or "").lower()
+                if role == "user":
+                    has_user = True
+                elif role == "assistant":
+                    has_asst = True
+                    if payload.get("id"):
+                        asst_ids.add(str(payload["id"]))
+                    if text := extract_text(payload.get("content")):
+                        asst_texts.add(text[:200])
+
+    turns: list[tuple[dict, int, int]] = []
+
+    def add(turn: dict, text: str, ts: Any, end: int, line_no: int, uid: str) -> None:
+        turns.append(({**turn, "content": text[:12000], "ts": ts, "line_no": line_no, "uid": uid}, end, line_no))
+
+    for rec, end, line_no in records:
+        ts = rec.get("timestamp") or rec.get("ts") or rec.get("created_at")
+        if harness == "agy":
+            rtype = str(rec.get("type") or "").upper()
+            step = rec.get("step_index")
+            uid = str(rec.get("id") or (f"agy:step:{step}" if step is not None else f"agy:{line_no}"))
+            if rtype == "USER_INPUT":
+                text = extract_text(rec.get("content") or rec.get("parts") or rec.get("message") or "")
+                m = USER_REQ_RE.search(text)
+                text = m.group(1).strip() if m else re.sub(r"</?USER_REQUEST>", "", text, flags=re.IGNORECASE).strip()
+                if text:
+                    add({"role": "user"}, text, ts, end, line_no, uid)
+            elif rtype == "PLANNER_RESPONSE":
+                if text := extract_text(rec.get("content") or rec.get("response") or rec.get("parts") or rec.get("text") or ""):
+                    add({"role": "assistant"}, text, ts, end, line_no, uid)
+        elif harness == "cc":
+            rec = cc_queued(rec)
+            if str(rec.get("type") or "").lower() in ("user", "assistant"):
+                msg = rec.get("message") or {}
+                if text := extract_text(msg.get("content") if isinstance(msg, dict) else msg):
+                    add(cc_turn(rec), text, ts, end, line_no, str(rec.get("uuid") or f"cc:{line_no}"))
+        elif harness == "cx":
+            rtype = str(rec.get("type") or "").lower()
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            if rtype == "response_item" and payload.get("type") in (None, "message"):
+                role = str(payload.get("role") or "").lower()
+                text = extract_text(payload.get("content"))
+                if role in ("user", "assistant") and text and not (role == "user" and is_codex_preamble(text)):
+                    add({"role": role}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
+            elif rtype == "event_msg":
+                ptype = str(payload.get("type") or "").lower()
+                if ptype == "user_message" and not has_user and payload.get("message"):
+                    text = extract_text(payload["message"])
+                    if text and not is_codex_preamble(text):
+                        add({"role": "user"}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
+                elif ptype == "agent_message" and not has_asst and payload.get("message"):
+                    if text := extract_text(payload["message"]):
+                        add({"role": "assistant"}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
+                elif ptype == "item_completed":
+                    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+                    itype = str(item.get("type") or "").lower()
+                    item_id = str(item.get("id") or "")
+                    text = extract_text(item.get("content") or item.get("text"))
+                    if itype == "usermessage" and not has_user and text and not is_codex_preamble(text):
+                        add({"role": "user"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no))
+                    elif itype == "agentmessage" and text and not (
+                        (item_id and item_id in asst_ids)
+                        or (has_asst and item_id.startswith("msg_"))
+                        or (has_asst and text[:200] in asst_texts)
+                    ):
+                        add({"role": "assistant"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no))
+    return turns, {"cwd": cwd, "title": title, "last_ts": last_ts, "subagent": subagent, "parent_uid": parent_uid,
+                   "cx_has_resp_user": has_user, "cx_has_resp_asst": has_asst}
+# endregion
+
+
+# region - export
+def copy(source: Path, destination: Path) -> None:
+    """The Lake's copy grown by the log's bytes past its length. A copy longer than the log, which its harness rewrote
+    shorter, is kept beside a new one. The bytes go at their own offset, so hooks copying one session at once agree."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    out = os.open(destination, flags)
+    try:
+        if os.fstat(out).st_size > source.stat().st_size:
+            os.close(out)
+            try:
+                destination.rename(destination.with_name(f"{destination.name}.{datetime.now():%y%m%d-%H%M%S}"))
+            except FileNotFoundError:
+                pass  # .. a hook copying the same session at once kept it already
+            out = os.open(destination, flags)
+        at = os.fstat(out).st_size
+        with open(source, "rb") as src:
+            src.seek(at)
+            os.lseek(out, at, os.SEEK_SET)
+            while chunk := src.read(BUFFER_SIZE):
+                os.write(out, chunk)
+        os.fsync(out)
+    finally:
+        os.close(out)
+
+
+def save(lake: str, root: str, transcript: Path, first: bytes) -> None:
+    """The log saved to the Lake: the Lake reads its first lines and answers where the copy goes below `root`; the copy is
+    grown there and the Lake indexes it."""
+    placed = api_call(lake, "POST", "/?" + urlencode({"name": transcript.name, "copy": ""}), first, timeout=API_TIMEOUT)
+    copy(transcript, Path(os.path.expanduser(root)) / placed["path"])
+    api_call(lake, "POST", "/" + placed["uri"], b"", timeout=API_TIMEOUT)
+
+
+def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool, *, cwd_hint: str | None = None,
+         subagent: bool = False, parent_uid: str | None = None, deadline: float = DEADLINE) -> None:
+    """The transcript's turns appended since the byte last sent, to live-ingest; the byte is kept in `state.json`.
+
+    `deadline` 0 replays from the top (live-ingest deduplicates); a log shorter than the byte, or not ending a line
+    there, was rewritten by its harness and is read again from the top."""
+    state_path = _state_file().parent / "state.json"
+    key = os.path.normcase(str(transcript))
+    prev = load_json(state_path).get(key) or {}
+    restarted = deadline == 0
+    at = 0 if restarted else int(prev.get("bytes") or 0)
+    line_no = 0 if restarted else int(prev.get("lines") or 0)
+    if at > transcript.stat().st_size:
+        at, line_no, restarted = 0, 0, True
+    elif at:
+        with transcript.open("rb") as f:
+            f.seek(at - 1)
+            if f.read(1) != b"\n":
+                at, line_no, restarted = 0, 0, True
+
+    records: list[tuple[dict, int, int]] = []
+    with transcript.open("rb") as f:
+        f.seek(at)
+        for raw in f:
+            if not raw.endswith(b"\n"):
+                break
+            at += len(raw)
+            if not raw.strip():
+                continue
+            line_no += 1
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue  # .. a line the harness broke (a crash mid-write) is not a turn; the lines after it are
+            if isinstance(rec, dict):
+                records.append((rec, at, line_no))
+
+    turns, hints = parse_turns(harness, session_id, records,
+                               cx_has_resp_user=not restarted and bool(prev.get("cx_has_resp_user")),
+                               cx_has_resp_asst=not restarted and bool(prev.get("cx_has_resp_asst")))
+    cwd = hints["cwd"] or cwd_hint or prev.get("cwd")
+    title = hints["title"] or prev.get("title")
+    last_ts = hints["last_ts"] or prev.get("last_ts")
+    subagent = bool(subagent or hints["subagent"] or prev.get("subagent"))
+    parent_uid = parent_uid or hints["parent_uid"] or prev.get("parent_uid")
+    base: dict[str, Any] = {"harness": harness, "session_uid": session_id, "title": title,
+                            "host": platform.node().split(".")[0].lower(), "cwd": cwd, "source_path": str(transcript),
+                            "subagent": subagent, "source": "hook"}
+    if parent_uid:
+        base["parent_uid"] = parent_uid
+
+    committed_bytes, committed_lines = at, line_no
+    began = time.monotonic()
+    if turns:
+        for idx in range(0, len(turns), CHUNK):
+            if idx and deadline and time.monotonic() - began > deadline:
+                break
+            chunk = turns[idx:idx + CHUNK]
+            last = idx + CHUNK >= len(turns)
+            api_call(api, "POST", "/sessions/live-ingest",
+                     {**base, "status": "completed" if ended and last else "active", "messages": [t[0] for t in chunk]},
+                     timeout=API_TIMEOUT)
+            committed_bytes, committed_lines = (at, line_no) if last else (chunk[-1][1], chunk[-1][2])
+    elif ended or (hints["title"] and hints["title"] != prev.get("title")):
+        body = {**base, "status": "completed" if ended else "active", "messages": []}
+        if ended and last_ts:
+            body["ended_at"] = last_ts
+        api_call(api, "POST", "/sessions/live-ingest", body, timeout=API_TIMEOUT)
+
+    # .. Re-read right before writing so concurrent hooks of other sessions are kept.
+    state = load_json(state_path)
+    state[key] = {"bytes": committed_bytes, "lines": committed_lines, "cwd": cwd, "title": title, "last_ts": last_ts,
+                  "subagent": subagent, "parent_uid": parent_uid,
+                  "cx_has_resp_user": hints["cx_has_resp_user"], "cx_has_resp_asst": hints["cx_has_resp_asst"]}
+    write_json(state_path, state)
+
+
+def export(p: dict[str, Any], hook: dict[str, Any], args: argparse.Namespace) -> None:
+    """The event's transcript sent to Linked Data, and to the Lake with `--lake` and `--root`; nothing when it tells no session yet."""
+    event = p["event"]
+    if not p["agy"] and event == "SessionStart" and hook.get("source") != "resume":
+        return
+    run = event == "SubagentStop" and not p["agy"]  # .. a subagent run is a session of its own, its log its own
+    session_id = str(hook.get("agent_id") or "") if run else p["uid"]
+    transcript = Path(str(hook.get("agent_transcript_path") or "") if run else p["transcript"])
+    if not SESSION_ID.match(session_id):
+        raise HookError("hook input has an invalid session_id or agent_id")
+    if not transcript.name:
+        if p["agy"]:
+            return
+        raise HookError("hook input has no transcript_path or agent_transcript_path")
+    if args.wait_for_transcript:
+        # .. The first lines Claude Code writes tell neither the harness nor the start: wait for those that do.
+        until = time.monotonic() + args.wait_for_transcript
+        while time.monotonic() < until and not (transcript.is_file() and all(head(transcript)[:2])):
+            time.sleep(0.05)
+    if not transcript.is_file():
+        return  # .. nothing written yet: the next event sends it
+    harness, start, first = head(transcript)
+    if p["agy"] and not harness:
+        harness = "agy"
+    if not harness or (not start and not p["agy"]):
+        return  # .. no line tells a session yet: the next event sends it
+    try:
+        parent_uid = str(hook.get("session_id") or "").strip() if run else None
+        send(args.api, harness, session_id, transcript, event in ENDS, cwd_hint=p["cwd"], subagent=run,
+             parent_uid=parent_uid if parent_uid != session_id else None, deadline=args.deadline)
+    finally:  # .. the Lake's copy whatever Linked Data answers; a subagent run's only when asked for
+        if args.lake and args.root and (not run or args.copy_subagents):
+            save(args.lake, args.root, transcript, first)
+# endregion
+
+
+# region - context: task_state.json synced with d26, <ld-task-context>
+def sync_current_work(entry: dict[str, Any], tasks: list[dict[str, Any]], assigned: list[dict[str, Any]],
+                      remote: dict[str, Any] | None) -> tuple[str | None, list[str], dict[str, Any] | None]:
+    """The session's explicit current task, `(active_work_id, active_work_ids, current_work)`, never picked from its tasks.
+
+    A newer local choice (written by `statusline task`) stays while open; d26's wins otherwise; closed or cleared in d26
+    clears it. Without a fresh d26 answer the local choice is kept while open."""
+    known = {w["id"]: w for w in (work_summary(t) for t in tasks + assigned) if w}
+    if remote and remote["current_work"]:
+        known[remote["current_work"]["id"]] = remote["current_work"]
+    local_cw = work_summary(entry.get("current_work"))
+    local_id = str(entry.get("active_work_id") or "").strip() or (local_cw["id"] if local_cw else None)
+    local_ts = _parse_ts(entry.get("current_work_updated_at"))
+    local_work = known.get(local_id) if local_id else None
+    local_state = str((local_work or local_cw or {}).get("work_state") or "").lower()
+    local_link = str((local_work or {}).get("link_status") or "active").lower()
+    local_open = bool(local_id) and local_state not in CLOSED_STATES and local_link not in _EXCLUDED_LINK_STATUSES
+    local_work = local_work or local_cw
+
+    if not (remote and remote["has_current_work"]):
+        return (local_id, [local_id], local_work) if local_open else (None, [], None)
+    rem_id = str(remote["current_work_id"] or "").strip() or None
+    rem_work = remote["current_work"] or (known.get(rem_id) if rem_id else None)
+    rem_ts = _parse_ts(remote["current_work_updated_at"]) or _parse_ts((rem_work or {}).get("work_updated"))
+    if rem_id and str((rem_work or {}).get("work_state") or "").lower() not in CLOSED_STATES:
+        if local_open and local_id != rem_id and local_ts > 0 and rem_ts > 0 and local_ts > rem_ts:
+            return local_id, [local_id], local_work
+        return rem_id, [rem_id], rem_work
+    if rem_id is None and local_open and local_ts > 0 and (
+            (rem_ts > 0 and local_ts > rem_ts) or (rem_ts == 0 and time.time() - local_ts <= 15.0)):
+        return local_id, [local_id], local_work
+    return None, [], None
+
+
+def approved_active(item: dict[str, Any]) -> bool:
+    return str(item.get("status") or "active").lower() == "active" and (int(item.get("flags") or 0) & FLAG_STATUS_MASK) == 0
+
+
+def assigned_tasks(api: str, slug: str) -> list[dict[str, Any]]:
+    """Open tasks assigned to a persistent agent (`GET /pm/work?assignee=`), epics and projects left out."""
+    data = api_call(api, "GET", "/pm/work?" + urlencode({"assignee": slug, "status": "active", "limit": 50}), timeout=CONTEXT_TIMEOUT)
+    rows = []
+    for it in data.get("items") or []:
+        state = str(it.get("work_state") or "active").lower()
+        if not it.get("id") or str(it.get("type") or "task").lower() in ("epic", "project") or not approved_active(it) or state in CLOSED_STATES:
+            continue
+        title = it.get("display_name") or it.get("title") or str(it["id"])
+        rows.append({
+            "id": str(it["id"]), "title": title, "path": it.get("path") or title, "work_state": state,
+            "kind": it.get("kind") or "", "link_status": "active", "work_updated": it.get("updated") or it.get("work_updated"),
+            "assignee": it.get("assignee") or slug, "assignee_type": it.get("assignee_type") or "agent",
+            "waiting_on": it.get("waiting_on") or "", "blocker_reason": it.get("blocker_reason") or "",
+        })
+    return rows
+
+
+def catalog(api: str) -> dict[str, Any]:
+    """Active Epics/Projects and open tasks offered to an unbound session, cached for CATALOG_TTL seconds."""
+    path = _state_file().parent / "catalog_cache.json"
+    cached = load_json(path)
+    if cached and time.time() - float(cached.get("fetched_at") or 0) < CATALOG_TTL:
+        return cached
+    items = api_call(api, "GET", "/pm/work?status=active&type=epic,project&limit=500", timeout=CONTEXT_TIMEOUT).get("items") or []
+    containers = sorted(
+        ({"id": it["id"], "type": it["type"], "path": it.get("path") or it.get("display_name") or it["id"]}
+         for it in items if it.get("id") and it.get("type") in ("epic", "project") and approved_active(it)),
+        key=lambda r: str(r["path"]).lower())
+    tasks = [it for it in items if it.get("type") not in ("epic", "project")]
+    if not tasks:
+        tasks = [it for it in api_call(api, "GET", "/pm/work?status=active&limit=200", timeout=CONTEXT_TIMEOUT).get("items") or []
+                 if it.get("type") not in ("epic", "project")]
+    open_tasks = [
+        {"id": it["id"], "path": it.get("path") or it.get("display_name") or it["id"],
+         "work_state": it.get("work_state") or it.get("status") or "active", "assignee": it.get("assignee") or "unassigned"}
+        for it in tasks
+        if it.get("id") and approved_active(it) and str(it.get("work_state") or "active").lower() not in CLOSED_STATES
+    ]
+    fresh = {"fetched_at": time.time(), "containers": containers, "open_tasks": open_tasks[:25]}
+    write_json(path, fresh)
+    return fresh
+
+
+def topic_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", text.lower()) if w not in TOPIC_STOPWORDS}
+
+
+def looks_like_topic_switch(prompt: str, open_tasks: list[dict[str, Any]]) -> bool:
+    """A substantive prompt sharing no topic word with any open bound task."""
+    if len(prompt) < 18 or not open_tasks:
+        return False
+    words = topic_tokens(prompt)
+    bound = set().union(*(topic_tokens(f"{t.get('path') or ''} {t.get('title') or ''}") for t in open_tasks))
+    return len(words) >= 2 and bool(bound) and words.isdisjoint(bound)
+
+
+def latest_prompt(hook: dict[str, Any], p: dict[str, Any]) -> str:
+    """The user's latest prompt, from the payload or the tail of an Antigravity transcript."""
+    for key in ("prompt", "userPrompt", "user_prompt", "message", "input", "text"):
+        if isinstance(hook.get(key), str) and hook[key].strip():
+            return hook[key].strip()
+    path = Path(p["transcript"]) if p["agy"] and p["transcript"] else None
+    if not path or not path.is_file():
+        return ""
+    seek = max(path.stat().st_size - 131072, 0)
+    with path.open("rb") as f:
+        f.seek(seek)
+        tail = f.read().decode("utf-8", errors="ignore").splitlines()
+    for line in reversed(tail[1:] if seek else tail):  # .. a seek lands inside a line
+        if '"USER_INPUT"' in line and (rec := json.loads(line)).get("type") == "USER_INPUT":
+            content = str(rec.get("content") or "")
+            m = USER_REQ_RE.search(content)
+            return (m.group(1) if m else content).strip()
+    return ""
+
+
+def task_cli() -> str:
+    """How an agent runs `statusline task` on this host: this binary, home-relative."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        home = Path.home()
+        return f"{'~/' + exe.relative_to(home).as_posix() if exe.is_relative_to(home) else exe.as_posix()} task"
+    return f"{Path(sys.executable).as_posix()} -m statusline task"
+
+
+def is_non_coding(agent: dict[str, Any]) -> bool:
+    slug = str(agent.get("slug") or "").lower()
+    return (agent.get("can_edit_code") is False or agent.get("kind") in NON_CODING_KINDS or slug.endswith("-pm")
+            or slug in NON_CODING_SLUGS or any(m in str(agent.get("role") or "").lower() for m in NON_CODING_ROLES))
+
+
+def delegates(agent: dict[str, Any], items: list[dict[str, Any]]) -> list[str]:
+    """Who a non-coding agent hands code to: declared delegates, else dev/ops agents its description names, else of its domain."""
+    slug = str(agent.get("slug") or "").lower()
+    explicit = _strings(agent.get("delegate")) + _strings(agent.get("delegates"))
+    if explicit:
+        return list(dict.fromkeys(d for d in explicit if d.lower() != slug))
+    desc = str(agent.get("description") or "").lower()
+    domain = str(agent.get("domain") or "").lower()
+    named, same_domain = [], []
+    for other in items:
+        oslug = str(other.get("slug") or "")
+        if not oslug or oslug.lower() == slug or other.get("enabled") is False or other.get("kind") not in ("dev", "ops"):
+            continue
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(oslug.lower())}(?![a-z0-9_-])", desc):
+            named.append(oslug)
+        elif domain and str(other.get("domain") or "").lower() == domain:
+            same_domain.append(oslug)
+    return list(dict.fromkeys(named or same_domain))
+
+
+def identity_block(agent: dict[str, Any], items: list[dict[str, Any]]) -> str:
+    slug = str(agent.get("slug") or "")
+    role = str(agent.get("role") or agent.get("kind") or "persistent agent")
+    domain = str(agent.get("domain") or "Platform")
+    desc = str(agent.get("description") or "")
+    harness = str(agent.get("harness") or "agy").lower()
+    prompt_path = f"~/.gemini/config/agents/{slug}.md" if harness in ("agy", "antigravity", "") else (str(agent.get("prompt_path") or "") or f"~/.gemini/config/agents/{slug}.md")
+    lines = [
+        f'<ld-agent-identity slug="{slug}" role="{role}" domain="{domain}" prompt_path="{prompt_path}">',
+        f"You are persistent agent `{slug}` ({agent.get('display_name') or slug}) — Role: {role} | Domain: {domain}.",
+    ]
+    if desc:
+        lines.append(f"Full scope: {desc}")
+    lines += [
+        f"Canonical prompt: `{prompt_path}`.",
+        f"COMPACTION RECOVERY (MANDATORY): Whenever prior context was compacted, summarized, or feels incomplete, immediately "
+        f"read `{prompt_path}` before answering or acting. Never reconstruct your identity, rules, or active task list from "
+        f"compacted chat summaries.",
+    ]
+    if is_non_coding(agent):
+        names = delegates(agent, items)
+        to = ", ".join(f"`{d}`" for d in names) if names else "the domain dev/ops subagent"
+        lines += [
+            "HARD ROLE BOUNDARIES (MANDATORY):",
+            "- NEVER edit repository code, patch files, or run deployments inline in this session.",
+            f"- ALWAYS delegate code edits, implementation, and deployments to {to} (reuse the active subagent via "
+            f"`send_message` or assign/dispatch via `d26` instead of executing inline).",
+            f"- NEVER narrow your scope to a single sub-project or recent topic; your ownership spans your full declared domain (`{domain}`) across all projects.",
+        ]
+        if slug.lower() == "business-agent":
+            lines.append(
+                "- Always ground your task inventory via live `GET /ld/v1/pm/work?assignee=business-agent` separating `status=active` "
+                "from `status=new`/`flags=8` (never present `project_resurface` stubs as active business projects), "
+                "and run a fresh live `GET /ld/v1/health` probe before claiming any API outage.")
+    else:
+        lines.append(f"ROLE BOUNDARIES (MANDATORY): Maintain full ownership across your declared domain (`{domain}`); never "
+                     f"narrow scope to a single sub-project, and report live-verified results back to your supervising PM.")
+    lines.append("</ld-agent-identity>")
+    return "\n".join(lines)
+
+
+def context_text(*, session_uid: str, session_id: str | None, harness: str, tasks: list[dict[str, Any]], cat: dict[str, Any],
+                 topic_switch: bool, agent: dict[str, Any] | None, items: list[dict[str, Any]], assigned: list[dict[str, Any]]) -> str:
+    cli = task_cli()
+    sid = session_id or session_uid
+    tag = f'<ld-task-context session_uid="{session_uid}" session_id="{sid}" harness="{harness}"'
+    footer = "Keep raw task/session UUIDs inside CLI/API calls only; refer to tasks by plain title in visible chat."
+    containers = [f"  - [{c.get('type', 'project')}] {c['id']}  {c['path']}" for c in cat.get("containers") or []]
+
+    def listed(rows: list[dict[str, Any]]) -> list[str]:
+        return [f"- {t.get('path') or t.get('title')} (id={t['id']}, work_state={t.get('work_state') or 'active'})" for t in rows]
+
+    if agent:
+        slug = agent["slug"]
+        open_assigned = [t for t in assigned if _is_open_task(t)]
+        parts = [f'{tag} state="{"bound" if open_assigned else "agent"}" agent="{slug}">', identity_block(agent, items)]
+        if open_assigned:
+            parts.append(f"Assigned active task(s) for `{slug}` (live from d26, status=active only):")
+            parts += listed(open_assigned[:MAX_ASSIGNED_SHOWN])
+            if len(open_assigned) > MAX_ASSIGNED_SHOWN:
+                parts.append(f"  (+{len(open_assigned) - MAX_ASSIGNED_SHOWN} more — query `GET /ld/v1/pm/work?assignee={slug}&status=active&limit=100` for the full live list)")
+        else:
+            parts.append(f"No open active tasks currently assigned to `{slug}` in d26; query `GET /ld/v1/pm/work?assignee={slug}&status=active` to verify live.")
+        parts += [f"Manage tasks via `{cli}` (`create`, `update`, `register`, `handoff`, `file`) or `/ld/v1/pm/work`. {footer}", "</ld-task-context>"]
+        return "\n".join(parts)
+
+    open_linked = [t for t in tasks if _is_open_task(t)]
+    if open_linked:
+        parts = [f'{tag} state="bound">', "Active Linked Data task(s):", *listed(open_linked[:5])]
+        if topic_switch:
+            parts.append(
+                f"POSSIBLE TOPIC SWITCH: The user's latest prompt does not match the active task(s) above. Before starting work, "
+                f"register a new task (`{cli} register --session {session_uid} --title \"<2-4 word goal>\" --parent <project-id> "
+                f"--kind feature|problem|chore|experiment`) if existing work stays open/handed off, or switch "
+                f"(`{cli} switch --session {session_uid} ...`) if moving on.")
+            if containers:
+                parts += ["Active Projects/Epics:", *containers]
+        else:
+            parts.append(
+                f"If this request starts a different deliverable, switch/register FIRST (2-4 word goal-first title): "
+                f"`{cli} register|switch --session {session_uid} ...` (or MCP United `pm_*`). When pausing/completing: "
+                f"`{cli} update <id> --state suspended|completed --outcome paused|closed --outcome-summary \"...\"` and "
+                f"`{cli} file --work <id> --session {session_uid} --path <file> --changed`.")
+        return "\n".join([*parts, footer, "</ld-task-context>"])
+
+    closed = [t for t in tasks if not _is_open_task(t)]
+    parts = [f'{tag} state="unbound">',
+             "This live session is registered in Linked Data (`d26`), with no open task linked yet."]
+    if closed:
+        parts.append("Completed earlier in this session: " + ", ".join(f"{t.get('title') or t['id']} ({t.get('work_state')})" for t in closed[:3]))
+    parts += [
+        "Action:",
+        f"- If the request clearly belongs to an open task or active Project below, link/create now via `{cli} register --session "
+        f"{session_uid} --work <task-id>` or `--title \"...\" --parent <project-id> --kind "
+        f"feature|problem|breakfix|chore|experiment|plan|idea|question|ongoing` (or MCP United `pm_task_create`/`pm_session_link`), "
+        f"and state `Task: Epic › Project › Task` once.",
+        "- If the task or project is ambiguous or brand-new, ask Alex what task/project this session is about before or alongside starting.",
+        f"- For a quick one-off Q&A with no tracked deliverable, silence reminders with `{cli} ignore --session {session_uid}`.",
+    ]
+    if containers:
+        parts += ["Active Projects/Epics:", *containers]
+    task_lines = [f"  - {t['id']} [{t.get('work_state', 'active')} | {t.get('assignee', 'unassigned')}]  {t['path']}" for t in (cat.get("open_tasks") or [])[:12]]
+    if task_lines:
+        parts += ["Open Active Tasks:", *task_lines]
+    return "\n".join([*parts, footer, "</ld-task-context>"])
+
+
+def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
+    """The session's entry in `task_state.json` synced with d26, and the `<ld-task-context>` text to inject."""
+    event, uid = p["event"], p["uid"]
+    if event not in CONTEXT_EVENTS or not uid or (p["agy"] and event == "PreInvocation" and hook.get("invocationNum") not in (None, 0)):
+        return None
+    entry = session_entry(uid)
+    items = agents(api, timeout=CONTEXT_TIMEOUT)
+    sid = str(entry.get("session_id") or "")
+    agent = find_agent(items, uid, sid)
+    if entry.get("ignored") and event != "SessionStart" and not agent:
+        return None
+    now = time.time()
+    if not sid:
+        sid = uid if uid.lower().startswith("2001") and UUID_RE.match(uid) else ingest_stub(api, p["harness"], uid, p["cwd"], p["transcript"])
+        agent = agent or find_agent(items, uid, sid)
+
+    tasks = entry.get("tasks") or []
+    last_checked = float(entry.get("last_checked_at") or 0)
+    remote = None
+    if event == "SessionStart" or not tasks or now - last_checked > TASK_REFRESH:
+        remote = session_state(api, sid)
+        tasks, last_checked = remote["tasks"], now
+    slug = agent["slug"] if agent else None
+    assigned = (entry.get("assigned_tasks") or []) if agent else []
+    assigned_checked = float(entry.get("assigned_tasks_checked_at") or 0) if agent else 0.0
+    if agent and (event == "SessionStart" or entry.get("agent_slug") != slug or "assigned_tasks" not in entry or now - assigned_checked > TASK_REFRESH):
+        assigned, assigned_checked = assigned_tasks(api, slug), now
+
+    active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote)
+    open_tasks = [t for t in tasks if _is_open_task(t)]
+    topic_switch = not agent and bool(open_tasks) and looks_like_topic_switch(latest_prompt(hook, p), open_tasks)
+    cat = catalog(api) if not agent and (not open_tasks or topic_switch) else {}
+    cw_updated = entry.get("current_work_updated_at")
+    if remote and remote["has_current_work"] and active_id != entry.get("active_work_id"):
+        cw_updated = _parse_ts(remote["current_work_updated_at"]) or now
+    update_session(uid, {
+        "session_id": sid or None,
+        "harness": p["harness"],
+        "cwd": p["cwd"] or entry.get("cwd"),
+        "agent_slug": slug,
+        "active_work_id": active_id,
+        "active_work_ids": active_ids,
+        "current_work": current,
+        "current_work_updated_at": cw_updated,
+        "tasks": tasks,
+        "assigned_tasks": assigned,
+        "assigned_tasks_checked_at": assigned_checked,
+        "last_checked_at": max(last_checked, assigned_checked),
+    })
+    return context_text(session_uid=uid, session_id=sid or None, harness=p["harness"], tasks=tasks, cat=cat,
+                        topic_switch=topic_switch, agent=agent, items=items, assigned=assigned)
+
+
+def hook_output(p: dict[str, Any], text: str | None) -> dict[str, Any]:
+    if not text:
+        return {}
+    if p["agy"]:
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+    return {"hookSpecificOutput": {"hookEventName": p["event"], "additionalContext": text}}
+# endregion
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="statusline hook", description="One hook for Claude Code, Codex and Antigravity: "
+                                 "transcript export to Linked Data, task context, task_state.json sync, empty-session cleanup.")
+    ap.add_argument("--api", help="Linked Data API base URL (default: LD_API, else the gppu configuration)")
+    ap.add_argument("--lake", help="The Lake's API: with --root the log is also copied into the Lake")
+    ap.add_argument("--root", help="The Lake on this host")
+    ap.add_argument("--copy-subagents", action="store_true", help="Copy a subagent run's log to the Lake too")
+    ap.add_argument("--wait-for-transcript", type=int, help="Seconds to wait for the log to tell its harness and start")
+    ap.add_argument("--deadline", type=float, default=DEADLINE, help="Seconds after which no new part is begun; 0 sends every line")
+    ap.add_argument("--clean-empty", action="store_true", help="At SessionEnd, archive the transcript when nobody typed in it")
+    ap.add_argument("--state-dir", help="Directory of task_state.json and state.json (default: LD_TASK_STATE_DIR, else the user cache)")
+    return ap
+
+
+def main(argv: list[str]) -> None:
+    args = build_parser().parse_args(argv)
+    if args.state_dir:
+        os.environ["LD_TASK_STATE_DIR"] = args.state_dir
+    errors: list[str] = []
+    try:
+        args.api = (args.api or _api_base() or "").rstrip("/")
+        if not args.api:
+            raise HookError("no Linked Data API: pass --api, set LD_API, or configure ld_api in gppu")
+        raw = sys.stdin.read().lstrip("\ufeff")
+        if not raw.strip():
+            raise HookError("hook input is empty")
+        hook = json.loads(raw)
+        p = parse_input(hook)
+        if p["event"] not in EVENTS:
+            raise HookError(f"unsupported hook event {p['event']!r}")
+    except Exception as exc:
+        print(f"statusline hook: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    text = None
+    try:
+        export(p, hook, args)
+    except Exception as exc:
+        errors.append(f"export: {exc}")
+    try:
+        text = context(p, hook, args.api)
+    except Exception as exc:
+        errors.append(f"context: {exc}")
+    transcript = Path(p["transcript"])
+    if args.clean_empty and p["event"] == "SessionEnd" and transcript.is_file() and not errors:
+        from statusline.clean import archive_ended  # .. after the export, so Linked Data has every line first
+        try:
+            archive_ended(p["harness"], transcript)
+        except Exception as exc:
+            errors.append(f"clean: {exc}")
+    print(json.dumps(hook_output(p, text)))
+    if errors:
+        print("statusline hook: " + "; ".join(errors), file=sys.stderr)
+        sys.exit(1)

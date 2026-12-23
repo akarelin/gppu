@@ -1,0 +1,948 @@
+"""`statusline task`: Linked Data tasks, session links and file links (`/pm/*`), drop-in for `ld-task.py`.
+
+Every write that moves a session's current task also updates `task_state.json`, the cache the hook writes and the status
+line reads (`statusline/ld_task.py`). Zero arguments print active Epics/Projects and open tasks. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _state_file
+
+TIMEOUT = 30.0
+AGENTS_TTL = 300.0
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+GENERIC_ASSIGNEES = frozenset({
+    "", "unassigned", "agent", "cli", "agy", "antigravity", "cc", "claude", "claude code", "claude-code", "cx", "codex",
+    "hermes", "openclaw",
+})
+HUMANS = frozenset({"alex", "alex karelin", "me"})
+TASK_KINDS = ("feature", "problem", "breakfix", "chore", "experiment", "plan", "idea", "question", "ongoing")
+TASK_OUTCOMES = ("closed", "paused", "abandoned")
+WORK_STATES = ("planned", "active", "in_progress", "blocked", "suspended", "completed", "abandoned", "superseded")
+CLEAR_STATES = CLOSED_STATES | {"suspended", "paused"}
+CLEAR_RULINGS = frozenset({"complete", "abandon", "supersede", "archive", "reject"})
+RULING_STATES = {"complete": "completed", "abandon": "abandoned", "block": "blocked", "supersede": "superseded"}
+HARNESS_DEFAULTS: dict[str, tuple[str, str]] = {
+    "agy": ("Antigravity", "agy"),
+    "antigravity": ("Antigravity", "agy"),
+    "claude": ("Claude Code", "cc"),
+    "claude-code": ("Claude Code", "cc"),
+    "cc": ("Claude Code", "cc"),
+    "codex": ("Codex", "cx"),
+    "cx": ("Codex", "cx"),
+    "hermes": ("Hermes", "hermes"),
+    "openclaw": ("OpenClaw", "openclaw"),
+}
+
+
+class LdError(RuntimeError):
+    pass
+
+
+# region - task_state.json and the agents cache, shared with the hook and the status line
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise LdError(f"{path}: not a JSON object")
+    return data
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # .. Windows: a reader holds the file open for a moment
+            if attempt == 4:
+                tmp.unlink()
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def session_entry(session_uid: str) -> dict[str, Any]:
+    entry = (load_json(_state_file()).get("sessions") or {}).get(session_uid)
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def update_session(session_uid: str, patch: dict[str, Any]) -> dict[str, Any]:
+    path = _state_file()
+    state = load_json(path)
+    sessions = state.setdefault("sessions", {})
+    entry = {**(sessions.get(session_uid) or {}), **patch, "updated_at": now_iso()}
+    sessions[session_uid] = entry
+    write_json(path, state)
+    return entry
+
+
+def bind_session(session_uid: str, sid: str, harness: str | None, current: dict[str, Any] | None,
+                 tasks: list[dict[str, Any]] | None = None, **extra: Any) -> dict[str, Any]:
+    """The session's explicit current task in the cache: `current` or none, as d26 now has it."""
+    now = time.time()
+    patch: dict[str, Any] = {
+        "session_id": sid,
+        "harness": harness,
+        "ignored": False,
+        "active_work_id": current["id"] if current else None,
+        "active_work_ids": [current["id"]] if current else [],
+        "current_work": current,
+        "current_work_updated_at": now,
+        "last_checked_at": now,
+        **extra,
+    }
+    if tasks is not None:
+        patch["tasks"] = tasks
+    return update_session(session_uid, patch)
+
+
+def mirror_work_update(work_id: str, work_node: dict[str, Any], *, cleared: bool) -> None:
+    """A task updated without a session: every cached session whose current task it is follows it."""
+    path = _state_file()
+    state = load_json(path)
+    sessions = state.get("sessions") or {}
+    current = None if cleared else work_summary(work_node, work_id=work_id)
+    changed = False
+    for entry in sessions.values():
+        cw_id = str((entry.get("current_work") or {}).get("id") or "")
+        if work_id not in (str(entry.get("active_work_id") or ""), cw_id):
+            continue
+        entry["active_work_id"] = None if cleared else work_id
+        entry["current_work"] = current
+        entry["active_work_ids"] = [i for i in entry.get("active_work_ids") or [] if str(i) != work_id] if cleared else [work_id]
+        entry["current_work_updated_at"] = time.time()
+        entry["updated_at"] = now_iso()
+        changed = True
+    if changed:
+        write_json(path, state)
+# endregion
+
+
+# region - Linked Data API
+def api_call(api: str, method: str, path: str, body: Any = None, *, timeout: float = TIMEOUT) -> Any:
+    url = api.rstrip("/") + path
+    data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    req = Request(url, data=data, method=method, headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except HTTPError as exc:
+        raise LdError(f"HTTP {exc.code} {method} {url}: {exc.read().decode('utf-8', errors='replace')[:500]}") from exc
+    return json.loads(raw) if raw.strip() else {}
+
+
+def work(api: str, work_id: str) -> dict[str, Any]:
+    w = api_call(api, "GET", f"/pm/work/{quote(work_id)}").get("work")
+    return w if isinstance(w, dict) else {}
+
+
+def work_summary(src: Any, *, work_id: str = "", title: str = "", work_state: str = "", kind: str | None = None) -> dict[str, Any] | None:
+    """A task as `current_work` in `task_state.json`, from a work node, a session's work item, or a cached task."""
+    src = src if isinstance(src, dict) else {}
+    wid = str(src.get("id") or src.get("work_id") or work_id or "").strip()
+    if not wid:
+        return None
+    w_title = str(src.get("display_name") or src.get("title") or src.get("work_title") or title or wid).strip()
+    w_path = str(src.get("path") or src.get("work_path") or w_title).strip()
+    return {
+        "id": wid,
+        "title": w_title,
+        "path": w_path,
+        "work_path": w_path,
+        "work_state": str(src.get("work_state") or work_state or "active").strip().lower(),
+        "kind": str(src.get("kind") or src.get("work_kind") or kind or "").strip().lower(),
+        "link_status": str(src.get("link_status") or "active").strip().lower(),
+        "work_updated": src.get("work_updated") or src.get("updated") or "",
+        "assignee": str(src.get("assignee") or "").strip(),
+        "assignee_type": str(src.get("assignee_type") or "").strip().lower(),
+        "waiting_on": str(src.get("waiting_on") or "").strip(),
+        "blocker_reason": str(src.get("blocker_reason") or "").strip(),
+    }
+
+
+def session_state(api: str, sid: str) -> dict[str, Any]:
+    """A session's linked tasks and its explicit current task, as d26 has them (`GET /pm/sessions/{sid}/files`)."""
+    files = api_call(api, "GET", f"/pm/sessions/{quote(sid)}/files")
+    tasks = [
+        {
+            "id": str(w["work_id"]),
+            "title": w.get("work_title") or str(w["work_id"]),
+            "path": w.get("work_path") or w.get("work_title") or str(w["work_id"]),
+            "work_state": str(w.get("work_state") or "").lower(),
+            "kind": w.get("work_kind") or "",
+            "link_id": w.get("link_id"),
+            "link_status": w.get("link_status") or "active",
+            "link_created": w.get("link_created"),
+            "link_updated": w.get("link_updated"),
+            "work_updated": w.get("work_updated"),
+            "assignee": w.get("assignee") or "",
+            "assignee_type": w.get("assignee_type") or "",
+            "waiting_on": w.get("waiting_on") or "",
+            "blocker_reason": w.get("blocker_reason") or "",
+        }
+        for w in files.get("work_items") or []
+        if w.get("work_id") and str(w.get("link_status") or "active").lower() not in _EXCLUDED_LINK_STATUSES
+    ]
+    current = work_summary(files.get("current_work"))
+    current_id = str(files.get("current_work_id") or (current or {}).get("id") or "").strip() or None
+    if current_id and current is None:
+        current = work_summary(next((t for t in tasks if t["id"] == current_id), None) or work(api, current_id))
+    sess = files.get("session") if isinstance(files.get("session"), dict) else {}
+    return {
+        "files": files,
+        "tasks": tasks,
+        "has_current_work": "current_work_id" in files or "current_work" in files,
+        "current_work_id": current_id,
+        "current_work": current,
+        "current_work_updated_at": files.get("current_work_updated_at") or sess.get("current_work_updated_at"),
+    }
+
+
+def _strings(val: Any) -> list[str]:
+    if isinstance(val, str):
+        return [val.strip()] if val.strip() else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(v).strip() for v in val if str(v or "").strip()]
+    return []
+
+
+def compact_agent(it: dict[str, Any]) -> dict[str, Any]:
+    ids: list[str] = []
+    uids: list[str] = []
+    linked = [it.get("canonical_session"), it.get("active_session")]
+    for key in ("sessions", "linked_sessions"):
+        if isinstance(it.get(key), list):
+            linked += it[key]
+    for obj in linked:
+        if isinstance(obj, str) and obj.strip():
+            uids.append(obj.strip())
+        elif isinstance(obj, dict) and str(obj.get("status") or "active").lower() not in _EXCLUDED_LINK_STATUSES:
+            ids += _strings([obj.get("id"), obj.get("session_id")])
+            uids += _strings([obj.get("uid"), obj.get("session_uid")])
+    contact = it.get("contact_endpoint") if isinstance(it.get("contact_endpoint"), dict) else {}
+    scope = it.get("declared_scope") if isinstance(it.get("declared_scope"), dict) else {}
+    out = {
+        key: str(it.get(key) or "").strip()
+        for key in ("id", "slug", "role", "domain", "description", "host", "cwd", "prompt_path")
+    }
+    out.update({
+        "display_name": str(it.get("display_name") or it.get("title") or it.get("slug") or "").strip(),
+        "kind": str(it.get("kind") or "").strip().lower(),
+        "harness": str(it.get("harness") or "").strip().lower(),
+        "status": str(it.get("status") or "active").strip().lower(),
+        "enabled": it.get("enabled", True) is not False,
+        "delegate": it.get("delegate") or it.get("delegate_agent") or it.get("dev_agent") or it.get("subagent_slug") or contact.get("delegate"),
+        "delegates": _strings(it.get("delegates") or contact.get("delegates")),
+        "can_edit_code": scope["can_edit_code"] if "can_edit_code" in scope else it.get("can_edit_code"),
+        "session_uids": list(dict.fromkeys(_strings(it.get("session_uids")))),
+        "linked_session_ids": list(dict.fromkeys(ids + _strings(it.get("linked_session_ids")))),
+        "linked_session_uids": list(dict.fromkeys(uids + _strings(it.get("linked_session_uids")))),
+    })
+    for key in ("canonical_session_id", "canonical_session_uid", "active_session_id", "active_session_uid"):
+        out[key] = str(it.get(key) or "").strip() or None
+    return out
+
+
+def agents(api: str, *, timeout: float = 6.0) -> list[dict[str, Any]]:
+    """Registered persistent agents (`GET /agents`), cached for AGENTS_TTL seconds beside `task_state.json`."""
+    path = _state_file().parent / "agents_cache.json"
+    cached = load_json(path)
+    if isinstance(cached.get("items"), list) and time.time() - float(cached.get("fetched_at") or 0) < AGENTS_TTL:
+        return cached["items"]
+    data = api_call(api, "GET", "/agents", timeout=timeout)
+    raw = data.get("items") if isinstance(data, dict) else data
+    items = [compact_agent(it) for it in raw or [] if isinstance(it, dict) and it.get("slug")]
+    write_json(path, {"fetched_at": time.time(), "items": items})
+    return items
+
+
+def find_agent(items: list[dict[str, Any]], *refs: str | None) -> dict[str, Any] | None:
+    """The persistent agent whose active or canonical session is one of `refs`, else one that lists it among its sessions."""
+    targets = {str(r).strip().lower() for r in refs if r and str(r).strip()}
+    if not targets:
+        return None
+    secondary = None
+    for agent in items:
+        if not agent.get("slug") or agent.get("enabled") is False:
+            continue
+        if agent.get("status") in ("archived", "retired", "deleted", "rejected"):
+            continue
+        keys = ("active_session_uid", "canonical_session_uid", "active_session_id", "canonical_session_id")
+        if targets & {str(agent[k]).lower() for k in keys if agent.get(k)}:
+            return agent
+        listed = (agent.get("session_uids") or []) + (agent.get("linked_session_uids") or []) + (agent.get("linked_session_ids") or [])
+        if secondary is None and targets & {s.lower() for s in listed if s}:
+            secondary = agent
+    return secondary
+
+
+def resolve_session(api: str, ref: str) -> dict[str, Any] | None:
+    raw = ref.strip()
+    if not raw:
+        return None
+    if raw.lower().startswith("2001") and UUID_RE.match(raw):
+        detail = api_call(api, "GET", f"/sessions/{raw}")
+        if (detail.get("session") or {}).get("id"):
+            return detail
+    items = api_call(api, "GET", "/sessions?" + urlencode({"q": raw, "limit": 10})).get("items") or []
+    chosen = next((it for it in items if raw.lower() in (str(it.get("uid") or "").lower(), str(it.get("id") or "").lower())), None)
+    if not chosen:
+        return None
+    detail = api_call(api, "GET", f"/sessions/{chosen['id']}")
+    detail["_summary"] = chosen
+    return detail
+
+
+def session_of(detail: dict[str, Any]) -> dict[str, Any]:
+    return detail.get("session") or detail.get("_summary") or {}
+
+
+def require_session(api: str, ref: str) -> str:
+    detail = resolve_session(api, ref)
+    if not detail:
+        raise LdError(f"Session not found in d26: {ref}")
+    return str(session_of(detail)["id"])
+
+
+def ingest_stub(api: str, harness: str, session_uid: str, cwd: str | None = None, source_path: str | None = None) -> str:
+    """Register a live session with no messages yet (`POST /sessions/live-ingest`); its d26 id."""
+    body: dict[str, Any] = {
+        "harness": harness, "session_uid": session_uid, "host": platform.node().split(".")[0].lower(),
+        "status": "active", "source": "hook", "messages": [],
+    }
+    if cwd:
+        body["cwd"] = cwd
+    if source_path:
+        body["source_path"] = source_path
+    sid = str(api_call(api, "POST", "/sessions/live-ingest", body).get("session_id") or "")
+    if not sid:
+        raise LdError(f"live-ingest returned no session_id for {session_uid}")
+    return sid
+
+
+def ensure_session(api: str, ref: str, *, harness: str | None = None, cwd: str | None = None, who: str | None = None) -> tuple[str, str, str]:
+    """`(session_id, session_uid, harness)`, registering an active stub when d26 does not have the session yet."""
+    raw = ref.strip()
+    eff_harness = harness_code(who, harness)
+    detail = resolve_session(api, raw)
+    if detail:
+        sess = session_of(detail)
+        meta = sess.get("meta") or {}
+        return str(sess.get("id") or ""), str(sess.get("uid") or meta.get("uid") or raw), str(sess.get("harness") or meta.get("harness") or eff_harness)
+    return ingest_stub(api, eff_harness, raw, cwd), raw, eff_harness
+# endregion
+
+
+# region - who is acting
+def detect_who() -> str:
+    env = os.environ
+    if str(env.get("LD_AGENT_WHO") or "").strip():
+        return env["LD_AGENT_WHO"].strip()
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+        return "agent/claude"
+    if env.get("CODEX_THREAD_ID") or env.get("CODEX_SANDBOX") or env.get("CODEX_HOME"):
+        return "agent/codex"
+    if any(k.startswith(("ANTIGRAVITY_", "AGY_")) for k in env):
+        return "agent/agy"
+    if env.get("OPENCLAW_SESSION_ID") or env.get("OPENCLAW_AGENT"):
+        return "agent/openclaw"
+    if env.get("HERMES_SESSION_ID") or env.get("HERMES_AGENT"):
+        return "agent/hermes"
+    return "agent/cli"
+
+
+def is_generic(name: str | None) -> bool:
+    return str(name or "").strip().lower() in GENERIC_ASSIGNEES
+
+
+def assignee_from_who(who: str) -> tuple[str, str, str | None]:
+    """`(assignee_type, assignee, harness)` named by a `who` such as `agent/claude`."""
+    if who.strip().lower() in HUMANS:
+        return "human", "Alex", None
+    suffix = who.strip().split("/", 1)[-1].split(":", 1)[-1].strip()
+    if suffix.lower() in HARNESS_DEFAULTS:
+        name, harness = HARNESS_DEFAULTS[suffix.lower()]
+        return "agent", name, harness
+    return "agent", suffix or "Agent", None
+
+
+def assignee_type_of(name: str) -> str:
+    return "human" if name.strip().lower() in HUMANS else "agent"
+
+
+def harness_code(who: str | None = None, explicit: str | None = None) -> str:
+    if explicit:
+        low = explicit.strip().lower()
+        return HARNESS_DEFAULTS.get(low, (low, low))[1]
+    harness = assignee_from_who(who or detect_who())[2]
+    return harness if harness in ("cc", "cx", "agy", "hermes", "openclaw") else "cli"
+
+
+def keeps_named_assignee(requested: str | None, existing: dict[str, Any]) -> bool:
+    """A generic assignee (`claude`, `codex`, ...) never replaces a named persistent agent already on the task."""
+    named = str(existing.get("assignee") or "").strip()
+    return bool(requested and requested.strip() and is_generic(requested) and named and not is_generic(named)
+                and str(existing.get("assignee_type") or "").lower() != "human")
+# endregion
+
+
+# region - commands
+def is_cleared(state: str | None, ruling: str | None = None) -> bool:
+    return str(ruling or "").lower() in CLEAR_RULINGS or str(state or "").strip().lower() in CLEAR_STATES
+
+
+def out(res: Any) -> None:
+    print(json.dumps(res, indent=2))
+
+
+def validate_kind(args: argparse.Namespace) -> str | None:
+    """`--kind` of a new work item: required for a task, never defaulted blindly."""
+    wtype = str(getattr(args, "type", "task") or "task").lower()
+    kind = str(getattr(args, "kind", "") or "").strip().lower() or None
+    if kind is not None and kind not in TASK_KINDS:
+        raise LdError(f"Invalid --kind {kind!r}. Choose one of: {', '.join(TASK_KINDS)}")
+    if wtype == "task" and not kind:
+        raise LdError(f"--kind is required when creating a new task. Choose one of: {', '.join(TASK_KINDS)}")
+    return kind or (wtype if wtype in ("idea", "experiment") else None)
+
+
+def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, Any] | None) -> dict[str, Any]:
+    slug = str((agent or {}).get("slug") or "").strip()
+    agent_harness = str((agent or {}).get("harness") or "").strip() or None
+    who = args.who or (f"agent/{slug}" if slug else detect_who())
+    a_type, a_name, a_harness = assignee_from_who(who)
+    explicit, explicit_type, explicit_harness = getattr(args, "assignee", None), getattr(args, "assignee_type", None), getattr(args, "harness", None)
+    if explicit:
+        assignee, atype = explicit, explicit_type or assignee_type_of(explicit)
+        harness = explicit_harness or (agent_harness if slug and explicit.strip().lower() == slug.lower() else a_harness)
+    elif not is_generic(a_name):
+        assignee, atype, harness = a_name, explicit_type or a_type, explicit_harness or a_harness
+    elif slug:
+        assignee, atype, harness = slug, explicit_type or "agent", explicit_harness or agent_harness or a_harness
+    else:
+        assignee, atype, harness = a_name, explicit_type or a_type, explicit_harness or a_harness
+    body: dict[str, Any] = {
+        "title": args.title,
+        "type": getattr(args, "type", "task"),
+        "who": who,
+        "assignee_type": atype,
+        "assignee": assignee,
+        "work_state": args.state,
+        "confidence": 1.0 if getattr(args, "confidence", None) is None else float(args.confidence),
+    }
+    optional = {
+        "assignee_harness": harness,
+        "kind": validate_kind(args),
+        "parent_id": getattr(args, "parent", None),
+        "session_id": sid,
+        "evidence": getattr(args, "evidence", None),
+        "theme": getattr(args, "theme", None),
+        "categories": getattr(args, "category", None),
+    }
+    body.update({k: v for k, v in optional.items() if v})
+    for key in ("outcome", "outcome_summary", "waiting_on", "confidence_reason"):
+        if getattr(args, key, None) is not None:
+            body[key] = getattr(args, key)
+    return body
+
+
+def cmd_overview(args: argparse.Namespace) -> None:
+    items = api_call(args.api, "GET", "/pm/work?status=active&limit=200").get("items") or []
+    containers = [x for x in items if x.get("type") in ("epic", "project")]
+    open_tasks = [x for x in items if x.get("type") not in ("epic", "project")
+                  and str(x.get("work_state") or "active").lower() not in ("completed", "abandoned", "superseded")]
+    if args.json:
+        return out({"containers": containers, "open_tasks": open_tasks[:40]})
+    print("Active Epics & Projects (closed hierarchy):")
+    for c in sorted(containers, key=lambda r: str(r.get("path") or r.get("display_name") or "").lower()):
+        print(f"  [{c['type']}] {c['id']}  {c.get('path') or c.get('display_name')}")
+    print("\nOpen Active Tasks (top 25):")
+    for t in open_tasks[:25]:
+        print(f"  {t['id']}  [{t.get('work_state') or t.get('status')} | {t.get('assignee') or 'unassigned'}]  {t.get('path') or t.get('display_name')}")
+
+
+def cmd_containers(args: argparse.Namespace) -> None:
+    rows = [x for x in api_call(args.api, "GET", "/pm/work?status=active&limit=300").get("items") or [] if x.get("type") in ("epic", "project")]
+    rows.sort(key=lambda r: str(r.get("path") or r.get("display_name") or "").lower())
+    if args.json:
+        return out(rows)
+    for r in rows:
+        print(f"{r['id']}\t{r['type']}\t{r.get('path') or r.get('display_name')}")
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    params = {"q": args.query, "limit": args.limit, "include_proposed": "true" if args.include_proposed else "false"}
+    items = api_call(args.api, "GET", f"/pm/work?{urlencode(params)}").get("items") or []
+    if args.json:
+        return out(items)
+    for it in items:
+        print(f"{it['id']}\t{it['type']}/{it.get('kind') or '-'}\t{it['status']}/{it.get('work_state') or '-'}\t"
+              f"{it.get('assignee') or 'unassigned'}\t{it.get('path') or it.get('display_name')}")
+
+
+def cmd_session(args: argparse.Namespace) -> None:
+    detail = resolve_session(args.api, args.session)
+    if not detail:
+        raise LdError(f"Session not found in d26: {args.session}")
+    sess = session_of(detail)
+    files = api_call(args.api, "GET", f"/pm/sessions/{sess['id']}/files")
+    if args.json:
+        return out({"session": sess, "work_items": files.get("work_items") or [], "files": files.get("files") or []})
+    meta = sess.get("meta") or {}
+    print(f"Session: {sess['id']}  uid={sess.get('uid') or meta.get('uid')}  harness={sess.get('harness') or meta.get('harness')}")
+    print(f"Title:   {sess.get('display_name') or sess.get('title') or '-'}")
+    print("\nLinked Work Items:")
+    for w in files.get("work_items") or []:
+        print(f"  {w['work_id']}  [{w.get('link_status')} | {w.get('work_state') or '-'} | {w.get('assignee') or 'unassigned'}]  {w.get('work_title')}")
+    print("\nLinked Files:")
+    for f in files.get("files") or []:
+        print(f"  {f.get('link_id')}  [{f.get('link_status')} | {f.get('action')}]  {f.get('rel_path') or f.get('file_uri')}")
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    validate_kind(args)
+    sid = suid = sharn = None
+    agent = None
+    if args.session:
+        sid, suid, sharn = ensure_session(args.api, args.session, harness=args.harness, who=args.who)
+        agent = find_agent(agents(args.api), suid, sid)
+    res = api_call(args.api, "POST", "/pm/work", create_payload(args, sid, agent))
+    if suid and sid:
+        node = res.get("work") if isinstance(res.get("work"), dict) else res
+        work_id = str(node.get("id") or res.get("id") or "").strip()
+        state = str(node.get("work_state") or args.state or "active").lower()
+        current = None if is_cleared(state) else work_summary(node, work_id=work_id, title=args.title, work_state=state, kind=args.kind)
+        slug = str((agent or {}).get("slug") or session_entry(suid).get("agent_slug") or "").strip()
+        bind_session(suid, sid, sharn, current, session_state(args.api, sid)["tasks"], agent_slug=slug or None)
+    out(res)
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    who = args.who or detect_who()
+    body: dict[str, Any] = {"who": who}
+    sid = suid = sharn = None
+    if args.session:
+        sid, suid, sharn = ensure_session(args.api, args.session, harness=args.harness, who=who)
+        body["session_id"] = sid
+    if args.ruling:
+        body["ruling"] = args.ruling
+    if args.state is not None:
+        body["work_state"] = args.state or None
+    elif args.ruling in RULING_STATES:
+        body["work_state"] = RULING_STATES[args.ruling]
+    for key, val in (("status", args.status), ("title", args.title), ("kind", args.kind), ("why", args.why), ("superseded_by", args.superseded_by)):
+        if val:
+            body[key] = val
+    if args.parent is not None:
+        body["parent_id"] = args.parent or None
+    if args.evidence is not None:
+        body["evidence"] = args.evidence
+
+    generic = bool(args.assignee and args.assignee.strip() and is_generic(args.assignee))
+    existing = work(args.api, args.work_id) if generic or (args.assignee is None and args.assignee_type in ("agent", "human")) else {}
+    if not keeps_named_assignee(args.assignee, existing):
+        named = str(existing.get("assignee") or "").strip()
+        if args.assignee_type:
+            body["assignee_type"] = args.assignee_type
+            if args.assignee is None and args.assignee_type in ("agent", "human") and named and not is_generic(named):
+                body["assignee"] = named
+        if args.assignee is not None:
+            body["assignee"] = args.assignee
+        if args.harness is not None:
+            body["assignee_harness"] = args.harness
+    for key in ("blocker_reason", "outcome", "outcome_summary", "waiting_on", "confidence_reason"):
+        if getattr(args, key) is not None:
+            body[key] = getattr(args, key)
+    if args.confidence is not None:
+        body["confidence"] = float(args.confidence)
+    res = api_call(args.api, "PATCH", f"/pm/work/{args.work_id}", body)
+
+    node = res.get("work") if isinstance(res, dict) and isinstance(res.get("work"), dict) else (res if isinstance(res, dict) else {})
+    state = str(node.get("work_state") or body.get("work_state") or "").lower()
+    cleared = is_cleared(state, args.ruling)
+    if suid and sid:
+        bind_session(suid, sid, sharn, None if cleared else work_summary(node, work_id=args.work_id, work_state=state))
+    else:
+        mirror_work_update(args.work_id, node, cleared=cleared)
+    out(res)
+
+
+def link_body(who: str, from_id: str, to_id: str, evidence: str, done: list[str] | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"type": "link", "from_id": from_id, "to_id": to_id, "who": who, "confidence": 1.0}
+    if evidence:
+        body["evidence"] = evidence
+    done = [d for d in done or [] if str(d).strip()]
+    if done:
+        body["done"] = done
+    return body
+
+
+def cmd_link(args: argparse.Namespace) -> None:
+    who = args.who or detect_who()
+    if args.link_id:
+        body: dict[str, Any] = {"who": who}
+        body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", args.to), ("why", args.why)) if v})
+        return out(api_call(args.api, "PATCH", f"/pm/links/{args.link_id}", body))
+    if args.message:
+        if not args.work:
+            raise LdError("Pass --work <work-uuid> with --message <message-uuid>")
+        return out(api_call(args.api, "POST", "/pm/links", link_body(who, args.message.strip(), args.work.strip(), args.evidence, args.done)))
+    if not args.session or not args.work:
+        raise LdError("Pass either --link-id (to update), --message + --work, or --session + --work (to create/promote)")
+    sid, suid, sharn = ensure_session(args.api, args.session, who=who)
+    work_id = args.work.strip()
+    res = api_call(args.api, "POST", "/pm/links", link_body(who, sid, work_id, args.evidence, args.done))
+    node = work(args.api, work_id)
+    state = str(node.get("work_state") or "active").lower()
+    current = None if is_cleared(state) else work_summary(node, work_id=work_id, work_state=state)
+    bind_session(suid, sid, sharn, current, session_state(args.api, sid)["tasks"])
+    out(res)
+
+
+def register(args: argparse.Namespace) -> dict[str, Any]:
+    """Register the session, link an existing task or create one, make it the session's current task, sync the cache."""
+    if not args.work and not args.title:
+        raise LdError("Pass either --work <task-uuid> or --title <task title>")
+    if not args.work:
+        validate_kind(args)
+    raw_who = args.who or detect_who()
+    sid, suid, sharn = ensure_session(args.api, args.session, harness=args.harness, cwd=args.cwd, who=raw_who)
+    agent = find_agent(agents(args.api), suid, sid)
+    slug = str((agent or {}).get("slug") or "").strip()
+    agent_harness = str((agent or {}).get("harness") or "").strip() or None
+    who = args.who or (f"agent/{slug}" if slug else raw_who)
+
+    if args.work:
+        work_id = args.work.strip()
+        if args.state:
+            existing = work(args.api, work_id)
+            named = str(existing.get("assignee") or "").strip()
+            patch: dict[str, Any] = {"who": who, "work_state": args.state, "confidence": 1.0}
+            if args.assignee is not None:
+                if not keeps_named_assignee(args.assignee, existing):
+                    patch["assignee"] = args.assignee
+                    if args.assignee_type or args.assignee.strip():
+                        patch["assignee_type"] = args.assignee_type or assignee_type_of(args.assignee)
+                    if args.harness:
+                        patch["assignee_harness"] = args.harness
+            elif named and not is_generic(named):
+                pass  # .. a named persistent agent or human stays on the task
+            elif slug:
+                patch.update({"assignee_type": args.assignee_type or "agent", "assignee": slug})
+                if args.harness or agent_harness:
+                    patch["assignee_harness"] = args.harness or agent_harness
+            else:
+                a_type, a_name, a_harness = assignee_from_who(who)
+                patch.update({"assignee_type": args.assignee_type or a_type, "assignee": a_name})
+                if args.harness or a_harness:
+                    patch["assignee_harness"] = args.harness or a_harness
+            if args.evidence:
+                patch["why"] = args.evidence
+            api_call(args.api, "PATCH", f"/pm/work/{work_id}", patch)
+        api_call(args.api, "POST", "/pm/links", link_body(who, sid, work_id, args.evidence or f"Registered live session {suid}"))
+    else:
+        created = api_call(args.api, "POST", "/pm/work", create_payload(args, sid, agent))
+        node = created.get("work") if isinstance(created.get("work"), dict) else created
+        work_id = str(node.get("id") or created.get("id") or "")
+
+    node = work(args.api, work_id)
+    state = str(node.get("work_state") or args.state or "active").lower()
+    current = None if is_cleared(state) else work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind)
+    tasks = session_state(args.api, sid)["tasks"]
+    if not any(t["id"] == work_id for t in tasks):
+        tasks.append({**work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind), "link_status": "active"})
+    cached = session_entry(suid)
+    bind_session(suid, sid, sharn, current, tasks, cwd=args.cwd or cached.get("cwd"), agent_slug=slug or cached.get("agent_slug") or None)
+    return {
+        "ok": True,
+        "session_id": sid,
+        "session_uid": suid,
+        "work_id": work_id,
+        "current_work_id": current["id"] if current else None,
+        "current_work": current,
+        "work": node,
+        "tasks": tasks,
+    }
+
+
+def cmd_register(args: argparse.Namespace) -> None:
+    out(register(args))
+
+
+def cmd_switch(args: argparse.Namespace) -> None:
+    who = args.who or detect_who()
+    prev = (args.prev_work or session_entry(args.session.strip()).get("active_work_id") or "").strip()
+    prev_updated = None
+    if prev and prev != (args.work or "").strip() and args.prev_state:
+        body: dict[str, Any] = {"who": who, "work_state": args.prev_state, "confidence": 1.0,
+                                "why": args.prev_summary or "Switched to another task in session"}
+        if args.prev_outcome:
+            body["outcome"] = args.prev_outcome
+        if args.prev_summary:
+            body["outcome_summary"] = args.prev_summary
+        prev_updated = api_call(args.api, "PATCH", f"/pm/work/{prev}", body)
+    res = register(args)
+    api_call(args.api, "PATCH", f"/pm/sessions/{res['session_id']}/current-work", {"work_id": res["current_work_id"], "who": who})
+    if prev_updated is not None:
+        res["previous_updated"] = prev_updated
+    out(res)
+
+
+def cmd_ignore(args: argparse.Namespace) -> None:
+    uid = args.session.strip()
+    now = time.time()
+    state = update_session(uid, {
+        "harness": session_entry(uid).get("harness") or harness_code(args.who, args.harness),
+        "ignored": True,
+        "ignore_reason": args.reason,
+        "active_work_id": None,
+        "active_work_ids": [],
+        "current_work": None,
+        "current_work_updated_at": now,
+        "last_checked_at": now,
+    })
+    out({"ok": True, "session_uid": uid, "state": state})
+
+
+def cmd_file(args: argparse.Namespace) -> None:
+    who = args.who or detect_who()
+    host = (args.host or platform.node().split(".")[0]).lower()
+    sid = require_session(args.api, args.session) if args.session else None
+    results = []
+    for raw in args.path:
+        body: dict[str, Any] = {"who": who, "path": str(Path(raw).resolve()) if Path(raw).exists() else raw, "host": host, "changed": bool(args.changed)}
+        body.update({k: v for k, v in (("work_id", args.work), ("session_id", sid), ("evidence", args.evidence)) if v})
+        results.append(api_call(args.api, "POST", "/pm/file-links", body))
+    out(results if len(results) > 1 else results[0])
+
+
+def cmd_file_link(args: argparse.Namespace) -> None:
+    body: dict[str, Any] = {"who": args.who or detect_who()}
+    body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", args.to), ("why", args.why)) if v})
+    if args.changed is not None:
+        body["changed"] = args.changed
+    out(api_call(args.api, "PATCH", f"/pm/file-links/{args.link_id}", body))
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    body: dict[str, Any] = {"target_work_id": args.into, "who": args.who or detect_who()}
+    if args.why:
+        body["why"] = args.why
+    out(api_call(args.api, "POST", f"/pm/work/{args.work_id}/merge", body))
+
+
+def cmd_handoff(args: argparse.Namespace) -> None:
+    who = args.who or detect_who()
+    wid = args.work_id.strip()
+    assignee = args.to.strip() or "Alex"
+    body: dict[str, Any] = {
+        "who": who, "work_state": "active", "assignee_type": "human", "assignee": assignee,
+        "waiting_on": args.waiting_on.strip(), "outcome_summary": args.summary.strip(), "confidence": 1.0,
+    }
+    if args.parent is not None:
+        body["parent_id"] = args.parent.strip() or None
+    res: dict[str, Any] = {"ok": True, "work": api_call(args.api, "PATCH", f"/pm/work/{wid}", body)}
+    if args.session:
+        sid, suid, sharn = ensure_session(args.api, args.session, who=who)
+        res["session_link"] = api_call(args.api, "POST", "/pm/links", link_body(
+            who, sid, wid, args.evidence or f"Handed off to {assignee}: {args.waiting_on.strip()}"))
+        api_call(args.api, "PATCH", f"/pm/sessions/{sid}/current-work", {"work_id": None, "who": who})
+        bind_session(suid, sid, sharn, None, session_state(args.api, sid)["tasks"])
+    else:
+        mirror_work_update(wid, res["work"] if isinstance(res["work"], dict) else {}, cleared=True)
+    if args.message:
+        res["message_link"] = api_call(args.api, "POST", "/pm/links", link_body(
+            who, args.message.strip(), wid, args.evidence or f"Handoff to {assignee}: {args.waiting_on.strip()}"))
+    out(res)
+
+
+def cmd_classify(args: argparse.Namespace) -> None:
+    sid = require_session(args.api, args.session)
+    out(api_call(args.api, "POST", f"/pm/sessions/{sid}/classify", {"force": not args.no_force, "dry_run": args.dry_run}))
+# endregion
+
+
+def _task_flags(sub: argparse.ArgumentParser, *, title_required: bool = False) -> None:
+    """Flags of the commands that create or bind a task: `create`, `register`, `switch`."""
+    if not title_required:
+        sub.add_argument("--work", help="Existing task UUID to link/activate")
+    sub.add_argument("--title", required=title_required, help="New task title")
+    sub.add_argument("--type", default="task", choices=("task", "idea", "experiment", "project", "epic"))
+    sub.add_argument("--kind", choices=TASK_KINDS, help=f"Task kind, required for a new task: {', '.join(TASK_KINDS)}")
+    sub.add_argument("--parent", help="Active Epic or Project UUID")
+    sub.add_argument("--state", default="active", choices=WORK_STATES)
+    sub.add_argument("--who", help="Agent identity (e.g. agent/agy, agent/claude, agent/codex)")
+    sub.add_argument("--assignee", help="Explicit assignee name")
+    sub.add_argument("--assignee-type", choices=("agent", "human", "unassigned"))
+    sub.add_argument("--harness", help="Harness code (agy, cc, cx, hermes, openclaw)")
+    sub.add_argument("--outcome", choices=TASK_OUTCOMES)
+    sub.add_argument("--outcome-summary")
+    sub.add_argument("--waiting-on")
+    sub.add_argument("--confidence", type=float)
+    sub.add_argument("--confidence-reason")
+    sub.add_argument("--evidence", default="")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="statusline task", description="Manage Linked Data (d26) tasks, session links, and file links.")
+    p.add_argument("--api", help="LD API base URL (default: LD_API, else the gppu configuration)")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+    p.add_argument("--state-dir", help="Directory of task_state.json (default: LD_TASK_STATE_DIR, else the user cache)")
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("containers", help="List active Epics and Projects").set_defaults(func=cmd_containers)
+
+    s = sub.add_parser("search", help="Search existing tasks in d26")
+    s.add_argument("query")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--include-proposed", action="store_true")
+    s.set_defaults(func=cmd_search)
+
+    s = sub.add_parser("session", help="Inspect a session's linked tasks and files")
+    s.add_argument("session", help="Session UUID (2001...) or harness UID/conversation ID")
+    s.set_defaults(func=cmd_session)
+
+    s = sub.add_parser("create", help="Create an active Task and link it to this session")
+    _task_flags(s, title_required=True)
+    s.add_argument("--session", help="Session UUID or conversation UID")
+    s.add_argument("--theme")
+    s.add_argument("--category", action="append")
+    s.set_defaults(func=cmd_create)
+
+    s = sub.add_parser("update", help="Update or finalize a task (ruling, state, assignee, parent, evidence)")
+    s.add_argument("work_id")
+    s.add_argument("--who", help="Agent identity (e.g. agent/agy, agent/claude, agent/codex)")
+    s.add_argument("--ruling", choices=("approve", "complete", "block", "unblock", "abandon", "supersede", "archive", "reject"))
+    s.add_argument("--state", help="Workflow state (planned, active, blocked, suspended, completed, abandoned, superseded)")
+    s.add_argument("--status", choices=("new", "active", "archived", "rejected"))
+    s.add_argument("--parent")
+    s.add_argument("--title")
+    s.add_argument("--kind", choices=TASK_KINDS)
+    s.add_argument("--assignee")
+    s.add_argument("--assignee-type", choices=("agent", "human", "unassigned"))
+    s.add_argument("--harness")
+    s.add_argument("--outcome", choices=TASK_OUTCOMES)
+    for flag in ("--outcome-summary", "--waiting-on", "--confidence-reason", "--evidence", "--blocker-reason", "--superseded-by", "--why"):
+        s.add_argument(flag)
+    s.add_argument("--confidence", type=float)
+    s.add_argument("--session", help="Optional session UUID or conversation UID to sync current_work_id")
+    s.set_defaults(func=cmd_update)
+
+    s = sub.add_parser("link", help="Create, approve, reject, or reassign a session/message->work link")
+    s.add_argument("--link-id", help="Existing sessions.links UUID to update")
+    s.add_argument("--session", help="Session UUID or conversation UID")
+    s.add_argument("--message", help="Message UUID (2002...) to pin exact start/end turn")
+    s.add_argument("--work", help="Target work UUID")
+    s.add_argument("--to", help="Reassign target work UUID")
+    s.add_argument("--ruling", choices=("approve", "reject"))
+    s.add_argument("--who")
+    s.add_argument("--evidence", default="")
+    s.add_argument("--done", action="append", help="Completed deliverable bullet (repeatable)")
+    s.add_argument("--why")
+    s.set_defaults(func=cmd_link)
+
+    s = sub.add_parser("handoff", help="Keep task active, assign to Alex with waiting_on, and pin to My Queue")
+    s.add_argument("work_id", help="Task UUID to hand off")
+    s.add_argument("--to", default="Alex", help="Human assignee name (default: Alex)")
+    s.add_argument("--waiting-on", required=True, help="Exact action or review needed")
+    s.add_argument("--summary", required=True, help="Summary of what the agent built and handed off")
+    s.add_argument("--parent", help="Optional Epic/Project UUID")
+    s.add_argument("--session", help="Session UUID or conversation UID to refresh My Queue sort")
+    s.add_argument("--message", help="Message UUID (2002...) where handoff occurred")
+    s.add_argument("--who")
+    s.add_argument("--evidence", default="")
+    s.set_defaults(func=cmd_handoff)
+
+    for name, help_ in (("register", "Ensure session is registered, link or create active task, and sync hook cache"),
+                        ("switch", "Pause/complete previous session task and switch to another task atomically")):
+        s = sub.add_parser(name, help=help_)
+        s.add_argument("--session", required=True, help="Session UUID or harness conversation UID")
+        s.add_argument("--cwd", help="Session working directory for stub registration")
+        _task_flags(s)
+        if name == "switch":
+            s.add_argument("--prev-work", help="Previous task UUID (defaults to the session's cached current task)")
+            s.add_argument("--prev-state", default="suspended", choices=("", *WORK_STATES))
+            s.add_argument("--prev-outcome", default="paused", choices=("", *TASK_OUTCOMES))
+            s.add_argument("--prev-summary", help="1-sentence outcome summary for previous task")
+        s.set_defaults(func=cmd_switch if name == "switch" else cmd_register)
+
+    s = sub.add_parser("ignore", help="Mark a session as intentionally untracked (quick Q&A) in hook cache")
+    s.add_argument("--session", required=True, help="Session UUID or harness conversation UID")
+    s.add_argument("--harness")
+    s.add_argument("--who")
+    s.add_argument("--reason", default="quick question")
+    s.set_defaults(func=cmd_ignore)
+
+    s = sub.add_parser("file", help="Attach changed or referenced files to a task and/or session")
+    s.add_argument("--work", help="Work UUID")
+    s.add_argument("--session", help="Session UUID or conversation UID")
+    s.add_argument("--path", action="append", required=True, help="File path (repeatable)")
+    s.add_argument("--changed", action="store_true", default=True)
+    s.add_argument("--host")
+    s.add_argument("--who")
+    s.add_argument("--evidence", default="")
+    s.set_defaults(func=cmd_file)
+
+    s = sub.add_parser("file-link", help="Approve, reject, or reassign an unverified file link")
+    s.add_argument("link_id")
+    s.add_argument("--ruling", choices=("approve", "reject"))
+    s.add_argument("--to", help="Reassign target work or session UUID")
+    s.add_argument("--changed", type=lambda v: v.lower() in ("1", "true", "yes"))
+    s.add_argument("--who")
+    s.add_argument("--why")
+    s.set_defaults(func=cmd_file_link)
+
+    s = sub.add_parser("merge", help="Merge a duplicate task into another task")
+    s.add_argument("work_id")
+    s.add_argument("--into", required=True, help="Target work UUID")
+    s.add_argument("--who")
+    s.add_argument("--why")
+    s.set_defaults(func=cmd_merge)
+
+    s = sub.add_parser("classify", help="Trigger immediate Dagster classification for a session")
+    s.add_argument("session")
+    s.add_argument("--no-force", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_classify)
+    return p
+
+
+def resolve_api(flag: str | None) -> str:
+    api = (flag or _api_base() or "").strip().rstrip("/")
+    if not api:
+        raise LdError("no Linked Data API: pass --api, set LD_API, or configure ld_api in gppu")
+    return api
+
+
+def main(argv: list[str]) -> None:
+    args = build_parser().parse_args(argv)
+    if args.state_dir:
+        os.environ["LD_TASK_STATE_DIR"] = args.state_dir
+    try:
+        if args.cmd != "ignore":
+            args.api = resolve_api(args.api)
+        getattr(args, "func", cmd_overview)(args)
+    except LdError as exc:
+        print(f"statusline task: {exc}", file=sys.stderr)
+        sys.exit(1)

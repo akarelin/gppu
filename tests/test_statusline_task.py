@@ -1,0 +1,120 @@
+"""`statusline task`: the ld-task commands against a local stand-in for d26, and the task_state.json they share."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from statusline import ld_task, task
+from tests.test_statusline_hook import SID, UID, _isolate, ld  # noqa: F401  (fixtures)
+
+WORK = {"id": "w1", "display_name": "Fix UI", "path": "Alpha > Tracker > Fix UI", "work_state": "active", "kind": "problem",
+        "assignee": "dev-agent", "assignee_type": "agent"}
+
+
+def _d26(ld, *, work_items=None):
+    ld.routes[("GET", "/sessions?")] = {"items": [{"id": SID, "uid": UID}]}
+    ld.routes[("GET", f"/sessions/{SID}")] = {"session": {"id": SID, "uid": UID, "harness": "cc"}}
+    ld.routes[("GET", "/agents")] = {"items": []}
+    ld.routes[("GET", "/pm/work/w1")] = {"work": WORK}
+    ld.routes[("GET", "/pm/work/w2")] = {"work": {**WORK, "id": "w2", "display_name": "Next", "path": "Alpha > Next", "kind": "feature"}}
+    ld.routes[("PATCH", "/pm/work/")] = lambda body: {"work": {"work_state": body.get("work_state")}}
+    ld.routes[("PATCH", f"/pm/sessions/{SID}/current-work")] = {"ok": True}
+    ld.routes[("POST", "/pm/links")] = {"id": "l1"}
+    ld.routes[("GET", f"/pm/sessions/{SID}/files")] = {"work_items": work_items or [
+        {"work_id": "w1", "work_title": "Fix UI", "work_path": WORK["path"], "work_state": "active", "work_kind": "problem", "link_status": "active"},
+    ]}
+
+
+def _task(capsys, *argv: str) -> tuple[int, str, str]:
+    code = 0
+    try:
+        task.main(list(argv))
+    except SystemExit as exc:
+        code = exc.code
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def _entry(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "state" / "task_state.json").read_text(encoding="utf-8"))["sessions"][UID]
+
+
+def _seed(tmp_path: Path, entry: dict) -> None:
+    (tmp_path / "state").mkdir(exist_ok=True)
+    (tmp_path / "state" / "task_state.json").write_text(json.dumps({"sessions": {UID: entry}}), encoding="utf-8")
+
+
+def test_register_links_work_keeps_named_assignee_and_binds_current_work(tmp_path, capsys, monkeypatch, ld):
+    _d26(ld)
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    code, out, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--who", "agent/claude")
+
+    assert (code, err) == (0, "")
+    res = json.loads(out)
+    assert res["session_id"] == SID and res["current_work_id"] == "w1"
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert patch["work_state"] == "active" and "assignee" not in patch  # .. the named agent stays on the task
+    link = next(b for m, p, b in ld.calls if p == "/pm/links")
+    assert (link["from_id"], link["to_id"]) == (SID, "w1")
+    entry = _entry(tmp_path)
+    assert entry["active_work_id"] == "w1" and entry["active_work_ids"] == ["w1"] and entry["ignored"] is False
+    assert entry["current_work"]["path"] == WORK["path"] and [t["id"] for t in entry["tasks"]] == ["w1"]
+    assert ld_task.ld_task_stats(UID) == {"epic": "Alpha", "kind": "problem", "kind_icon": "🐛", "extra": 0}
+
+
+def test_update_completed_without_session_clears_every_cached_current_work(tmp_path, capsys, ld):
+    _d26(ld)
+    _seed(tmp_path, {"session_id": SID, "active_work_id": "w1", "active_work_ids": ["w1", "w3"], "current_work": {"id": "w1"}})
+    code, _, _ = _task(capsys, "--api", ld.url, "update", "w1", "--state", "completed")
+    assert code == 0
+    entry = _entry(tmp_path)
+    assert (entry["active_work_id"], entry["current_work"], entry["active_work_ids"]) == (None, None, ["w3"])
+
+
+def test_switch_suspends_the_cached_current_task_and_moves_d26_current_work(tmp_path, capsys, ld):
+    _d26(ld)
+    _seed(tmp_path, {"session_id": SID, "active_work_id": "w1", "current_work": {"id": "w1"}})
+    code, out, _ = _task(capsys, "--api", ld.url, "switch", "--session", UID, "--work", "w2", "--prev-summary", "paused for w2")
+    assert code == 0 and json.loads(out)["previous_updated"]
+    prev = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert (prev["work_state"], prev["outcome"], prev["outcome_summary"]) == ("suspended", "paused", "paused for w2")
+    assert next(b for m, p, b in ld.calls if p.endswith("/current-work"))["work_id"] == "w2"
+    assert _entry(tmp_path)["active_work_id"] == "w2"
+
+
+def test_handoff_with_session_clears_current_work_and_assigns_the_human(tmp_path, capsys, ld):
+    _d26(ld)
+    _seed(tmp_path, {"session_id": SID, "active_work_id": "w1", "current_work": {"id": "w1"}})
+    code, _, _ = _task(capsys, "--api", ld.url, "handoff", "w1", "--waiting-on", "review", "--summary", "built it", "--session", UID)
+    assert code == 0
+    body = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert (body["assignee_type"], body["assignee"], body["waiting_on"]) == ("human", "Alex", "review")
+    assert next(b for m, p, b in ld.calls if p.endswith("/current-work"))["work_id"] is None
+    assert _entry(tmp_path)["current_work"] is None
+
+
+def test_create_task_requires_kind(capsys, ld):
+    code, _, err = _task(capsys, "--api", ld.url, "create", "--title", "New thing")
+    assert code == 1 and "--kind is required" in err and not ld.calls
+
+
+def test_ignore_needs_no_api(tmp_path, capsys):
+    code, out, _ = _task(capsys, "ignore", "--session", UID, "--harness", "codex")
+    assert code == 0 and json.loads(out)["state"]["ignored"] is True
+    entry = _entry(tmp_path)
+    assert (entry["harness"], entry["current_work"], entry["ignore_reason"]) == ("cx", None, "quick question")
+    assert ld_task.ld_task_stats(UID) == {}
+
+
+def test_no_api_is_an_error(capsys):
+    code, _, err = _task(capsys, "containers")
+    assert code == 1 and "no Linked Data API" in err
+
+
+@pytest.mark.parametrize("who, expected", [("agent/claude", ("agent", "Claude Code", "cc")), ("me", ("human", "Alex", None)),
+                                           ("agent/ld-dev", ("agent", "ld-dev", None))])
+def test_assignee_from_who(who, expected):
+    assert task.assignee_from_who(who) == expected
