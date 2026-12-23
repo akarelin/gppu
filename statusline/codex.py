@@ -178,15 +178,12 @@ def mcp_respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if params.get("uri") != CODEX_RESOURCE_URI:
             raise ValueError("Unknown resource URI")
         state = params.get("_meta", {}).get("com.openai/codex-statusline-state", {})
-        return {
-            "contents": [
-                {
-                    "uri": CODEX_RESOURCE_URI,
-                    "mimeType": "application/json",
-                    "text": json.dumps(render_codex(state), ensure_ascii=False),
-                }
-            ]
-        }
+        text = json.dumps(render_codex(state), ensure_ascii=False)
+        rate_limits = (state.get("account") or {}).get("rate_limits")
+        if rate_limits:
+            from statusline.quota_push import extract_codex_rate_limits, push_due
+            push_due("openai", extract_codex_rate_limits, rate_limits)
+        return {"contents": [{"uri": CODEX_RESOURCE_URI, "mimeType": "application/json", "text": text}]}
     raise KeyError(method)
 
 

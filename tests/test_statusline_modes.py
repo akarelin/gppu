@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from statusline import agy, codex, ld_task, status_line
+from statusline import agy, codex, ld_task, quota_push, status_line
 
 
 def _plain(text: str) -> str:
@@ -27,6 +27,7 @@ def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.delenv("LD_API", raising=False)
     monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "_sl_cache"))
     monkeypatch.setattr(ld_task, "glob", lambda _key: None)
+    monkeypatch.setattr(quota_push, "AGY_DAEMON", tmp_path / "agy-daemon")  # .. never this host's Antigravity hub
 
 
 def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypatch):

@@ -441,4 +441,6 @@ def run_agy() -> None:
         return
     out = format_agy_line(data)
     if out:
-        print(out)
+        print(out, flush=True)
+    from statusline.quota_push import discover_agy_quotas, push_due
+    push_due("google", discover_agy_quotas)

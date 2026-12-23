@@ -12,10 +12,12 @@ callers control transaction boundaries cleanly.
 from __future__ import annotations
 
 import json
+import os
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -928,16 +930,420 @@ def archive_session(
     return dict(row)
 
 
+# region - quotas and usage
+# .. Quota snapshots pushed by `statusline` (Claude Code, Codex, Antigravity) land in `sessions.quotas`; token usage the
+# .. hook sends with live-ingest is each session's total so far in `sessions.sessions.data->'usage'`. Rates live in the
+# .. caller's pricing YAML (`models: {name: {input, output, cache_read, cache_write}}` in USD per 1M tokens, `aliases`).
+# endregion
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+_RATE_OF = (("input_tokens", "input"), ("output_tokens", "output"), ("cache_read_tokens", "cache_read"),
+            ("cache_write_tokens", "cache_write"))
+QUOTA_DEDUPE_SECONDS = 30
+QUOTA_RETENTION_DAYS = 30
+QUOTA_PRUNE_EVERY_SECONDS = 3600
+BURN_MIN_MINUTES = 15
+BURN_MAX_MINUTES = 60
+SAME_RESET_SECONDS = 300  # .. Codex derives resets_at from a countdown, so one window's snapshots differ by seconds
+USAGE_WINDOWS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "6h": timedelta(hours=6),
+                 "24h": timedelta(hours=24), "7d": timedelta(days=7)}
+USAGE_GROUPS = ("host", "agent", "session", "model", "harness")
+TOP_SESSIONS = 15
+
+
+def load_pricing_table(pricing_path: str | None = None) -> dict[str, Any]:
+    """The pricing YAML at `pricing_path` or `LLM_PRICING_PATH`, with `pricing_error` None; without a path or with an
+    unreadable file, no models and the reason in `pricing_error`."""
+    path = pricing_path or os.environ.get("LLM_PRICING_PATH")
+    if not path:
+        return {"models": {}, "aliases": {}, "pricing_error": "no pricing table: pass pricing_path or set LLM_PRICING_PATH"}
+    import yaml
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            table = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        return {"models": {}, "aliases": {}, "pricing_error": f"{path}: {exc}"}
+    if not isinstance(table, dict) or not isinstance(table.get("models"), dict):
+        return {"models": {}, "aliases": {}, "pricing_error": f"{path}: no `models` mapping"}
+    return {**table, "models": {str(k).lower(): v for k, v in table["models"].items()},
+            "aliases": {str(k).lower(): str(v).lower() for k, v in (table.get("aliases") or {}).items()},
+            "pricing_error": None}
+
+
+def model_rates(model: str, pricing: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Rates of `model`: its alias's or its own name exactly, else the longest model name it starts with."""
+    models = pricing.get("models") or {}
+    name = str(model or "").strip().lower()
+    name = (pricing.get("aliases") or {}).get(name, name)
+    if name in models:
+        return models[name]
+    best = max((k for k in models if name.startswith(k)), key=len, default=None)
+    return models[best] if best else None
+
+
+def estimate_cost_usd(by_model: Mapping[str, Mapping[str, Any]], pricing: Mapping[str, Any]) -> dict[str, Any]:
+    """List-price cost of `{model: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens}}`."""
+    model_costs: dict[str, float] = {}
+    unpriced: list[str] = []
+    for model, row in (by_model or {}).items():
+        rates = model_rates(model, pricing)
+        if rates is None:
+            unpriced.append(model)
+            continue
+        model_costs[model] = round(sum(int(row.get(k) or 0) * float(rates.get(r) or 0) for k, r in _RATE_OF) / 1_000_000, 6)
+    return {"estimated_cost_usd": round(sum(model_costs.values()), 6), "model_costs": model_costs,
+            "unpriced_models": sorted(unpriced)}
+
+
+def ensure_quotas_schema(con: Any) -> None:
+    with con.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions.quotas (
+                id BIGSERIAL PRIMARY KEY,
+                provider TEXT NOT NULL,
+                harness TEXT,
+                bucket TEXT NOT NULL,
+                window_label TEXT NOT NULL,
+                used_pct DOUBLE PRECISION,
+                remaining_pct DOUBLE PRECISION,
+                resets_at TIMESTAMPTZ,
+                host TEXT,
+                account TEXT,
+                captured_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                raw_json JSONB
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_quotas_latest "
+            "ON sessions.quotas (provider, bucket, window_label, captured_at DESC)"
+        )
+
+
+def _ts_or_none(val: Any, label: str) -> datetime | None:
+    if val in (None, ""):
+        return None
+    if isinstance(val, (int, float)):
+        return datetime.fromtimestamp(float(val), UTC)
+    try:
+        ts = datetime.fromisoformat(str(val).strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {val!r}") from exc
+    return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
+def normalize_quota_snapshot(raw: Any) -> dict[str, Any]:
+    """A pushed snapshot checked: provider, bucket and window_label named, a used or remaining percentage given (the
+    other derived), timestamps as ISO text or epoch seconds."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"snapshot is not an object: {raw!r}")
+    snap: dict[str, Any] = {}
+    for key in ("provider", "bucket", "window_label"):
+        snap[key] = str(raw.get(key) or "").strip()
+        if not snap[key]:
+            raise ValueError(f"snapshot has no {key}: {dict(raw)!r}")
+    for key in ("harness", "host", "account"):
+        snap[key] = str(raw.get(key) or "").strip() or None
+    pct = {}
+    for key in ("used_pct", "remaining_pct"):
+        val = raw.get(key)
+        try:
+            pct[key] = None if val is None else float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"snapshot {key} is not a number: {val!r}") from exc
+    if pct["used_pct"] is None and pct["remaining_pct"] is None:
+        raise ValueError(f"snapshot has neither used_pct nor remaining_pct: {dict(raw)!r}")
+    snap["used_pct"] = pct["used_pct"] if pct["used_pct"] is not None else 100.0 - pct["remaining_pct"]
+    snap["remaining_pct"] = pct["remaining_pct"] if pct["remaining_pct"] is not None else 100.0 - pct["used_pct"]
+    snap["resets_at"] = _ts_or_none(raw.get("resets_at"), "resets_at")
+    snap["captured_at"] = _ts_or_none(raw.get("captured_at"), "captured_at")
+    raw_json = raw.get("raw_json")
+    if raw_json is not None and not isinstance(raw_json, (Mapping, list)):
+        raise ValueError(f"snapshot raw_json is not an object: {raw_json!r}")
+    snap["raw_json"] = raw_json
+    return snap
+
+
+def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Normalized snapshots stored, except one equal to a row of the last QUOTA_DEDUPE_SECONDS (same provider, bucket,
+    window, host, used_pct to 0.01 and reset): several hosts push one account's quota."""
+    inserted = 0
+    with con.cursor() as cur:
+        for s in snapshots:
+            cur.execute(
+                """
+                INSERT INTO sessions.quotas (provider, harness, bucket, window_label, used_pct, remaining_pct, resets_at,
+                                             host, account, captured_at, raw_json)
+                SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s::timestamptz, now()), %s::jsonb
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ONLY sessions.quotas q
+                    WHERE q.provider = %s AND q.bucket = %s AND q.window_label = %s
+                      AND q.host IS NOT DISTINCT FROM %s
+                      AND round(q.used_pct::numeric, 2) = round(%s::numeric, 2)
+                      AND q.resets_at IS NOT DISTINCT FROM %s::timestamptz
+                      AND q.captured_at > now() - make_interval(secs => %s)
+                )
+                """,
+                (s["provider"], s["harness"], s["bucket"], s["window_label"], s["used_pct"], s["remaining_pct"],
+                 s["resets_at"], s["host"], s["account"], s["captured_at"],
+                 None if s["raw_json"] is None else json.dumps(s["raw_json"]),
+                 s["provider"], s["bucket"], s["window_label"], s["host"], s["used_pct"], s["resets_at"],
+                 QUOTA_DEDUPE_SECONDS),
+            )
+            inserted += max(0, cur.rowcount or 0)
+    return {"inserted": inserted, "deduped": len(snapshots) - inserted}
+
+
+def prune_quotas(con: Any) -> int:
+    with con.cursor() as cur:
+        cur.execute("DELETE FROM ONLY sessions.quotas WHERE captured_at < now() - make_interval(days => %s)",
+                    (QUOTA_RETENTION_DAYS,))
+        return max(0, cur.rowcount or 0)
+
+
+def _epoch(val: Any) -> float | None:
+    ts = val if isinstance(val, datetime) else _ts_or_none(val, "timestamp")
+    return ts.timestamp() if ts else None
+
+
+def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, resets_at: Any, captured_at: Any,
+               now: datetime) -> dict[str, Any]:
+    """Burn rate of one quota from its snapshots `[(captured_at, used_pct, resets_at), ...]`: the slope from the earliest
+    snapshot of the same window within BURN_MAX_MINUTES before the latest, once they span BURN_MIN_MINUTES; the
+    exhaustion that slope projects; seconds since the latest snapshot."""
+    latest_t = _epoch(captured_at)
+    reset_t = _epoch(resets_at)
+    out: dict[str, Any] = {"burn_rate_pct_per_hr": None, "projected_exhaustion_at": None, "exhausts_before_reset": None,
+                           "stale_seconds": round(now.timestamp() - latest_t, 1) if latest_t else None}
+    same = []
+    for t_raw, used, r_raw in history:
+        t, r = _epoch(t_raw), _epoch(r_raw)
+        if t is None or used is None or latest_t is None or not 0 <= latest_t - t <= BURN_MAX_MINUTES * 60:
+            continue
+        if (r is None) != (reset_t is None) or (r is not None and abs(r - reset_t) > SAME_RESET_SECONDS):
+            continue
+        same.append((t, float(used)))
+    if used_pct is None or not same:
+        return out
+    t0, used0 = min(same)
+    hours = (latest_t - t0) / 3600
+    if hours * 60 < BURN_MIN_MINUTES:
+        return out
+    rate = (float(used_pct) - used0) / hours
+    out["burn_rate_pct_per_hr"] = round(rate, 3)
+    if rate > 0:
+        exhaust = latest_t + max(0.0, 100.0 - float(used_pct)) / rate * 3600
+        out["projected_exhaustion_at"] = datetime.fromtimestamp(exhaust, UTC).isoformat()
+        out["exhausts_before_reset"] = exhaust < reset_t if reset_t else True
+    return out
+
+
+def list_quotas(con: Any, *, now: datetime | None = None) -> dict[str, Any]:
+    """The latest snapshot of each `(provider, bucket, window_label)` with its burn rate, and per provider the quota
+    with the least headroom."""
+    now = now or datetime.now(UTC)
+    # ponytail: DISTINCT ON walks the whole index; a table of latest rows per key if 30 days of snapshots get slow
+    rows = _exec_rows(
+        con,
+        """
+        WITH latest AS (
+            SELECT DISTINCT ON (provider, bucket, window_label) *
+            FROM ONLY sessions.quotas
+            ORDER BY provider, bucket, window_label, captured_at DESC
+        )
+        SELECT l.provider, l.harness, l.bucket, l.window_label, l.used_pct, l.remaining_pct, l.resets_at, l.host,
+               l.account, l.captured_at, l.raw_json, coalesce(h.history, '[]'::json) AS history
+        FROM latest l
+        LEFT JOIN LATERAL (
+            SELECT json_agg(json_build_array(q.captured_at, q.used_pct, q.resets_at) ORDER BY q.captured_at) AS history
+            FROM ONLY sessions.quotas q
+            WHERE q.provider = l.provider AND q.bucket = l.bucket AND q.window_label = l.window_label
+              AND q.captured_at >= l.captured_at - make_interval(mins => %s)
+        ) h ON true
+        ORDER BY l.provider, l.bucket, l.window_label
+        """,
+        (BURN_MAX_MINUTES,),
+    )
+    items: list[dict[str, Any]] = []
+    providers: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        history = r.get("history")
+        history = json.loads(history) if isinstance(history, str) else history or []
+        item = {k: r.get(k) for k in ("provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct",
+                                      "host", "account", "raw_json")}
+        item["resets_at"] = _iso_or_none(r.get("resets_at"))
+        item["captured_at"] = _iso_or_none(r.get("captured_at"))
+        item.update(quota_burn(history, used_pct=r.get("used_pct"), resets_at=r.get("resets_at"),
+                               captured_at=r.get("captured_at"), now=now))
+        items.append(item)
+        if item["remaining_pct"] is None:
+            continue
+        head = providers.get(item["provider"])
+        if head is None or item["remaining_pct"] < head["min_remaining_pct"]:
+            providers[item["provider"]] = {
+                "min_remaining_pct": item["remaining_pct"], "bucket": item["bucket"], "window_label": item["window_label"],
+                "resets_at": item["resets_at"], "burn_rate_pct_per_hr": item["burn_rate_pct_per_hr"],
+                "projected_exhaustion_at": item["projected_exhaustion_at"], "stale_seconds": item["stale_seconds"],
+            }
+    return {"generated_at": now.isoformat(), "items": items, "providers": providers}
+
+
+def _tokens(row: Mapping[str, Any]) -> int:
+    return sum(int(row.get(k) or 0) for k in USAGE_KEYS)
+
+
+def usage_report(con: Any, *, window: str = "24h", group_by: str = "host", pricing: Mapping[str, Any] | None = None,
+                 litellm_spend_fn: Callable[..., Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """Token usage and its list-price cost over sessions active in `window`, grouped by `group_by`: fleet totals, each
+    group's share, the top sessions; `litellm_spend` from `litellm_spend_fn(window=, since=)` when given."""
+    if window not in USAGE_WINDOWS:
+        raise ValueError(f"window must be one of {', '.join(USAGE_WINDOWS)}: {window!r}")
+    if group_by not in USAGE_GROUPS:
+        raise ValueError(f"group_by must be one of {', '.join(USAGE_GROUPS)}: {group_by!r}")
+    pricing = pricing if pricing is not None else load_pricing_table()
+    now = now or datetime.now(UTC)
+    since = now - USAGE_WINDOWS[window]
+    rows = _exec_rows(
+        con,
+        """
+        SELECT s.id::text AS id,
+               s.meta->>'uid' AS uid,
+               lower(coalesce(NULLIF(trim(s.data->>'host'), ''), NULLIF(trim(s.meta->>'host'), ''), '')) AS host,
+               coalesce(NULLIF(trim(s.meta->>'harness'), ''), NULLIF(trim(s.kind), ''), 'unknown') AS harness,
+               coalesce(s.meta->>'display_name', s.data->>'title', s.data->>'topic', s.meta->>'uid') AS title,
+               s.parent_id::text AS parent_id,
+               (s.parent_id IS NOT NULL OR s.data->>'subagent' = 'true') AS subagent,
+               s.data->'models' AS models,
+               s.data->'usage' AS usage,
+               ag.agent
+        FROM ONLY sessions.sessions s
+        LEFT JOIN LATERAL (
+            SELECT coalesce(e.meta->>'slug', e.data->>'slug', e.title) AS agent
+            FROM ONLY ld.links l
+            JOIN ONLY ld.entities e ON e.id = l.from_id
+            WHERE l.to_id IN (s.id, s.parent_id) AND e.type = 'agent'
+              AND l.type IN ('canonical_session', 'active_session', 'agent_session')
+              AND (coalesce(l.flags, 0) & %s) = 0 AND (coalesce(e.flags, 0) & %s) = 0
+            ORDER BY (l.to_id = s.id) DESC
+            LIMIT 1
+        ) ag ON true
+        WHERE jsonb_typeof(s.data->'usage') = 'object'
+          AND (coalesce(s.flags, 0) & %s) = 0
+          AND greatest(upper(s.span), s.updated) >= %s
+        """,
+        (INACTIVE_MASK, INACTIVE_MASK, FLAG_DELETED, since),
+    )
+    totals: dict[str, Any] = {"sessions": 0, **dict.fromkeys(USAGE_KEYS, 0), "estimated_cost_usd": 0.0}
+    groups: dict[str, dict[str, Any]] = {}
+    sessions: list[dict[str, Any]] = []
+    unpriced: set[str] = set()
+    for r in rows:
+        usage = r.get("usage")
+        usage = json.loads(usage) if isinstance(usage, str) else usage or {}
+        by_model = usage.get("by_model") if isinstance(usage.get("by_model"), Mapping) else {}
+        cost = estimate_cost_usd(by_model, pricing)
+        unpriced.update(cost["unpriced_models"])
+        harness = normalize_harness(str(r.get("harness") or "")) or str(r.get("harness") or "unknown")
+        session = {
+            "id": r["id"], "uid": r.get("uid"), "host": r.get("host") or "", "harness": harness,
+            "agent": r.get("agent"), "title": r.get("title"), "subagent": bool(r.get("subagent")),
+            "parent_id": r.get("parent_id"), "models": sorted(by_model) or list(r.get("models") or []),
+            **{k: int(usage.get(k) or 0) for k in USAGE_KEYS}, "estimated_cost_usd": cost["estimated_cost_usd"],
+        }
+        sessions.append(session)
+        totals["sessions"] += 1
+        totals["estimated_cost_usd"] += session["estimated_cost_usd"]
+        for k in USAGE_KEYS:
+            totals[k] += session[k]
+        if group_by == "model":
+            parts = [(m, row, cost["model_costs"].get(m, 0.0)) for m, row in by_model.items()]
+        else:
+            key = session["id"] if group_by == "session" else session[group_by] or "(none)"
+            parts = [(key, session, session["estimated_cost_usd"])]
+        for key, row, part_cost in parts:
+            g = groups.setdefault(str(key), {"key": str(key), "sessions": 0, **dict.fromkeys(USAGE_KEYS, 0),
+                                             "estimated_cost_usd": 0.0})
+            g["sessions"] += 1
+            g["estimated_cost_usd"] += part_cost
+            for k in USAGE_KEYS:
+                g[k] += int(row.get(k) or 0)
+    total_cost, total_tokens = totals["estimated_cost_usd"], _tokens(totals)
+    for g in groups.values():
+        g["estimated_cost_usd"] = round(g["estimated_cost_usd"], 6)
+        g["cost_share_pct"] = round(100 * g["estimated_cost_usd"] / total_cost, 2) if total_cost else None
+        g["token_share_pct"] = round(100 * _tokens(g) / total_tokens, 2) if total_tokens else None
+    totals["estimated_cost_usd"] = round(total_cost, 6)
+    report: dict[str, Any] = {
+        "window": window, "group_by": group_by, "since": since.isoformat(), "generated_at": now.isoformat(),
+        "totals": totals,
+        "groups": sorted(groups.values(), key=lambda g: (-g["estimated_cost_usd"], -_tokens(g), g["key"])),
+        "top_sessions": sorted(sessions, key=lambda s: (-s["estimated_cost_usd"], -_tokens(s)))[:TOP_SESSIONS],
+        "unpriced_models": sorted(unpriced), "pricing_error": pricing.get("pricing_error"),
+    }
+    if litellm_spend_fn is not None:
+        try:
+            report["litellm_spend"], report["litellm_error"] = litellm_spend_fn(window=window, since=since), None
+        except Exception as exc:  # .. declared recovery: the token report stands; the spend source's failure is shown
+            report["litellm_spend"], report["litellm_error"] = None, f"{type(exc).__name__}: {exc}"
+    return report
+# endregion
+
+
 def register_session_manager_routes(
     app: Any,
     connect: Callable[[], AbstractContextManager[Any]],
     *,
     prefix: str = DEFAULT_ROUTE_PREFIX,
+    pricing_path: str | None = None,
+    litellm_spend_fn: Callable[..., Any] | None = None,
 ) -> None:
-    """Mount the shared SessionManager API routes onto any FastAPI app over Postgres `d26`."""
+    """Mount the shared SessionManager API routes onto any FastAPI app over Postgres `d26`.
+
+    `pricing_path` (else `LLM_PRICING_PATH`) prices `GET {prefix}/usage`, read on each request; `litellm_spend_fn(window=,
+    since=)` adds the billed spend LiteLLM recorded."""
     from fastapi import Body, HTTPException, Query
 
     base = "/" + prefix.strip("/")
+    quota_state: dict[str, Any] = {"schema": False, "pruned_at": None}
+
+    def quotas_ready(con: Any) -> None:
+        if not quota_state["schema"]:
+            ensure_quotas_schema(con)
+            con.commit()
+            quota_state["schema"] = True
+
+    @app.post(f"{base}/quotas")
+    def sm_push_quotas(body: Any = Body(...)) -> dict[str, Any]:
+        raw = body.get("snapshots") if isinstance(body, Mapping) and "snapshots" in body else body
+        raw = [raw] if isinstance(raw, Mapping) else raw
+        if not isinstance(raw, list) or not raw:
+            raise HTTPException(422, "body must be {\"snapshots\": [...]} or one snapshot object")
+        try:
+            snaps = [normalize_quota_snapshot(s) for s in raw]
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        with connect() as con:
+            quotas_ready(con)
+            res: dict[str, Any] = insert_quota_snapshots(con, snaps)
+            if quota_state["pruned_at"] is None or time.monotonic() - quota_state["pruned_at"] > QUOTA_PRUNE_EVERY_SECONDS:
+                res["pruned"] = prune_quotas(con)
+                quota_state["pruned_at"] = time.monotonic()
+            con.commit()
+            return res
+
+    @app.get(f"{base}/quotas")
+    def sm_list_quotas() -> dict[str, Any]:
+        with connect() as con:
+            quotas_ready(con)
+            return list_quotas(con)
+
+    @app.get(f"{base}/usage")
+    def sm_usage(window: str = "24h", group_by: str = "host") -> dict[str, Any]:
+        if window not in USAGE_WINDOWS or group_by not in USAGE_GROUPS:
+            raise HTTPException(422, f"window is one of {', '.join(USAGE_WINDOWS)}; group_by one of {', '.join(USAGE_GROUPS)}")
+        with connect() as con:
+            return usage_report(con, window=window, group_by=group_by, pricing=load_pricing_table(pricing_path),
+                                litellm_spend_fn=litellm_spend_fn)
 
     @app.get(f"{base}/sessions")
     def sm_list_sessions(

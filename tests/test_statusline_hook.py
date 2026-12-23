@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from statusline import clean, hook, ld_task
+from statusline import clean, hook, ld_task, quota_push
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 UID = "11111111-2222-4333-8444-555555555555"
@@ -64,6 +64,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(ld_task, "glob", lambda _key: None)
+    monkeypatch.setattr(quota_push, "AGY_DAEMON", tmp_path / "agy-daemon")  # .. never this host's Antigravity hub
 
 
 def _d26(ld, *, files=None, ingest_status=200):

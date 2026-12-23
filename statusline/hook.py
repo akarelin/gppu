@@ -8,6 +8,9 @@ Each event runs independent steps; a failing step is reported (stderr, exit 1) a
   `<ld-task-context>` injected, with `<ld-agent-identity>` for a persistent agent's session.
 - clean: at SessionEnd with `--clean-empty`, after its export, a transcript nobody typed in is moved to the archive
   (`statusline clean`).
+- quotas: Antigravity's quotas from its local hub, and Codex `rate_limits` from its transcript, to
+  `POST {api}/sessions/manager/quotas` at most once a minute (`statusline/quota_push.py`). Live-ingest bodies carry the
+  session's token `usage` so far and the last `rate_limits`.
 Stdlib only: hooks fire on every prompt.
 """
 
@@ -27,6 +30,7 @@ from urllib.parse import urlencode
 from uuid import UUID, uuid5
 
 from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _is_open_task, _parse_ts, _state_file
+from statusline.quota_push import discover_agy_quotas, extract_codex_rate_limits, push_due
 from statusline.task import (
     UUID_RE, _strings, agents, api_call, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
     work_summary, write_json,
@@ -57,6 +61,8 @@ CC_INJECTED = ("Another Claude session sent a message", "<teammate-message", "<c
 NON_CODING_KINDS = frozenset({"pm", "architect", "business", "intake", "ux"})
 NON_CODING_SLUGS = frozenset({"pm", "architect", "business-agent", "ld-intake", "ld-ux", "triage-agent"})
 NON_CODING_ROLES = ("project manager", "architect", "infrastructure manager", "smart home pm", "business operations", "chief of errors")
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+CX_TOTAL_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 TOPIC_STOPWORDS = frozenset("""
 the and for with that this from into onto about over under have has had was were are not but can could should would will
 just now then also only more some all any each other please make add fix update create build check show use get set run try
@@ -194,14 +200,39 @@ def cc_turn(rec: dict) -> dict:
     return {"role": "user"} if rec.get("promptSource") == "sdk" else {"role": "user", "turn": "prompt"}
 
 
+def add_usage(usage: dict[str, Any], model: Any, *counts: Any) -> None:
+    """`counts` (USAGE_KEYS order) added to `usage`'s totals and to its `by_model` row of `model`."""
+    counts = tuple(max(0, int(c or 0)) for c in counts)
+    if not any(counts):
+        return
+    row = usage.setdefault("by_model", {}).setdefault(str(model or "unknown"), dict.fromkeys(USAGE_KEYS, 0))
+    for key, n in zip(USAGE_KEYS, counts):
+        row[key] += n
+        usage[key] = usage.get(key, 0) + n
+
+
+def merge_usage(total: dict[str, Any], more: dict[str, Any]) -> dict[str, Any]:
+    out = {**total, "by_model": {m: dict(r) for m, r in (total.get("by_model") or {}).items()}}
+    for model, row in (more.get("by_model") or {}).items():
+        add_usage(out, model, *(row.get(k) for k in USAGE_KEYS))
+    return out if out["by_model"] else {}
+
+
 def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, int]], *, cx_has_resp_user: bool = False,
-                cx_has_resp_asst: bool = False) -> tuple[list[tuple[dict, int, int]], dict]:
-    """`(turns, hints)` of `(record, end_byte, line_no)` records, without duplicating Codex envelopes."""
-    cwd = title = last_ts = parent_uid = None
+                cx_has_resp_asst: bool = False, usage_cursor: dict | None = None) -> tuple[list[tuple[dict, int, int]], dict]:
+    """`(turns, hints)` of `(record, end_byte, line_no)` records, without duplicating Codex envelopes.
+
+    `hints["usage"]` holds the records' tokens; `usage_cursor` carries what the next records need from these: the Codex
+    model and running total (its token_count events repeat totals, so only the growth counts) and the id of the last
+    Claude Code message counted (one response is written as a record per content block, each with the same usage).
+    `hints["rate_limits"]` is the last Codex `rate_limits` seen."""
+    cwd = title = last_ts = parent_uid = rate_limits = None
     subagent = False
     has_user, has_asst = cx_has_resp_user, cx_has_resp_asst
     asst_ids: set[str] = set()
     asst_texts: set[str] = set()
+    usage: dict[str, Any] = {}
+    cursor = dict(usage_cursor or {})
     for rec, _, _ in records:
         ts = rec.get("timestamp") or rec.get("ts") or rec.get("created_at")
         if isinstance(ts, str) and ts.strip():
@@ -213,6 +244,8 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                 subagent, parent_uid = True, m.group(1).lower()
             if (m := AGY_CWD_RE.search(text)) and m.group(1).strip():
                 cwd = m.group(1).strip()
+        elif harness == "agy" and rtype.upper() == "PLANNER_RESPONSE":
+            add_usage(usage, rec.get("model"), *(rec.get(k) for k in USAGE_KEYS))
         elif harness == "cc":
             if rec.get("cwd"):
                 cwd = str(rec["cwd"])
@@ -220,8 +253,30 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                 value = rec.get("customTitle") or rec.get("aiTitle") or rec.get("agentName")
                 if value and str(value).strip():
                     title = str(value).strip()
+            msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+            repeat = bool(msg.get("id")) and msg.get("id") == cursor.get("cc_message")
+            if rtype == "assistant" and isinstance(u := msg.get("usage"), dict) and not repeat:
+                cursor["cc_message"] = msg.get("id")
+                add_usage(usage, msg.get("model"), u.get("input_tokens"), u.get("output_tokens"),
+                          u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"))
         elif harness == "cx":
             payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            if rtype in ("session_meta", "turn_context") and payload.get("model"):
+                cursor["cx_model"] = str(payload["model"])
+            if rtype == "event_msg" and payload.get("type") == "token_count":
+                if isinstance(payload.get("rate_limits"), dict):
+                    rate_limits = payload["rate_limits"]
+                total = (payload.get("info") or {}).get("total_token_usage")
+                if isinstance(total, dict):
+                    now = {k: int(total.get(k) or 0) for k in CX_TOTAL_KEYS}
+                    before = cursor.get("cx_total") or {}
+                    if any(now[k] < int(before.get(k) or 0) for k in CX_TOTAL_KEYS):
+                        before = {}  # .. the running total restarted
+                    d = {k: now[k] - int(before.get(k) or 0) for k in CX_TOTAL_KEYS}
+                    cursor["cx_total"] = now
+                    # .. OpenAI's input_tokens include the cached ones; here input is the uncached part, as Anthropic counts it
+                    add_usage(usage, cursor.get("cx_model"), d["input_tokens"] - d["cached_input_tokens"], d["output_tokens"],
+                              d["cached_input_tokens"], 0)
             if rtype == "session_meta" and payload.get("cwd"):
                 cwd = str(payload["cwd"])
             elif rtype == "response_item" and payload.get("type") in (None, "message"):
@@ -292,7 +347,8 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                     ):
                         add({"role": "assistant"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no))
     return turns, {"cwd": cwd, "title": title, "last_ts": last_ts, "subagent": subagent, "parent_uid": parent_uid,
-                   "cx_has_resp_user": has_user, "cx_has_resp_asst": has_asst}
+                   "cx_has_resp_user": has_user, "cx_has_resp_asst": has_asst, "usage": usage, "rate_limits": rate_limits,
+                   "usage_cursor": cursor}
 # endregion
 
 
@@ -367,9 +423,15 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
             if isinstance(rec, dict):
                 records.append((rec, at, line_no))
 
+    prev_cursor = {} if restarted else prev.get("usage_cursor") or {}
     turns, hints = parse_turns(harness, session_id, records,
                                cx_has_resp_user=not restarted and bool(prev.get("cx_has_resp_user")),
-                               cx_has_resp_asst=not restarted and bool(prev.get("cx_has_resp_asst")))
+                               cx_has_resp_asst=not restarted and bool(prev.get("cx_has_resp_asst")), usage_cursor=prev_cursor)
+    # .. usage is the session's total so far, so a replay or a retried part never adds twice; lines without a turn add
+    # .. to it in state.json and it goes with the next turn sent
+    prev_usage = {} if restarted else prev.get("usage") or {}
+    usage = merge_usage(prev_usage, hints["usage"])
+    tally = {k: v for k, v in (("usage", usage), ("rate_limits", hints["rate_limits"])) if v}
     cwd = hints["cwd"] or cwd_hint or prev.get("cwd")
     title = hints["title"] or prev.get("title")
     last_ts = hints["last_ts"] or prev.get("last_ts")
@@ -390,21 +452,30 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
             chunk = turns[idx:idx + CHUNK]
             last = idx + CHUNK >= len(turns)
             api_call(api, "POST", "/sessions/live-ingest",
-                     {**base, "status": "completed" if ended and last else "active", "messages": [t[0] for t in chunk]},
+                     {**base, "status": "completed" if ended and last else "active", "messages": [t[0] for t in chunk],
+                      **(tally if last else {})},
                      timeout=API_TIMEOUT)
             committed_bytes, committed_lines = (at, line_no) if last else (chunk[-1][1], chunk[-1][2])
     elif ended or (hints["title"] and hints["title"] != prev.get("title")):
-        body = {**base, "status": "completed" if ended else "active", "messages": []}
+        body = {**base, "status": "completed" if ended else "active", "messages": [], **tally}
         if ended and last_ts:
             body["ended_at"] = last_ts
         api_call(api, "POST", "/sessions/live-ingest", body, timeout=API_TIMEOUT)
+
+    cursor = hints["usage_cursor"]
+    if committed_bytes < at:  # .. the deadline left lines for the next event: their tokens are counted then
+        sent = parse_turns(harness, session_id, [r for r in records if r[1] <= committed_bytes], usage_cursor=prev_cursor)[1]
+        usage, cursor = merge_usage(prev_usage, sent["usage"]), sent["usage_cursor"]
 
     # .. Re-read right before writing so concurrent hooks of other sessions are kept.
     state = load_json(state_path)
     state[key] = {"bytes": committed_bytes, "lines": committed_lines, "cwd": cwd, "title": title, "last_ts": last_ts,
                   "subagent": subagent, "parent_uid": parent_uid,
-                  "cx_has_resp_user": hints["cx_has_resp_user"], "cx_has_resp_asst": hints["cx_has_resp_asst"]}
+                  "cx_has_resp_user": hints["cx_has_resp_user"], "cx_has_resp_asst": hints["cx_has_resp_asst"],
+                  "usage": usage, "usage_cursor": cursor}
     write_json(state_path, state)
+    if hints["rate_limits"]:
+        push_due("openai", extract_codex_rate_limits, hints["rate_limits"], api_url=api)
 
 
 def export(p: dict[str, Any], hook: dict[str, Any], args: argparse.Namespace) -> None:
@@ -806,6 +877,11 @@ def main(argv: list[str]) -> None:
         text = context(p, hook, args.api)
     except Exception as exc:
         errors.append(f"context: {exc}")
+    if p["agy"]:
+        try:
+            push_due("google", discover_agy_quotas, api_url=args.api)
+        except Exception as exc:
+            errors.append(f"quotas: {exc}")
     transcript = Path(p["transcript"])
     if args.clean_empty and p["event"] == "SessionEnd" and transcript.is_file() and not errors:
         from statusline.clean import archive_ended  # .. after the export, so Linked Data has every line first

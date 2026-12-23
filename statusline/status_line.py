@@ -411,6 +411,9 @@ def main(argv=None):
     line2 = _render_template(LINE2, ctx)
     if line2:
         print(f"{LINE2_INDENT}{line2}")
+    if data.get("rate_limits"):
+        from statusline.quota_push import extract_claude_rate_limits, push_due
+        push_due("anthropic", extract_claude_rate_limits, data)
 
 
 if __name__ == "__main__":
