@@ -30,11 +30,11 @@ from urllib.parse import urlencode
 from uuid import UUID, uuid5
 
 from statusline.ld_task import (
-    CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _eligible_linked_tasks, _is_open_task, _parse_ts, _state_file,
+    CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _is_open_task, _parse_ts, _state_file,
 )
 from statusline.quota_push import discover_agy_quotas, extract_codex_rate_limits, push_due
 from statusline.task import (
-    UUID_RE, _strings, agents, api_call, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
+    _strings, agents, api_call, canonical_session, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
     work_summary, write_json,
 )
 
@@ -78,19 +78,16 @@ class HookError(RuntimeError):
 
 # region - hook input
 def infer_cc_or_cx(transcript: str) -> str:
-    env = os.environ
-    if env.get("CODEX_THREAD_ID") or env.get("CODEX_SANDBOX") or env.get("CODEX_HOME"):
-        return "cx"
-    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
-        return "cc"
+    """The transcript tells first: a Codex run started from Claude Code inherits its environment, and the other way round."""
     low = transcript.replace("\\", "/").lower()
     if "/.codex/" in low:
         return "cx"
     if "/.claude/" in low:
         return "cc"
-    if transcript and Path(transcript).is_file():
-        return head(Path(transcript))[0] or "cc"
-    return "cc"
+    if transcript and Path(transcript).is_file() and (harness := head(Path(transcript))[0]):
+        return harness
+    env = os.environ
+    return "cx" if env.get("CODEX_THREAD_ID") or env.get("CODEX_SANDBOX") or env.get("CODEX_HOME") else "cc"
 
 
 def parse_input(hook: dict[str, Any]) -> dict[str, Any]:
@@ -527,13 +524,12 @@ def export(p: dict[str, Any], hook: dict[str, Any], args: argparse.Namespace) ->
 
 # region - context: task_state.json synced with d26, <ld-task-context>
 def sync_current_work(entry: dict[str, Any], tasks: list[dict[str, Any]], assigned: list[dict[str, Any]],
-                      remote: dict[str, Any] | None, *, agent_slug: str | None = None
-                      ) -> tuple[str | None, list[str], dict[str, Any] | None]:
+                      remote: dict[str, Any] | None) -> tuple[str | None, list[str], dict[str, Any] | None]:
     """The session's current task, `(active_work_id, active_work_ids, current_work)`.
 
     A newer local choice (written by `statusline task`) stays while open; d26's wins otherwise; closed in d26 clears it.
-    With no current task in d26, the top open verified linked task (a persistent agent's own only) is current unless d26
-    cleared it after that task was linked. Without a fresh d26 answer the local choice is kept while open."""
+    With no current task in d26 there is none: a linked task never stands in for it. Without a fresh d26 answer the local
+    choice is kept while open."""
     known = {w["id"]: w for w in (work_summary(t) for t in tasks + assigned) if w}
     if remote and remote["current_work"]:
         known[remote["current_work"]["id"]] = remote["current_work"]
@@ -558,13 +554,6 @@ def sync_current_work(entry: dict[str, Any], tasks: list[dict[str, Any]], assign
     if rem_id is None and local_open and local_ts > 0 and (
             (rem_ts > 0 and local_ts > rem_ts) or (rem_ts == 0 and time.time() - local_ts <= 15.0)):
         return local_id, [local_id], local_work
-    if rem_id is None:
-        eligible = [w for w in _eligible_linked_tasks(tasks, agent_slug=agent_slug or "") if w["id"]]
-        if eligible:
-            top = eligible[0]
-            top_link_ts = max(_parse_ts(top.get("link_updated")), _parse_ts(top.get("link_created")))
-            if rem_ts == 0 or top_link_ts > rem_ts:
-                return top["id"], [w["id"] for w in eligible], work_summary(top)
     return None, [], None
 
 
@@ -813,7 +802,8 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
         return None
     now = time.time()
     if not sid:
-        sid = uid if uid.lower().startswith("2001") and UUID_RE.match(uid) else ingest_stub(api, p["harness"], uid, p["cwd"], p["transcript"])
+        sess = canonical_session(api, uid)
+        sid = str(sess["id"]) if sess else ingest_stub(api, p["harness"], uid, p["cwd"], p["transcript"])
         agent = agent or find_agent(items, uid, sid)
 
     tasks = entry.get("tasks") or []
@@ -821,20 +811,20 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
     remote = None
     if event == "SessionStart" or not tasks or now - last_checked > TASK_REFRESH:
         remote = session_state(api, sid)
-        tasks, last_checked = remote["tasks"], now
+        sid, tasks, last_checked = remote["session_id"], remote["tasks"], now
     slug = agent["slug"] if agent else None
     assigned = (entry.get("assigned_tasks") or []) if agent else []
     assigned_checked = float(entry.get("assigned_tasks_checked_at") or 0) if agent else 0.0
     if agent and (event == "SessionStart" or entry.get("agent_slug") != slug or "assigned_tasks" not in entry or now - assigned_checked > TASK_REFRESH):
         assigned, assigned_checked = assigned_tasks(api, slug), now
 
-    active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote, agent_slug=slug)
+    active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote)
     open_tasks = [t for t in tasks if _is_open_task(t)]
     topic_switch = not agent and bool(open_tasks) and looks_like_topic_switch(latest_prompt(hook, p), open_tasks)
     cat = catalog(api) if not agent and (not open_tasks or topic_switch) else {}
     cw_updated = entry.get("current_work_updated_at")
     if remote and remote["has_current_work"] and remote.get("current_work_id") and active_id != entry.get("active_work_id"):
-        cw_updated = _parse_ts(remote["current_work_updated_at"]) or now  # .. never for a task taken from the links
+        cw_updated = _parse_ts(remote["current_work_updated_at"]) or now
     update_session(uid, {
         "session_id": sid or None,
         "harness": p["harness"],

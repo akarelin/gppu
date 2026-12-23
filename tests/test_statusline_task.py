@@ -15,7 +15,7 @@ WORK = {"id": "w1", "display_name": "Fix UI", "path": "Alpha > Tracker > Fix UI"
 
 
 def _d26(ld, *, work_items=None):
-    ld.routes[("GET", "/sessions?")] = {"items": [{"id": SID, "uid": UID}]}
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID, "harness": "cc"}}
     ld.routes[("GET", f"/sessions/{SID}")] = {"session": {"id": SID, "uid": UID, "harness": "cc"}}
     ld.routes[("GET", "/agents")] = {"items": []}
     ld.routes[("GET", "/pm/work/w1")] = {"work": WORK}
@@ -122,8 +122,7 @@ def test_assignee_from_who(who, expected):
     assert task.assignee_from_who(who) == expected
 
 
-def test_resolve_session_falls_back_to_session_files_when_search_misses(ld):
-    ld.routes[("GET", "/sessions?")] = {"items": []}
+def test_resolve_session_asks_the_route_the_hook_and_status_line_ask(ld):
     ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID}, "work_items": []}
     ld.routes[("GET", f"/sessions/{SID}")] = {"session": {"id": SID, "uid": UID, "harness": "cx"}}
     assert task.resolve_session(ld.url, UID) == {"session": {"id": SID, "uid": UID, "harness": "cx"}}
@@ -133,3 +132,17 @@ def test_resolve_session_falls_back_to_session_files_when_search_misses(ld):
     ld.routes[("GET", f"/pm/sessions/{UID}/files")] = (500, {"detail": "down"})
     with pytest.raises(task.LdError, match="HTTP 500"):
         task.resolve_session(ld.url, UID)
+
+
+def test_unknown_session_is_registered_under_its_transcripts_harness_never_a_made_up_one(tmp_path, monkeypatch, ld):
+    monkeypatch.setattr(task.Path, "home", lambda: tmp_path)
+    ld.routes[("POST", "/sessions/live-ingest")] = {"session_id": SID}
+    with pytest.raises(task.LdError, match="harness is unknown"):
+        task.ensure_session(ld.url, UID, who="agent/some-agent")
+    assert not [c for c in ld.calls if c[0] == "POST"]
+
+    log = tmp_path / ".codex" / "sessions" / "2026" / "01" / "01" / f"rollout-2026-01-01T00-00-00-{UID}.jsonl"
+    log.parent.mkdir(parents=True)
+    log.touch()
+    assert task.ensure_session(ld.url, UID, who="agent/agy") == (SID, UID, "cx")  # .. started from another harness
+    assert [b["harness"] for m, _, b in ld.calls if m == "POST"] == ["cx"]

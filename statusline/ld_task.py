@@ -1,4 +1,4 @@
-"""Linked Data task state for the status line: the session's explicit current_work, else its top open verified linked task."""
+"""Linked Data task state for the status line: the session's explicit current_work, or none between tasks."""
 
 from __future__ import annotations
 
@@ -241,9 +241,9 @@ def _extract_epic(task: dict[str, Any]) -> str:
 def _read_explicit_current_task(
     entry: dict[str, Any], *, agent_slug: str = ""
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """The session's explicit open `current_work` or `active_work_id`; without one, its top open verified linked task.
+    """The session's explicit open `current_work` or `active_work_id`, and its other open linked tasks.
 
-    Linked tasks come from `tasks` only, never the `assigned_tasks` backlog; a persistent agent sees only its own.
+    Without one the session is between tasks: a task linked earlier never stands in for it.
     """
     eff_slug = str(agent_slug or entry.get("agent_slug") or "").strip()
     by_id: dict[str, dict[str, Any]] = {}
@@ -274,9 +274,9 @@ def _read_explicit_current_task(
             if found and _is_open_task(found) and _is_verified_link(found):
                 selected = found
 
-    eligible = _eligible_linked_tasks(entry.get("tasks") or [], agent_slug=eff_slug)
     if selected is None:
-        return (eligible[0], eligible[1:]) if eligible else (None, [])
+        return None, []
+    eligible = _eligible_linked_tasks(entry.get("tasks") or [], agent_slug=eff_slug)
 
     siblings: list[dict[str, Any]] = []
     sel_id = str(selected.get("id") or "")
@@ -477,23 +477,17 @@ def _fetch_from_api_result(
                         if norm_det and _is_open_task(norm_det):
                             selected = norm_det
 
-        eligible = _eligible_linked_tasks(files_res.get("work_items") or [], agent_slug=eff_slug)
-        if selected is None:
-            selected, siblings = (eligible[0], eligible[1:]) if eligible else (None, [])
-        else:
-            siblings = [w for w in eligible if not selected.get("id") or w.get("id") != selected.get("id")]
-
-        # .. a task closed in d26 since the link was read gives way to the next open candidate
-        while selected and hydrate_selected and selected.get("id"):
-            left = deadline - time.monotonic()
-            if left <= 0.15:
-                break
+        left = deadline - time.monotonic()
+        if selected and hydrate_selected and selected.get("id") and left > 0.15:
             detail = _fetch_work_detail(str(selected["id"]), timeout=min(PROBE_TIMEOUT, left))
             if str(detail.get("work_state") or "").strip().lower() in CLOSED_STATES:
-                selected = siblings.pop(0) if siblings else None
-                continue
-            selected = {**selected, **{k: v for k, v in detail.items() if v not in (None, "", [])}}
-            break
+                selected = None
+            else:
+                selected = {**selected, **{k: v for k, v in detail.items() if v not in (None, "", [])}}
+        siblings = [
+            w for w in _eligible_linked_tasks(files_res.get("work_items") or [], agent_slug=eff_slug)
+            if w.get("id") != selected.get("id")
+        ] if selected else []
         return True, _format_selected(selected, len(siblings), siblings, agent_slug=eff_slug, detailed=detailed)
     except Exception:
         return False, {}

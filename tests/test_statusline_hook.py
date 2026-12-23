@@ -224,39 +224,45 @@ def _linked(wid: str, assignee: str, link_ts: str, *, state: str = "active", lin
             "link_created": link_ts, "assignee": assignee}
 
 
-def test_sync_current_work_keeps_the_top_open_verified_linked_task_when_d26_has_none():
-    tasks = [
-        _linked("w-old", "dev-agent", "2026-12-20T10:00:00Z"),
-        _linked("w-new", "dev-agent", "2026-12-22T10:00:00Z"),
-        _linked("w-other", "worker-dev", "2026-12-22T11:00:00Z"),
-        _linked("w-proposed", "dev-agent", "2026-12-22T12:00:00Z", link_status="new"),
-        _linked("w-done", "dev-agent", "2026-12-22T12:00:00Z", state="completed"),
-    ]
-    never_set = {"has_current_work": True, "current_work_id": None, "current_work": None, "current_work_updated_at": None}
-
-    active_id, ids, current = hook.sync_current_work({}, tasks, [], never_set)
-    assert (active_id, ids, current["path"]) == ("w-other", ["w-other", "w-new", "w-old"], "Platform > w-other")
-    assert hook.sync_current_work({}, tasks, [], never_set, agent_slug="dev-agent")[:2] == ("w-new", ["w-new", "w-old"])
-    backlog = [_linked("w-backlog", "dev-agent", "2026-12-22T12:00:00Z")]
-    assert hook.sync_current_work({}, [], backlog, never_set, agent_slug="dev-agent") == (None, [], None)
-
-    cleared = {**never_set, "current_work_updated_at": "2026-12-22T10:30:00Z"}  # .. after w-new was linked, before w-other
-    assert hook.sync_current_work({}, tasks, [], cleared, agent_slug="dev-agent") == (None, [], None)
-    assert hook.sync_current_work({}, tasks, [], cleared)[0] == "w-other"
+def test_sync_current_work_is_none_when_d26_has_none():
+    tasks = [_linked("w-new", "dev-agent", "2026-12-22T10:00:00Z")]
+    for updated in (None, "2026-12-20T10:30:00Z"):  # .. never set, or cleared before the task was linked
+        remote = {"has_current_work": True, "current_work_id": None, "current_work": None, "current_work_updated_at": updated}
+        assert hook.sync_current_work({}, tasks, [], remote) == (None, [], None)
 
 
-def test_session_start_without_d26_current_work_keeps_the_linked_task_unstamped(tmp_path, monkeypatch, capsys, ld):
+def test_session_start_uses_the_session_d26_has_and_lists_its_task_without_making_it_current(tmp_path, monkeypatch, capsys, ld):
     work = {"work_id": "w1", "work_title": "Fix UI", "work_path": "Project Alpha > Tracker > Fix UI", "work_state": "active",
             "work_kind": "problem", "link_status": "active", "link_created": "2026-12-22T10:00:00Z"}
-    _d26(ld, files={"work_items": [work], "current_work_id": None})
+    _d26(ld, files={"session": {"id": SID, "uid": UID}, "work_items": [work], "current_work_id": None})
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID}}
     payload = {"hook_event_name": "SessionStart", "session_id": UID, "source": "startup", "transcript_path": ""}
 
     code, out, _ = _run(monkeypatch, capsys, payload, "--api", ld.url)
 
     assert code == 0 and "Project Alpha > Tracker > Fix UI (id=w1" in out["hookSpecificOutput"]["additionalContext"]
     entry = _state(tmp_path)["sessions"][UID]
-    assert (entry["active_work_id"], entry["active_work_ids"], entry["current_work"]["id"]) == ("w1", ["w1"], "w1")
-    assert entry["current_work_updated_at"] is None  # .. no stamp that would look like a fresh switch
+    assert (entry["session_id"], entry["active_work_id"], entry["current_work"]) == (SID, None, None)
+    assert not [c for c in ld.calls if c[1] == "/sessions/live-ingest"]  # .. no second registration
+
+
+def test_cached_session_id_merged_into_another_row_is_replaced(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    merged = "20010101-0000-8000-8000-000000000002"
+    ld.routes[("GET", f"/pm/sessions/{merged}/files")] = {"session": {"id": SID, "uid": UID}, "work_items": [], "current_work_id": None}
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "task_state.json").write_text(json.dumps({"sessions": {UID: {"session_id": merged}}}), encoding="utf-8")
+    payload = {"hook_event_name": "SessionStart", "session_id": UID, "source": "startup", "transcript_path": ""}
+    assert _run(monkeypatch, capsys, payload, "--api", ld.url)[0] == 0
+    assert _state(tmp_path)["sessions"][UID]["session_id"] == SID
+
+
+def test_transcript_names_the_harness_before_the_environment(monkeypatch):
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert hook.infer_cc_or_cx("/home/user/.codex/sessions/2026/01/01/rollout-x.jsonl") == "cx"
+    monkeypatch.setenv("CODEX_THREAD_ID", "t")
+    assert hook.infer_cc_or_cx("/home/user/.claude/projects/-work/x.jsonl") == "cc"
+    assert hook.infer_cc_or_cx("") == "cx"
 
 
 def test_persistent_agent_context_names_the_current_session_task():

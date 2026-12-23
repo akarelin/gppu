@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
+from glob import escape
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -211,6 +212,7 @@ def session_state(api: str, sid: str) -> dict[str, Any]:
     sess = files.get("session") if isinstance(files.get("session"), dict) else {}
     return {
         "files": files,
+        "session_id": str(sess.get("id") or sid),  # .. the row d26 answered for, when `sid` was merged into another
         "tasks": tasks,
         "has_current_work": "current_work_id" in files or "current_work" in files,
         "current_work_id": current_id,
@@ -297,35 +299,46 @@ def find_agent(items: list[dict[str, Any]], *refs: str | None) -> dict[str, Any]
     return secondary
 
 
-def resolve_session(api: str, ref: str) -> dict[str, Any] | None:
+def canonical_session(api: str, ref: str) -> dict[str, Any] | None:
+    """The one session `ref` (a harness UID or a d26 id) names, as the hook, the status line and d26 all resolve it."""
     raw = ref.strip()
     if not raw:
         return None
-    if raw.lower().startswith("2001") and UUID_RE.match(raw):
-        detail = api_call(api, "GET", f"/sessions/{raw}")
-        if (detail.get("session") or {}).get("id"):
-            return detail
-    items = api_call(api, "GET", "/sessions?" + urlencode({"q": raw, "limit": 10})).get("items") or []
-    chosen = next((it for it in items if raw.lower() in (str(it.get("uid") or "").lower(), str(it.get("id") or "").lower())), None)
-    if not chosen:  # .. the search misses some harness UIDs; the session's files resolve any of its references
-        try:
-            files = api_call(api, "GET", f"/pm/sessions/{quote(raw)}/files")
-        except LdError as exc:
-            if getattr(exc.__cause__, "code", None) == 404:
-                return None
-            raise
-        sess = files.get("session") if isinstance(files.get("session"), dict) else {}
-        if not sess.get("id"):
+    try:
+        files = api_call(api, "GET", f"/pm/sessions/{quote(raw)}/files")
+    except LdError as exc:
+        if getattr(exc.__cause__, "code", None) == 404:
             return None
-        detail = api_call(api, "GET", f"/sessions/{sess['id']}")
-        return detail if (detail.get("session") or {}).get("id") else {"session": sess}
-    detail = api_call(api, "GET", f"/sessions/{chosen['id']}")
-    detail["_summary"] = chosen
-    return detail
+        raise
+    sess = files.get("session")
+    return sess if isinstance(sess, dict) and sess.get("id") else None
+
+
+def resolve_session(api: str, ref: str) -> dict[str, Any] | None:
+    sess = canonical_session(api, ref)
+    if not sess:
+        return None
+    detail = api_call(api, "GET", f"/sessions/{sess['id']}")
+    return detail if (detail.get("session") or {}).get("id") else {"session": sess}
 
 
 def session_of(detail: dict[str, Any]) -> dict[str, Any]:
-    return detail.get("session") or detail.get("_summary") or {}
+    return detail.get("session") or {}
+
+
+def transcript_harness(session_uid: str) -> str | None:
+    """The harness whose transcript of this session is on this host. A session started from another harness inherits its
+    environment, so the environment does not tell."""
+    uid, home = escape(session_uid), Path.home()
+    codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    for harness, root, pattern in (
+        ("cx", codex, f"sessions/*/*/*/rollout-*-{uid}.jsonl"),
+        ("cc", home / ".claude", f"projects/*/{uid}.jsonl"),
+        ("agy", home / ".gemini", f"antigravity*/brain/{uid}"),
+    ):
+        if next(root.glob(pattern), None):
+            return harness
+    return None
 
 
 def require_session(api: str, ref: str) -> str:
@@ -354,12 +367,12 @@ def ingest_stub(api: str, harness: str, session_uid: str, cwd: str | None = None
 def ensure_session(api: str, ref: str, *, harness: str | None = None, cwd: str | None = None, who: str | None = None) -> tuple[str, str, str]:
     """`(session_id, session_uid, harness)`, registering an active stub when d26 does not have the session yet."""
     raw = ref.strip()
-    eff_harness = harness_code(who, harness)
-    detail = resolve_session(api, raw)
-    if detail:
-        sess = session_of(detail)
-        meta = sess.get("meta") or {}
-        return str(sess.get("id") or ""), str(sess.get("uid") or meta.get("uid") or raw), str(sess.get("harness") or meta.get("harness") or eff_harness)
+    sess = canonical_session(api, raw)
+    if sess:
+        return str(sess["id"]), str(sess.get("uid") or raw), str(sess.get("harness") or harness_code(who, harness))
+    eff_harness = transcript_harness(raw) or harness_code(who, harness)
+    if eff_harness == "cli":  # .. a made-up harness makes a second row beside the one the real harness registers
+        raise LdError(f"Session {raw} is not in d26 and its harness is unknown: pass --harness (agy, cc, cx, hermes, openclaw)")
     return ingest_stub(api, eff_harness, raw, cwd), raw, eff_harness
 # endregion
 
