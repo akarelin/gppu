@@ -10,6 +10,32 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import pytest
 
+_READ_ONLY_OPTION = '-c default_transaction_read_only=on'
+
+
+def _install_readonly_postgres_guard() -> None:
+    """Enforce read-only Postgres sessions across tests so no test can ever write into a live database."""
+    try:
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict
+    except Exception:
+        return
+    if getattr(psycopg.connect, '_gppu_readonly_guard', False):
+        return
+    original_connect = psycopg.connect
+
+    def guarded_connect(conninfo: str = '', **kwargs):
+        params = conninfo_to_dict(conninfo) if conninfo else {}
+        params.update({k: v for k, v in kwargs.items() if v is not None})
+        kwargs['options'] = f"{params.get('options') or ''} {_READ_ONLY_OPTION}".strip()
+        return original_connect(conninfo, **kwargs)
+
+    guarded_connect._gppu_readonly_guard = True
+    psycopg.connect = guarded_connect
+
+
+_install_readonly_postgres_guard()
+
 
 @pytest.fixture(autouse=True)
 def no_command_line(monkeypatch):
