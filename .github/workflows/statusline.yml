@@ -66,7 +66,7 @@ jobs:
             artifact: statusline-linux-amd64
             ext: ''
           - os: macos
-            runner: macos-latest
+            runner: [self-hosted, macOS]
             artifact: statusline-macos-arm64
             ext: ''
           - os: windows
@@ -84,7 +84,7 @@ jobs:
           fetch-depth: 0
 
       - uses: actions/setup-python@v6
-        if: matrix.os != 'linux'
+        if: matrix.os == 'windows'
         with:
           python-version: '3.14'
 
@@ -105,14 +105,18 @@ jobs:
       - name: Build binary (macOS)
         if: matrix.os == 'macos'
         run: |
-          python -m venv .build-venv
-          .build-venv/bin/pip install pyinstaller jinja2 pyyaml
-          .build-venv/bin/pip install --no-deps -e .
+          rm -rf .build-venv dist build
+          "$HOME/.local/bin/uv" venv .build-venv --python "$HOME/.venv/bin/python"
+          "$HOME/.local/bin/uv" pip install --python .build-venv/bin/python pyinstaller jinja2 pyyaml
+          "$HOME/.local/bin/uv" pip install --python .build-venv/bin/python --no-deps -e .
           STATUSLINE_MODE=onedir .build-venv/bin/pyinstaller --noconfirm --clean statusline/statusline.spec
           .build-venv/bin/python statusline/pack_posix.py dist/statusline dist/${{ matrix.artifact }}
           SMOKE_DIR=$(mktemp -d)
           echo '{"session_id":"ci-smoke","cwd":"."}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_TASK_STATE_DIR="$SMOKE_DIR/ld" OPENVIKING_HOME="$SMOKE_DIR/ov" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} --agy
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" ./dist/${{ matrix.artifact }} --codex-mcp
+          ./dist/${{ matrix.artifact }} hook --help >/dev/null
+          ./dist/${{ matrix.artifact }} task --help >/dev/null
+          ./dist/${{ matrix.artifact }} clean --help >/dev/null
           rm -rf "$SMOKE_DIR"
 
       - name: Build binary (Windows)
