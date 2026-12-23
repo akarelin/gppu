@@ -57,6 +57,7 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
             },
             "s-unknown-kind": {
                 "last_checked_at": now,
+                "active_work_id": "t1",
                 "tasks": [{"id": "t1", "path": "Project Alpha > Custom", "work_state": "active", "kind": "custom"}],
             },
         },
@@ -300,3 +301,140 @@ def test_main_dispatches_agy_and_codex_mcp_flags(tmp_path, monkeypatch, capsys):
     reply = json.loads(capsys.readouterr().out.strip())
     assert reply["id"] == 7
     assert reply["result"]["serverInfo"]["name"] == "ld-statusline"
+
+
+def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agy, "_get_git", lambda _cwd: {})
+    monkeypatch.setattr(agy, "_get_ov", lambda _sid: {})
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "dev-host")
+    monkeypatch.setattr(codex.socket, "gethostname", lambda: "dev-host")
+
+    now = time.time()
+    _write_state(
+        tmp_path,
+        {
+            "s-agent-idle": {
+                "last_checked_at": now,
+                "agent_slug": "coordinator",
+                "active_work_id": None,
+                "current_work": None,
+                "tasks": [
+                    {
+                        "id": "w-delegated",
+                        "title": "Delegated worker item",
+                        "path": "Platform > Core > Delegated worker item",
+                        "work_state": "in_progress",
+                        "kind": "problem",
+                        "assignee": "worker-dev",
+                        "assignee_type": "agent",
+                    }
+                ],
+            },
+            "s-agent-own": {
+                "last_checked_at": now,
+                "agent_slug": "planner-pm",
+                "active_work_id": "w-own",
+                "current_work": {
+                    "id": "w-own",
+                    "title": "Plan quarterly milestones",
+                    "work_path": "Platform > Roadmap > Plan quarterly milestones",
+                    "work_state": "in_progress",
+                    "work_kind": "plan",
+                    "assignee": "planner-pm",
+                    "assignee_type": "agent",
+                },
+            },
+            "s-agent-delegated": {
+                "last_checked_at": now,
+                "agent_slug": "planner-pm",
+                "active_work_id": "w-del",
+                "current_work": {
+                    "id": "w-del",
+                    "title": "Ship durable queue",
+                    "work_path": "Platform > Queue > Ship durable queue",
+                    "work_state": "active",
+                    "work_kind": "problem",
+                    "assignee": "worker-dev",
+                    "assignee_type": "agent",
+                },
+            },
+            "s-agent-human": {
+                "last_checked_at": now,
+                "agent_slug": "planner-pm",
+                "active_work_id": "w-hum",
+                "current_work": {
+                    "id": "w-hum",
+                    "title": "Approve design spec",
+                    "work_path": "Platform > Specs > Approve design spec",
+                    "work_state": "active",
+                    "work_kind": "plan",
+                    "assignee": "Reviewer",
+                    "assignee_type": "human",
+                    "waiting_on": "Sign-off",
+                },
+            },
+            "s-regular-other-agent": {
+                "last_checked_at": now,
+                "active_work_id": "w-ops",
+                "current_work": {
+                    "id": "w-ops",
+                    "title": "Rotate service certificates",
+                    "work_path": "Infra > Security > Rotate service certificates",
+                    "work_state": "active",
+                    "work_kind": "chore",
+                    "assignee": "ops-bot",
+                    "assignee_type": "agent",
+                },
+            },
+        },
+    )
+
+    # 1. Persistent agent between tasks displays JUST its own agent identity (no LD unbound, no leaked delegated task).
+    idle_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-idle", "terminal_width": 140})).splitlines()[1]
+    assert idle_row2 == "🤖 coordinator"
+    assert "worker-dev" not in idle_row2
+    assert "LD unbound" not in idle_row2
+
+    # 2. Persistent agent on its own task displays 🤖 planner-pm once without duplicating assignee.
+    own_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-own", "terminal_width": 160})).splitlines()[1]
+    assert own_row2.startswith("🤖 planner-pm | 📐 Platform › Roadmap · Plan quarterly milestones")
+    assert own_row2.count("planner-pm") == 1
+
+    # 3. Persistent agent viewing a task assigned to another agent renders distinct arrow → worker-dev.
+    del_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 160})).splitlines()[1]
+    assert del_row2.startswith("🤖 planner-pm | 🐛 Platform › Queue · Ship durable queue")
+    assert "→ worker-dev" in del_row2
+    assert "🤖 worker-dev" not in del_row2
+
+    # 4. Persistent agent viewing a human-assigned task renders → 👤 Reviewer.
+    hum_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-human", "terminal_width": 160})).splitlines()[1]
+    assert hum_row2.startswith("🤖 planner-pm |")
+    assert "→ 👤 Reviewer ⏳ Sign-off" in hum_row2
+
+    # 5. Regular non-agent session viewing a task owned by another agent renders → ops-bot (never 🤖 ops-bot).
+    reg_row2 = _plain(agy.format_agy_line({"session_id": "s-regular-other-agent", "terminal_width": 160})).splitlines()[1]
+    assert "→ ops-bot" in reg_row2
+    assert "🤖 ops-bot" not in reg_row2
+
+    # 6. Narrow terminal preserves persistent agent identity within budget.
+    narrow_row2 = agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 75}).splitlines()[1]
+    assert agy._visible_len(narrow_row2) <= 75
+    assert "🤖 planner-pm" in _plain(narrow_row2)
+
+    # 7. Codex MCP mode renders persistent agent identity + delegated arrow cleanly.
+    cx_del = json.dumps(
+        codex.render_codex({"thread": {"id": "s-agent-delegated", "model": {"display_name": "gpt-test"}}}),
+        ensure_ascii=False,
+    )
+    assert "🤖 planner-pm" in cx_del
+    assert "🐛 Platform" in cx_del
+    assert " → worker-dev" in cx_del
+
+    cx_idle = json.dumps(
+        codex.render_codex({"thread": {"id": "s-agent-idle", "model": {"display_name": "gpt-test"}}}),
+        ensure_ascii=False,
+    )
+    assert "🤖 coordinator" in cx_idle
+    assert "Delegated" not in cx_idle

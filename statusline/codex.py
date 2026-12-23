@@ -87,6 +87,11 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
 
     session_id = str(thread.get("id") or "").strip()
     ld = ld_task_stats(session_id)
+    agent_slug = str(ld.get("agent_slug") or "").strip() if isinstance(ld, dict) else ""
+    if agent_slug:
+        children.append(
+            {"type": "text", "props": {"color": "magenta", "weight": "bold"}, "children": [f"🤖 {agent_slug}"]}
+        )
     if ld and ld.get("epic"):
         icon = ld.get("kind_icon") or DEFAULT_KIND_ICON
         ld_children: list[Any] = [
@@ -99,6 +104,13 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
         if ld.get("kind") and not ld.get("kind_icon"):
             ld_children.append(
                 {"type": "text", "props": {"color": "status-metadata"}, "children": [f"·{ld['kind']}"]}
+            )
+        assignee = str(ld.get("assignee") or "").strip()
+        atype = str(ld.get("assignee_type") or "").lower()
+        is_self = atype != "human" and assignee.lower() in {"codex", "cx", "agent/codex", "agent/cx"}
+        if assignee and not is_self and assignee.lower() != agent_slug.lower():
+            ld_children.append(
+                {"type": "text", "props": {"color": "status-metadata"}, "children": [f" → {assignee}"]}
             )
         if ld.get("extra"):
             ld_children.append(

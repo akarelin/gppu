@@ -1,4 +1,4 @@
-"""Linked Data task status line widget: priority ranking, TTL refresh, API config hygiene, and LINE2 rendering."""
+"""Linked Data task status line widget: explicit current_work rendering, agent identity, TTL refresh, and LINE2."""
 
 import json
 import re
@@ -97,10 +97,12 @@ def test_every_canonical_kind_has_distinct_icon_and_unknown_falls_back(tmp_path,
     _write_state(tmp_path, {
         "s_feat": {
             "last_checked_at": now,
+            "active_work_id": "t1",
             "tasks": [{"id": "t1", "path": "Project Alpha > Build", "work_state": "active", "kind": "feature"}],
         },
         "s_unk": {
             "last_checked_at": now,
+            "active_work_id": "t2",
             "tasks": [{"id": "t2", "path": "Project Alpha > Custom", "work_state": "active", "kind": "custom"}],
         },
     })
@@ -147,113 +149,111 @@ def test_unconfigured_api_returns_empty_without_network_calls(tmp_path, monkeypa
     assert ld_task._fetch_work_detail("w-1") == {}
 
 
-def test_selection_ranks_verified_state_and_recency_over_alphabetical_planned_trap(tmp_path, monkeypatch):
+def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
     now = time.time()
-    tasks = [
+    delegated_tasks = [
         {
-            "id": "w-trap",
-            "title": "Alpha archive backlog",
-            "path": "Domain A > Subdomain > Alpha archive backlog",
-            "work_state": "planned",
-            "kind": "feature",
-            "link_status": "new",
-            "link_updated": "2026-12-21T12:00:00+00:00",
-            "work_updated": "2026-12-21T12:00:00+00:00",
-        },
-        {
-            "id": "w-abandoned",
-            "title": "Abandoned active target",
-            "path": "Platform > Abandoned active target",
-            "work_state": "abandoned",
+            "id": "w-delegated",
+            "title": "Delegated worker task",
+            "path": "Platform > Core > Delegated worker task",
+            "work_state": "in_progress",
             "kind": "problem",
+            "assignee": "worker-dev",
+            "assignee_type": "agent",
             "link_status": "active",
         },
     ]
-    for i in range(50):
-        tasks.append({
-            "id": f"w-done-{i}",
-            "title": f"Backlog done {i:02d}",
-            "path": f"Platform > Backlog done {i:02d}",
-            "work_state": "completed",
-            "kind": "chore",
-            "link_status": "active",
-        })
-    tasks.extend([
+    assigned_tasks = [
         {
-            "id": "w-verified-planned",
-            "title": "Beta verified planned",
-            "path": "Platform > Beta verified planned",
-            "work_state": "planned",
-            "kind": "plan",
-            "link_status": "active",
-            "link_updated": "2026-12-21T11:55:00+00:00",
-        },
-        {
-            "id": "w-older-active",
-            "title": "Gamma older active",
-            "path": "Platform > Gamma older active",
-            "work_state": "active",
-            "kind": "feature",
-            "link_status": "active",
-            "link_updated": "2026-12-21T08:00:00+00:00",
-        },
-        {
-            "id": "w-newer-active",
-            "title": "Zeta newest active",
-            "path": "Platform > Tooling > Zeta newest active",
-            "work_state": "active",
-            "kind": "problem",
-            "link_status": "active",
-            "link_updated": "2026-12-21T11:30:00+00:00",
-        },
-        {
-            "id": "w-in-progress",
-            "title": "Zebra in progress",
-            "path": "Platform > Tooling > Zebra in progress",
+            "id": "w-own-1",
+            "title": "Coordinator roadmap task",
+            "path": "Platform > Planning > Coordinator roadmap task",
             "work_state": "in_progress",
-            "kind": "breakfix",
+            "kind": "plan",
+            "assignee": "coordinator",
+            "assignee_type": "agent",
             "link_status": "active",
-            "link_updated": "2026-12-21T09:00:00+00:00",
         },
-    ])
+    ]
 
     _write_state(tmp_path, {
-        "s-multi": {
+        # Persistent agent between tasks: NO current_work / active_work_id -> returns ONLY agent_slug (never guesses!).
+        "s-agent-idle": {
+            "last_checked_at": now,
+            "agent_slug": "coordinator",
+            "active_work_id": None,
+            "current_work": None,
+            "tasks": delegated_tasks,
+            "assigned_tasks": assigned_tasks,
+        },
+        # Persistent agent with explicit current_work -> renders that exact task + agent_slug.
+        "s-agent-explicit": {
+            "last_checked_at": now,
+            "agent_slug": "planner-pm",
+            "active_work_id": "w-explicit",
+            "current_work": {
+                "id": "w-explicit",
+                "title": "Review release checklist",
+                "work_path": "Platform > Releases > Review release checklist",
+                "work_state": "active",
+                "work_kind": "chore",
+                "assignee": "worker-dev",
+                "assignee_type": "agent",
+            },
+            "tasks": delegated_tasks,
+        },
+        # Explicit active_work_id pointing to an abandoned/closed task -> renders empty (never jumps to another task).
+        "s-closed-pin": {
             "last_checked_at": now,
             "active_work_id": "w-abandoned",
-            "active_work_ids": ["w-trap", "w-abandoned"],
-            "tasks": tasks,
+            "tasks": [
+                {
+                    "id": "w-abandoned",
+                    "title": "Abandoned target",
+                    "path": "Platform > Abandoned target",
+                    "work_state": "abandoned",
+                    "kind": "problem",
+                    "link_status": "active",
+                },
+                *delegated_tasks,
+            ],
         },
-    })
-
-    # Abandoned active_work_id + stale proposed active_work_ids must NOT pin the alphabetical planned/new trap.
-    selected = ld_task.ld_task_stats("s-multi", hydrate=True)
-    assert selected["id"] == "w-in-progress"
-    assert selected["title"] == "Zebra in progress"
-    assert selected["kind"] == "breakfix"
-
-    # Explicit active_work_id pointing to an unverified ('new') link is ignored in favor of verified active task.
-    _write_state(tmp_path, {
-        "s-unverified-pin": {
+        # Regular session with linked tasks but NO active_work_id / current_work -> renders empty (zero heuristics).
+        "s-no-current": {
             "last_checked_at": now,
-            "active_work_id": "w-trap",
-            "tasks": [tasks[0], tasks[-3], tasks[-2]],
+            "tasks": delegated_tasks,
         },
     })
-    picked = ld_task.ld_task_stats("s-unverified-pin", hydrate=True)
-    assert picked["id"] == "w-newer-active"
-    assert picked["title"] == "Zeta newest active"
+
+    assert ld_task.ld_task_stats("s-agent-idle", hydrate=True) == {"agent_slug": "coordinator"}
+    assert ld_task.ld_task_stats("s-agent-idle", hydrate=False) == {"agent_slug": "coordinator"}
+
+    explicit = ld_task.ld_task_stats("s-agent-explicit", hydrate=True)
+    assert explicit["agent_slug"] == "planner-pm"
+    assert explicit["id"] == "w-explicit"
+    assert explicit["title"] == "Review release checklist"
+    assert explicit["assignee"] == "worker-dev"
+    assert explicit["kind"] == "chore"
+
+    explicit_compact = ld_task.ld_task_stats("s-agent-explicit", hydrate=False)
+    assert explicit_compact["agent_slug"] == "planner-pm"
+    assert explicit_compact["epic"] == "Platform"
+    assert explicit_compact["assignee"] == "worker-dev"
+
+    assert ld_task.ld_task_stats("s-closed-pin", hydrate=True) == {}
+    assert ld_task.ld_task_stats("s-no-current", hydrate=True) == {}
 
 
-def test_stale_cache_refreshes_from_inline_session_files_without_n_plus_1(tmp_path, monkeypatch):
+def test_stale_cache_refreshes_explicit_current_work_without_n_plus_1(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("LD_API", "https://example.invalid/ld/v1")
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
 
     _write_state(tmp_path, {
         "s-stale": {
             "session_id": "2001-sess-uuid",
+            "agent_slug": "planner-pm",
             "last_checked_at": time.time() - 120.0,
             "active_work_id": "w-old",
             "tasks": [
@@ -275,6 +275,16 @@ def test_stale_cache_refreshes_from_inline_session_files_without_n_plus_1(tmp_pa
         calls.append(url)
         if url.endswith("/pm/sessions/2001-sess-uuid/files"):
             return {
+                "current_work_id": "w-live",
+                "current_work": {
+                    "id": "w-live",
+                    "title": "Zeta live active task",
+                    "work_path": "Platform > Status > Zeta live active task",
+                    "work_state": "in_progress",
+                    "work_kind": "problem",
+                    "assignee": "worker-dev",
+                    "assignee_type": "agent",
+                },
                 "work_items": [
                     {
                         "work_id": "w-trap",
@@ -283,18 +293,6 @@ def test_stale_cache_refreshes_from_inline_session_files_without_n_plus_1(tmp_pa
                         "work_state": "planned",
                         "work_kind": "feature",
                         "link_status": "new",
-                        "link_updated": "2026-12-21T12:00:00+00:00",
-                    },
-                    {
-                        "work_id": "w-live",
-                        "work_title": "Zeta live active task",
-                        "work_path": "Platform > Status > Zeta live active task",
-                        "work_state": "in_progress",
-                        "work_kind": "problem",
-                        "link_status": "active",
-                        "link_updated": "2026-12-21T11:50:00+00:00",
-                        "assignee": "Worker",
-                        "assignee_type": "human",
                     },
                 ],
             }
@@ -302,14 +300,22 @@ def test_stale_cache_refreshes_from_inline_session_files_without_n_plus_1(tmp_pa
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
     info = ld_task.ld_task_stats("s-stale")
-    assert info == {"epic": "Platform", "kind": "problem", "kind_icon": "🐛", "extra": 1}
+    assert info == {
+        "epic": "Platform",
+        "kind": "problem",
+        "kind_icon": "🐛",
+        "extra": 0,
+        "agent_slug": "planner-pm",
+        "assignee": "worker-dev",
+        "assignee_type": "agent",
+    }
     # Single direct call to /pm/sessions/{known_sid}/files — zero /sessions?q= and zero /pm/work/{wid}!
-    assert calls == ["https://example.invalid/ld/v1/pm/sessions/2001-sess-uuid/files"]
+    assert calls == ["https://ld.example.test/ld/v1/pm/sessions/2001-sess-uuid/files"]
 
 
-def test_closed_or_reassigned_selected_task_triggers_live_refresh(tmp_path, monkeypatch):
+def test_closed_selected_task_refreshes_explicit_current_work_or_clears(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("LD_API", "https://example.invalid/ld/v1")
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
 
     _write_state(tmp_path, {
@@ -325,7 +331,7 @@ def test_closed_or_reassigned_selected_task_triggers_live_refresh(tmp_path, monk
                     "work_state": "active",
                     "kind": "feature",
                     "link_status": "active",
-                    "assignee": "Agent",
+                    "assignee": "worker-dev",
                 },
             ],
         },
@@ -336,17 +342,15 @@ def test_closed_or_reassigned_selected_task_triggers_live_refresh(tmp_path, monk
             return {"work": {"id": "w-closed", "work_state": "completed", "display_name": "Just completed task"}}
         if url.endswith("/pm/sessions/2001-live-uuid/files"):
             return {
-                "work_items": [
-                    {
-                        "work_id": "w-next",
-                        "work_title": "Next active deliverable",
-                        "work_path": "Platform > Status > Next active deliverable",
-                        "work_state": "active",
-                        "work_kind": "feature",
-                        "link_status": "active",
-                        "link_updated": "2026-12-21T12:15:00+00:00",
-                    },
-                ],
+                "current_work_id": "w-next",
+                "current_work": {
+                    "id": "w-next",
+                    "title": "Next active deliverable",
+                    "work_path": "Platform > Status > Next active deliverable",
+                    "work_state": "active",
+                    "work_kind": "feature",
+                },
+                "work_items": [],
             }
         if url.endswith("/pm/work/w-next"):
             return {
@@ -370,17 +374,17 @@ def test_closed_or_reassigned_selected_task_triggers_live_refresh(tmp_path, monk
     assert info["total_files"] == 3
 
 
-def test_api_fallback_hydrates_legacy_items_or_fails_open(tmp_path, monkeypatch):
+def test_api_cold_cache_reads_explicit_current_work_or_fails_open(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("LD_API", "https://example.invalid/ld/v1")
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
 
     responses = {
         "/sessions?q=s-remote": {"items": [{"id": "2001-uuid", "uid": "s-remote"}]},
         "/pm/sessions/2001-uuid/files": {
+            "current_work_id": "0003-active",
             "work_items": [
-                {"work_id": f"0003-done-{i}", "link_status": "active"} for i in range(5)
-            ] + [
+                {"work_id": "0003-other", "work_title": "Other linked item", "work_state": "active", "link_status": "active"},
                 {"work_id": "0003-active", "link_status": "active"},
             ],
         },
@@ -388,10 +392,6 @@ def test_api_fallback_hydrates_legacy_items_or_fails_open(tmp_path, monkeypatch)
             "work": {"path": "Studio > Project One > Build scene", "work_state": "active", "kind": "feature"},
         },
     }
-    for i in range(5):
-        responses[f"/pm/work/0003-done-{i}"] = {
-            "work": {"path": f"Archive > Done {i}", "work_state": "completed", "kind": "chore"},
-        }
 
     def fake_get(url, timeout=0.6):
         for suffix, payload in responses.items():
@@ -409,9 +409,9 @@ def test_api_fallback_hydrates_legacy_items_or_fails_open(tmp_path, monkeypatch)
     assert ld_task.ld_task_stats("s-remote") == {}
 
 
-def test_unhydrated_legacy_items_never_fabricate_active_siblings(tmp_path, monkeypatch):
+def test_api_without_current_work_never_fabricates_from_work_items(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("LD_API", "https://example.invalid/ld/v1")
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
 
     def fake_get(url, timeout=0.6):
@@ -419,17 +419,13 @@ def test_unhydrated_legacy_items_never_fabricate_active_siblings(tmp_path, monke
             return {"items": [{"id": "2001-legacy", "uid": "s-legacy"}]}
         if url.endswith("/pm/sessions/2001-legacy/files"):
             return {
+                "current_work_id": None,
+                "current_work": None,
                 "work_items": [
-                    {"work_id": "w-good", "work_title": "Good task", "link_status": "active"},
-                    {"work_id": "w-timeout", "work_title": "Timed out task", "link_status": "active"},
-                ]
+                    {"work_id": "w-good", "work_title": "Old linked task", "work_path": "Platform > Old linked task", "work_state": "active", "link_status": "active"},
+                ],
             }
-        if url.endswith("/pm/work/w-good"):
-            return {"work": {"path": "Platform > Good task", "work_state": "active", "kind": "feature"}}
-        raise TimeoutError("timed out")
+        raise AssertionError(f"Should not fetch work detail when current_work is unset: {url}")
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
-    res = ld_task.ld_task_stats("s-legacy", hydrate=True)
-    assert res["id"] == "w-good"
-    assert res["extra"] == 0
-    assert res["siblings"] == []
+    assert ld_task.ld_task_stats("s-legacy", hydrate=True) == {}

@@ -1,4 +1,4 @@
-"""Linked Data task state for the status line: hook cache with priority ranking and TTL-cached API refresh."""
+"""Linked Data task state for the status line: dumb renderer of explicit hook/API current_work state."""
 
 from __future__ import annotations
 
@@ -30,15 +30,6 @@ CLOSED_STATES = frozenset({
     "deleted",
 })
 _EXCLUDED_LINK_STATUSES = frozenset({"rejected", "deleted", "archived", "superseded"})
-_LINK_STATUS_RANK = {"active": 0, "new": 1}
-_WORK_STATE_RANK = {
-    "in_progress": 0,
-    "active": 1,
-    "blocked": 2,
-    "planned": 3,
-    "suspended": 4,
-    "paused": 4,
-}
 _CONFIG_API_KEYS = (
     "ld_api",
     "management/harness/task_hook/api",
@@ -139,32 +130,38 @@ def _is_verified_link(task: dict[str, Any]) -> bool:
     return str(task.get("link_status") or "active").strip().lower() == "active"
 
 
-def _task_recency(task: dict[str, Any]) -> tuple[float, float]:
-    link_ts = max(_parse_ts(task.get("link_updated")), _parse_ts(task.get("link_created")))
-    work_ts = _parse_ts(task.get("work_updated"))
-    return max(link_ts, work_ts), link_ts
-
-
-def _task_rank_key(task: dict[str, Any]) -> tuple[int, int, float, float]:
-    link_status = str(task.get("link_status") or "active").strip().lower()
-    work_state = str(task.get("work_state") or "active").strip().lower()
-    rec_max, link_ts = _task_recency(task)
-    return (
-        _LINK_STATUS_RANK.get(link_status, 2),
-        _WORK_STATE_RANK.get(work_state, 5),
-        -rec_max,
-        -link_ts,
-    )
-
-
-def _rank_open_tasks(tasks: list[Any]) -> list[dict[str, Any]]:
-    open_tasks = [t for t in tasks if _is_open_task(t)]
-    return sorted(open_tasks, key=_task_rank_key)
+def _normalize_work(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    wid = str(raw.get("id") or raw.get("work_id") or "").strip()
+    title = str(raw.get("title") or raw.get("display_name") or raw.get("work_title") or "").strip()
+    path = str(raw.get("path") or raw.get("work_path") or title).strip()
+    if not wid and not title and not path:
+        return None
+    return {
+        "id": wid,
+        "title": title,
+        "path": path or title or wid,
+        "work_state": str(raw.get("work_state") or raw.get("status") or "").strip().lower(),
+        "kind": str(raw.get("kind") or raw.get("work_kind") or "").strip().lower(),
+        "link_status": str(raw.get("link_status") or "active").strip().lower() or "active",
+        "assignee": str(raw.get("assignee") or "").strip(),
+        "assignee_type": str(raw.get("assignee_type") or "").strip().lower(),
+        "waiting_on": str(raw.get("waiting_on") or "").strip(),
+        "blocker_reason": str(raw.get("blocker_reason") or "").strip(),
+        "axes": raw.get("axes") or [],
+        "theme": str(raw.get("theme") or "").strip(),
+        "priority": raw.get("priority"),
+        "total_sessions": int(raw.get("total_sessions") or 0),
+        "changed_files": int(raw.get("changed_files") or 0),
+        "total_files": int(raw.get("total_files") or 0),
+        "child_count": int(raw.get("child_count") or 0),
+    }
 
 
 def _split_task_path(task: dict[str, Any]) -> tuple[str, str, str]:
     """Return (epic, project, title) from a task dict."""
-    raw_path = str(task.get("path") or task.get("title") or "").strip()
+    raw_path = str(task.get("path") or task.get("work_path") or task.get("title") or "").strip()
     raw_title = str(task.get("title") or task.get("display_name") or "").strip()
     if not raw_path:
         return "", "", raw_title
@@ -177,7 +174,7 @@ def _split_task_path(task: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def _extract_epic(task: dict[str, Any]) -> str:
-    raw_path = str(task.get("path") or task.get("title") or "").strip()
+    raw_path = str(task.get("path") or task.get("work_path") or task.get("title") or "").strip()
     if not raw_path:
         return ""
     parts = [p.strip() for p in raw_path.split(" > ") if p.strip()]
@@ -186,30 +183,54 @@ def _extract_epic(task: dict[str, Any]) -> str:
     return parts[0][:24] if parts else ""
 
 
-def _select_open_tasks(entry: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    ranked_all = _rank_open_tasks(entry.get("tasks") or [])
-    if not ranked_all:
-        return None, []
-    active_ids = {str(i) for i in (entry.get("active_work_ids") or []) if i}
-    open_tasks = ranked_all
-    if active_ids:
-        narrowed = [t for t in ranked_all if str(t.get("id") or "") in active_ids]
-        if narrowed and (_is_verified_link(narrowed[0]) or not _is_verified_link(ranked_all[0])):
-            open_tasks = narrowed
-    active_id = str(entry.get("active_work_id") or "").strip()
-    selected = next(
-        (t for t in open_tasks if str(t.get("id") or "") == active_id and _is_verified_link(t)),
-        None,
-    )
-    if selected is None:
-        selected = open_tasks[0]
-    siblings = [t for t in open_tasks if t is not selected]
+def _read_explicit_current_task(entry: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Read ONLY the session's explicit `current_work` or `active_work_id` verbatim.
+
+    Zero task-selection heuristics: never guesses or ranks from `tasks` or `assigned_tasks`
+    when no explicit current task is set or when the explicit current task is closed.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for seq in (entry.get("assigned_tasks") or [], entry.get("tasks") or []):
+        for item in seq:
+            norm = _normalize_work(item)
+            if norm and norm.get("id"):
+                by_id[norm["id"]] = norm
+
+    selected: dict[str, Any] | None = None
+    cw = _normalize_work(entry.get("current_work"))
+    if cw is not None:
+        if _is_open_task(cw):
+            # Merge any richer fields from by_id without overriding current_work values.
+            cached_peer = by_id.get(cw["id"]) if cw.get("id") else None
+            if cached_peer:
+                merged = dict(cached_peer)
+                for k, v in cw.items():
+                    if v not in (None, "", []):
+                        merged[k] = v
+                selected = merged
+            else:
+                selected = cw
+    else:
+        active_id = str(entry.get("active_work_id") or "").strip()
+        if active_id:
+            found = by_id.get(active_id)
+            if found and _is_open_task(found) and _is_verified_link(found):
+                selected = found
+
+    siblings: list[dict[str, Any]] = []
+    if selected is not None:
+        sel_id = str(selected.get("id") or "")
+        seen: set[str] = {sel_id} if sel_id else set()
+        for raw_id in entry.get("active_work_ids") or []:
+            wid = str(raw_id or "").strip()
+            if not wid or wid in seen:
+                continue
+            sib = by_id.get(wid)
+            if sib and _is_open_task(sib) and _is_verified_link(sib):
+                siblings.append(sib)
+                seen.add(wid)
+
     return selected, siblings
-
-
-def _select_open_task(entry: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
-    selected, siblings = _select_open_tasks(entry)
-    return selected, len(siblings)
 
 
 def _format_selected(
@@ -217,28 +238,38 @@ def _format_selected(
     extra: int,
     siblings: list[dict[str, Any]] | None = None,
     *,
+    agent_slug: str = "",
     detailed: bool = False,
 ) -> dict[str, Any]:
+    slug = str(agent_slug or "").strip()
     if not selected:
-        return {}
+        return {"agent_slug": slug} if slug else {}
     epic = _extract_epic(selected)
     raw_kind = str(selected.get("kind") or "").strip().lower()
     kind_icon = KIND_ICONS.get(raw_kind, "")
+    assignee = str(selected.get("assignee") or "").strip()
+    assignee_type = str(selected.get("assignee_type") or "").strip().lower()
     if not detailed:
         if not epic and not raw_kind:
-            return {}
-        return {"epic": epic, "kind": raw_kind, "kind_icon": kind_icon, "extra": extra}
+            return {"agent_slug": slug} if slug else {}
+        out: dict[str, Any] = {"epic": epic, "kind": raw_kind, "kind_icon": kind_icon, "extra": extra}
+        if slug:
+            out["agent_slug"] = slug
+            if assignee and assignee.lower() != slug.lower():
+                out["assignee"] = assignee
+                out["assignee_type"] = assignee_type
+        return out
 
     path_epic, project, title = _split_task_path(selected)
     if not epic and not title and not raw_kind:
-        return {}
+        return {"agent_slug": slug} if slug else {}
     sib_titles = [
         str(s.get("title") or s.get("display_name") or _extract_epic(s) or "").strip()
         for s in (siblings or [])
         if isinstance(s, dict)
     ]
     sib_titles = [t for t in sib_titles if t]
-    return {
+    out = {
         "id": str(selected.get("id") or "").strip(),
         "epic": epic,
         "path_epic": path_epic,
@@ -247,8 +278,8 @@ def _format_selected(
         "kind": raw_kind,
         "kind_icon": kind_icon,
         "work_state": str(selected.get("work_state") or "").strip().lower(),
-        "assignee": str(selected.get("assignee") or "").strip(),
-        "assignee_type": str(selected.get("assignee_type") or "").strip().lower(),
+        "assignee": assignee,
+        "assignee_type": assignee_type,
         "waiting_on": str(selected.get("waiting_on") or "").strip(),
         "blocker_reason": str(selected.get("blocker_reason") or "").strip(),
         "axes": selected.get("axes") or [],
@@ -261,6 +292,9 @@ def _format_selected(
         "extra": extra,
         "siblings": sib_titles,
     }
+    if slug:
+        out["agent_slug"] = slug
+    return out
 
 
 def _api_get(url: str, timeout: float = PROBE_TIMEOUT) -> dict[str, Any]:
@@ -308,88 +342,11 @@ def _fetch_work_detail(work_id: str, timeout: float = PROBE_TIMEOUT) -> dict[str
     return cached(f"ld_work:{work_id}", LD_WORK_TTL, _load)
 
 
-def _item_to_task(
-    item: dict[str, Any],
-    *,
-    api: str,
-    deadline: float,
-) -> dict[str, Any]:
-    wid = str(item["work_id"])
-    title = item.get("work_title") or wid
-    path = item.get("work_path") or ""
-    work_state = item.get("work_state") or ""
-    kind = item.get("work_kind") or ""
-    assignee = item.get("assignee") or ""
-    assignee_type = item.get("assignee_type") or ""
-    waiting_on = item.get("waiting_on") or ""
-    blocker_reason = item.get("blocker_reason") or ""
-    work_updated = item.get("work_updated") or ""
-    axes: list[Any] = []
-    theme = ""
-    priority = None
-    total_sessions = 0
-    changed_files = 0
-    total_files = 0
-    child_count = 0
-
-    # Only fall back to /pm/work/{wid} when an older API omits inline work_state or work_path.
-    if not work_state or not path:
-        left = deadline - time.monotonic()
-        if left > 0.15:
-            import urllib.parse
-            try:
-                wdet = _api_get(
-                    f"{api}/pm/work/{urllib.parse.quote(wid)}",
-                    timeout=min(PROBE_TIMEOUT, max(0.2, left)),
-                ).get("work") or {}
-                if wdet:
-                    title = wdet.get("display_name") or title
-                    path = wdet.get("path") or wdet.get("display_name") or path or title
-                    work_state = wdet.get("work_state") or wdet.get("status") or work_state or "active"
-                    kind = wdet.get("kind") or kind
-                    assignee = wdet.get("assignee") or assignee
-                    assignee_type = wdet.get("assignee_type") or assignee_type
-                    waiting_on = wdet.get("waiting_on") or waiting_on
-                    blocker_reason = wdet.get("blocker_reason") or blocker_reason
-                    work_updated = wdet.get("updated") or work_updated
-                    axes = wdet.get("axes") or []
-                    theme = wdet.get("theme") or ""
-                    priority = wdet.get("priority")
-                    total_sessions = wdet.get("total_sessions") or 0
-                    changed_files = wdet.get("changed_files") or 0
-                    total_files = wdet.get("total_files") or 0
-                    child_count = wdet.get("child_count") or 0
-            except Exception:
-                pass
-
-    return {
-        "id": wid,
-        "title": title,
-        "path": path or title,
-        "work_state": work_state,
-        "kind": kind,
-        "link_status": item.get("link_status") or "active",
-        "link_created": item.get("link_created") or "",
-        "link_updated": item.get("link_updated") or "",
-        "work_updated": work_updated,
-        "assignee": assignee,
-        "assignee_type": assignee_type,
-        "waiting_on": waiting_on,
-        "blocker_reason": blocker_reason,
-        "axes": axes,
-        "theme": theme,
-        "priority": priority,
-        "total_sessions": total_sessions,
-        "changed_files": changed_files,
-        "total_files": total_files,
-        "child_count": child_count,
-    }
-
-
 def _fetch_from_api_result(
     session_id: str,
     *,
     known_sid: str | None = None,
+    agent_slug: str = "",
     detailed: bool = False,
     hydrate_selected: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
@@ -411,41 +368,64 @@ def _fetch_from_api_result(
                 None,
             )
             if not match or not match.get("id"):
-                return True, {}
+                return True, ({"agent_slug": agent_slug} if agent_slug else {})
             sid = str(match["id"])
 
         rem = deadline - time.monotonic()
         if rem <= 0.15:
             return False, {}
         files_res = _api_get(f"{api}/pm/sessions/{urllib.parse.quote(sid)}/files", timeout=min(PROBE_TIMEOUT, rem))
-        raw_items = [
-            w for w in (files_res.get("work_items") or [])
-            if w.get("work_id") and str(w.get("link_status") or "active").strip().lower() not in _EXCLUDED_LINK_STATUSES
-        ]
+        sess_obj = files_res.get("session") if isinstance(files_res.get("session"), dict) else {}
+        eff_slug = str(files_res.get("agent_slug") or sess_obj.get("agent_slug") or agent_slug or "").strip()
 
-        needs_remote = [w for w in raw_items if not w.get("work_state") or not w.get("work_path")]
-        if len(needs_remote) <= 1:
-            hydrated = [_item_to_task(w, api=api, deadline=deadline) for w in raw_items]
+        selected: dict[str, Any] | None = None
+        cw = _normalize_work(files_res.get("current_work"))
+        if cw is not None:
+            if _is_open_task(cw):
+                selected = cw
         else:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(5, len(needs_remote))) as ex:
-                hydrated = list(ex.map(lambda w: _item_to_task(w, api=api, deadline=deadline), raw_items))
+            cw_id = str(files_res.get("current_work_id") or "").strip()
+            if cw_id:
+                raw_items = files_res.get("work_items") or []
+                matched = next(
+                    (w for w in raw_items if isinstance(w, dict) and str(w.get("work_id") or w.get("id") or "") == cw_id),
+                    None,
+                )
+                if matched is not None:
+                    norm = _normalize_work(matched)
+                    if norm and not norm.get("work_state"):
+                        left = deadline - time.monotonic()
+                        if left > 0.15:
+                            det = _fetch_work_detail(cw_id, timeout=min(PROBE_TIMEOUT, left))
+                            if det:
+                                for k, v in det.items():
+                                    if v not in (None, "", []):
+                                        norm[k] = v
+                    if norm and _is_open_task(norm):
+                        selected = norm
+                else:
+                    left = deadline - time.monotonic()
+                    if left > 0.15:
+                        det = _fetch_work_detail(cw_id, timeout=min(PROBE_TIMEOUT, left))
+                        norm_det = _normalize_work(det)
+                        if norm_det and _is_open_task(norm_det):
+                            selected = norm_det
 
-        if raw_items and needs_remote and not any(t.get("work_state") for t in hydrated):
-            return False, {}
-
-        selected, siblings = _select_open_tasks({"tasks": hydrated})
         if selected and hydrate_selected and selected.get("id"):
             left = deadline - time.monotonic()
             if left > 0.15:
                 detail = _fetch_work_detail(str(selected["id"]), timeout=min(PROBE_TIMEOUT, left))
                 if detail:
-                    merged = dict(selected)
-                    for k, v in detail.items():
-                        if v not in (None, "", []):
-                            merged[k] = v
-                    selected = merged
-        return True, _format_selected(selected, len(siblings), siblings, detailed=detailed)
+                    live_state = str(detail.get("work_state") or "").strip().lower()
+                    if live_state in CLOSED_STATES:
+                        selected = None
+                    else:
+                        merged = dict(selected)
+                        for k, v in detail.items():
+                            if v not in (None, "", []):
+                                merged[k] = v
+                        selected = merged
+        return True, _format_selected(selected, 0, [], agent_slug=eff_slug, detailed=detailed)
     except Exception:
         return False, {}
 
@@ -454,12 +434,14 @@ def _fetch_from_api(
     session_id: str,
     *,
     known_sid: str | None = None,
+    agent_slug: str = "",
     detailed: bool = False,
     hydrate_selected: bool = False,
 ) -> dict[str, Any]:
     _, data = _fetch_from_api_result(
         session_id,
         known_sid=known_sid,
+        agent_slug=agent_slug,
         detailed=detailed,
         hydrate_selected=hydrate_selected,
     )
@@ -492,18 +474,18 @@ def _detail_invalidates_selected(selected: dict[str, Any], detail: dict[str, Any
 
 
 def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False) -> dict[str, Any]:
-    """Return active Linked Data task metadata and parallel sibling count for this session."""
+    """Return the session's explicit current Linked Data task and persistent agent identity."""
     if not session_id:
         return {}
     state_path = _state_file()
     sessions = _read_state().get("sessions") or {}
     entry = sessions.get(session_id)
     if isinstance(entry, dict):
-        if entry.get("ignored"):
+        agent_slug = str(entry.get("agent_slug") or "").strip()
+        if entry.get("ignored") and not agent_slug:
             return {"ignored": True} if hydrate else {}
-        selected, siblings = _select_open_tasks(entry)
+        selected, siblings = _read_explicit_current_task(entry)
         stale = _is_entry_stale(entry, state_path)
-        unverified = bool(selected and not _is_verified_link(selected))
         known_sid = str(entry.get("session_id") or "").strip() or None
 
         detail: dict[str, Any] = {}
@@ -512,12 +494,13 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
             detail = _fetch_work_detail(str(selected["id"]))
             invalidated = _detail_invalidates_selected(selected, detail)
 
-        if stale or unverified or invalidated:
+        if stale or invalidated:
             mode = "h" if hydrate else "s"
             if invalidated:
                 ok, fresh = _fetch_from_api_result(
                     session_id,
                     known_sid=known_sid,
+                    agent_slug=agent_slug,
                     detailed=hydrate,
                     hydrate_selected=hydrate,
                 )
@@ -526,6 +509,7 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
                     ok_i, data_i = _fetch_from_api_result(
                         session_id,
                         known_sid=known_sid,
+                        agent_slug=agent_slug,
                         detailed=hydrate,
                         hydrate_selected=hydrate,
                     )
@@ -535,20 +519,20 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
                 ok = bool(isinstance(env, dict) and env.get("ok"))
                 fresh = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else {}
             if ok:
+                if agent_slug and not fresh.get("agent_slug"):
+                    fresh = {**fresh, "agent_slug": agent_slug}
                 return fresh
             if invalidated and str(detail.get("work_state") or "").strip().lower() in CLOSED_STATES:
-                remaining = [t for t in (entry.get("tasks") or []) if isinstance(t, dict) and t.get("id") != selected.get("id")]
-                selected, siblings = _select_open_tasks({**entry, "tasks": remaining, "active_work_id": ""})
-                detail = {}
+                return _format_selected(None, 0, [], agent_slug=agent_slug, detailed=hydrate)
 
         if not selected:
-            return {}
+            return _format_selected(None, 0, [], agent_slug=agent_slug, detailed=hydrate)
         merged = dict(selected)
         if detail:
             for k, v in detail.items():
                 if v not in (None, "", []):
                     merged[k] = v
-        return _format_selected(merged, len(siblings), siblings, detailed=hydrate)
+        return _format_selected(merged, len(siblings), siblings, agent_slug=agent_slug, detailed=hydrate)
 
     mode = "h" if hydrate else "s"
     return cached(

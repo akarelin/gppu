@@ -224,7 +224,10 @@ def _fmt_ld_task(ld: dict[str, Any], max_width: int) -> str:
 
 def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
     sep_w = 3
-    if ld.get("ignored"):
+    agent_slug = str(ld.get("agent_slug") or "").strip() if isinstance(ld, dict) else ""
+    agent_seg = f"\x1b[38;5;141;1m🤖 {agent_slug}\x1b[0m" if agent_slug else ""
+
+    if ld.get("ignored") and not agent_slug:
         segs = ["\x1b[38;5;244m○ LD ignored\x1b[0m"]
         if conv_title:
             rem = max(12, budget - _visible_len(segs[0]) - sep_w - 3)
@@ -232,6 +235,8 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
         return _SEP.join(segs)
 
     if not ld or (not ld.get("epic") and not ld.get("title")):
+        if agent_seg:
+            return agent_seg
         segs = ["\x1b[38;5;214m🔗 LD unbound\x1b[0m"]
         if conv_title:
             rem = max(12, budget - _visible_len(segs[0]) - sep_w - 3)
@@ -261,11 +266,13 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
         "agent/agy",
         "agent/antigravity",
     }
-    if assignee and not is_self_harness:
+    is_self_agent = bool(agent_slug and assignee.lower() == agent_slug.lower())
+    if assignee and not is_self_harness and not is_self_agent:
         if atype == "human":
-            a_seg = f"\x1b[38;5;220;1m👤 {assignee}\x1b[0m"
+            prefix = "→ 👤 " if agent_slug else "👤 "
+            a_seg = f"\x1b[38;5;220;1m{prefix}{assignee}\x1b[0m"
         else:
-            a_seg = f"\x1b[38;5;141m🤖 {assignee}\x1b[0m"
+            a_seg = f"\x1b[38;5;141m→ {assignee}\x1b[0m"
         if waiting_on:
             a_seg += f" \x1b[38;5;214m⏳ {_truncate(waiting_on, 28)}\x1b[0m"
         meta_segs.append(a_seg)
@@ -303,25 +310,28 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
             sib_seg = f"\x1b[38;5;244m+{extra}\x1b[0m"
         meta_segs.append(sib_seg)
 
-    min_primary = min(64, max(32, budget // 2))
+    agent_w = (_visible_len(agent_seg) + sep_w) if agent_seg else 0
+    inner_budget = max(24, budget - agent_w)
+    min_primary = min(64, max(24, inner_budget // 2))
     chosen_meta: list[str] = []
     meta_w = 0
     for seg in meta_segs:
         w = _visible_len(seg) + sep_w
-        if min_primary + meta_w + w <= budget:
+        if min_primary + meta_w + w <= inner_budget:
             chosen_meta.append(seg)
             meta_w += w
         elif seg == sib_seg and extra > 0:
             short_sib = f"\x1b[38;5;244m+{extra}\x1b[0m"
             sw = _visible_len(short_sib) + sep_w
-            if min_primary + meta_w + sw <= budget:
+            if min_primary + meta_w + sw <= inner_budget:
                 chosen_meta.append(short_sib)
                 meta_w += sw
 
-    primary_budget = max(20, budget - meta_w)
+    primary_budget = max(16, inner_budget - meta_w)
     primary_ld = {**ld, "extra": 0}
     primary = _fmt_ld_task(primary_ld, primary_budget)
-    return _SEP.join([primary, *chosen_meta])
+    parts = [s for s in (agent_seg, primary, *chosen_meta) if s]
+    return _SEP.join(parts)
 
 
 def _get_git(cwd: str) -> dict[str, Any]:
