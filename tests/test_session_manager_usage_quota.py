@@ -147,13 +147,56 @@ def test_floor_eta_projects_when_floor_pct_remains_and_is_zero_once_there():
         m.list_quotas(FakeConnection(), floor_pct=100)
 
 
+def test_quotas_inherit_records_and_use_a_guarded_primary_key():
+    con = FakeConnection()
+    m.ensure_quotas_schema(con)
+    table, key, latest, harness = (" ".join(sql.split()) for sql, _ in con.calls)
+    assert table == "CREATE TABLE IF NOT EXISTS sessions.quotas () INHERITS (sessions.records);"
+    assert "ALTER COLUMN id SET DEFAULT shard_uuidv8(8196)" in key
+    assert "IF NOT EXISTS" in key and "conrelid = 'sessions.quotas'::regclass AND contype = 'p'" in key
+    assert "ALTER TABLE ONLY sessions.quotas ADD PRIMARY KEY (id)" in key
+    assert "CREATE INDEX IF NOT EXISTS idx_sessions_quotas_latest" in latest
+    assert "((data->>'provider'), (data->>'bucket'), (data->>'window_label'), ts DESC)" in latest
+    assert "CREATE INDEX IF NOT EXISTS idx_sessions_quotas_harness" in harness
+    assert "((data->>'provider'), (data->>'harness'), ts DESC)" in harness
+    assert con.commits == 0
+
+
+def test_quota_snapshot_record_mapping_preserves_timestamps_and_raw_payload():
+    con = FakeConnection()
+    raw = {"provider": "example", "bucket": "primary", "window_label": "5h", "used_pct": 12.25}
+    full = m.normalize_quota_snapshot({**raw, "harness": "cli", "account": "one", "host": "a",
+                                       "resets_at": "2026-12-22T17:00:00Z", "captured_at": NOW.isoformat(),
+                                       "raw_json": {"samples": [1, None]}})
+    minimal = m.normalize_quota_snapshot(raw)
+    assert m.insert_quota_snapshots(con, [full, minimal]) == {"inserted": 2, "deduped": 0}
+    (sql, first), (_, second) = con.calls
+    assert "INSERT INTO sessions.quotas (id, type, kind, status, flags, meta, span, data)" in sql
+    assert "s.id, 'quota', s.kind, 'active', 0, jsonb_build_object('display_name', s.title)" in sql
+    assert "tstzrange(s.captured_at, s.captured_at + interval '1 second', '[)')" in sql
+    assert "coalesce(%s::timestamptz, now())" in sql
+    assert first[0] != second[0]
+    assert all(m.ShardUUID.parse(s[0]).shard == 0x2004 for s in (first, second))
+    assert first[1:4] == ("cli", "example/cli/one/5h", NOW)
+    assert second[1:4] == ("example", "example/5h", None)
+    assert json.loads(first[4]) == {**raw, "harness": "cli", "account": "one", "host": "a", "remaining_pct": 87.75,
+                                    "resets_at": "2026-12-22T17:00:00+00:00", "raw_json": {"samples": [1, None]}}
+    assert json.loads(second[4]) == {**raw, "harness": None, "account": None, "host": None, "remaining_pct": 87.75,
+                                     "resets_at": None, "raw_json": None}
+    assert full["captured_at"] == NOW and isinstance(full["resets_at"], datetime)
+
+
 def test_quotas_of_two_accounts_keep_their_own_rows_history_and_dedupe():
     con = FakeConnection()
     snap = m.normalize_quota_snapshot({"provider": "google", "bucket": "gemini", "window_label": "5d", "used_pct": 10,
                                        "account": "one@example.invalid", "host": "a"})
     m.insert_quota_snapshots(con, [snap])
     sql, params = con.calls[0]
-    assert "coalesce(q.account, '') = coalesce(%s, '')" in sql and params[14] == "one@example.invalid"
+    assert "coalesce(q.data->>'account', '') = coalesce(s.data->>'account', '')" in sql
+    assert "q.data->>'host' IS NOT DISTINCT FROM s.data->>'host'" in sql
+    assert "round((q.data->>'used_pct')::numeric, 2)" in sql and "q.ts > now()" in sql
+    assert "(q.data->>'resets_at')::timestamptz IS NOT DISTINCT FROM (s.data->>'resets_at')::timestamptz" in sql
+    assert json.loads(params[4])["account"] == "one@example.invalid"
     reset = NOW + timedelta(days=5)
     row = lambda account, used, history: {
         "provider": "google", "harness": "agy", "bucket": "gemini", "window_label": "5d", "used_pct": used,
@@ -164,8 +207,17 @@ def test_quotas_of_two_accounts_keep_their_own_rows_history_and_dedupe():
     con = FakeConnection(rows)
     out = m.list_quotas(con, now=NOW, floor_pct=10)
     sql = con.calls[0][0]
-    assert "DISTINCT ON (provider, bucket, window_label, coalesce(account, ''))" in sql
-    assert "coalesce(q.account, '') = coalesce(l.account, '')" in sql
+    assert "DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''))" in sql
+    assert "coalesce(q.data->>'account', '') = coalesce(l.data->>'account', '')" in sql
+    assert "q.ts >= l.ts - make_interval" in sql and "l.ts AS captured_at" in sql
+    assert "l.data->'raw_json' AS raw_json" in sql
+    for pct in ("used_pct", "remaining_pct"):
+        assert f"(l.data->>'{pct}')::double precision AS {pct}" in sql
+    assert set(out) == {"generated_at", "floor_pct", "items", "providers", "accounts"}
+    assert set(out["items"][0]) == {
+        "provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct", "host", "account", "raw_json",
+        "resets_at", "captured_at", "burn_rate_pct_per_hr", "projected_exhaustion_at", "exhausts_before_reset",
+        "projected_floor_pct", "projected_floor_at", "eta_floor_minutes", "floor_before_reset", "stale_seconds"}
     assert [(i["account"], i["burn_rate_pct_per_hr"], i["projected_floor_pct"]) for i in out["items"]] == [
         ("one@example.invalid", 20.0, 10), ("two@example.invalid", None, 10), (None, None, 10)]
     assert out["floor_pct"] == 10 and out["items"][0]["eta_floor_minutes"] == 120.0
@@ -267,10 +319,10 @@ def test_routes_validate_store_dedupe_and_serve(tmp_path):
         assert tc.post(f"{base}/quotas", json={"snapshots": []}).status_code == 422
         res = tc.post(f"{base}/quotas", json=snap).json()
         assert res == {"inserted": 1, "deduped": 0, "pruned": 1}
-        sqls = [sql for sql, _ in con.calls]
-        assert "CREATE TABLE IF NOT EXISTS sessions.quotas" in sqls[0] and "idx_sessions_quotas_latest" in sqls[1]
-        assert "INSERT INTO sessions.quotas" in sqls[2] and "NOT EXISTS" in sqls[2] and "DELETE FROM ONLY sessions.quotas" in sqls[3]
-        assert con.calls[2][1][-1] == m.QUOTA_DEDUPE_SECONDS and con.calls[3][1] == (m.QUOTA_RETENTION_DAYS,)
+        *schema, (insert, params), (prune, retention) = con.calls
+        assert tuple(sql for sql, _ in schema) == m.QUOTAS_DDL_STATEMENTS
+        assert "INSERT INTO sessions.quotas" in insert and "NOT EXISTS" in insert and params[-1] == m.QUOTA_DEDUPE_SECONDS
+        assert "DELETE FROM ONLY sessions.quotas WHERE ts < now()" in prune and retention == (m.QUOTA_RETENTION_DAYS,)
         assert tc.post(f"{base}/quotas", json={"snapshots": [snap, snap]}).json() == {"inserted": 2, "deduped": 0}  # .. pruned once an hour
         assert tc.get(f"{base}/quotas").json()["items"] == []
         assert tc.get(f"{base}/quotas", params={"floor_pct": 12.5}).json()["floor_pct"] == 12.5

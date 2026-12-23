@@ -942,6 +942,33 @@ _RATE_OF = (("input_tokens", "input"), ("output_tokens", "output"), ("cache_read
 QUOTA_DEDUPE_SECONDS = 30
 QUOTA_RETENTION_DAYS = 30
 QUOTA_PRUNE_EVERY_SECONDS = 3600
+SHARD_SESSIONS_QUOTAS = 0x2004
+QUOTAS_DDL_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS sessions.quotas () INHERITS (sessions.records);",
+    f"""
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid = 'sessions.quotas'::regclass AND attname = 'id' AND atthasdef
+        ) THEN
+            ALTER TABLE ONLY sessions.quotas ALTER COLUMN id SET DEFAULT shard_uuidv8({SHARD_SESSIONS_QUOTAS});
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conrelid = 'sessions.quotas'::regclass AND contype = 'p'
+        ) THEN
+            ALTER TABLE ONLY sessions.quotas ADD PRIMARY KEY (id);
+        END IF;
+    END $$;
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sessions_quotas_latest
+        ON sessions.quotas ((data->>'provider'), (data->>'bucket'), (data->>'window_label'), ts DESC);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sessions_quotas_harness
+        ON sessions.quotas ((data->>'provider'), (data->>'harness'), ts DESC);
+    """,
+)
 BURN_MIN_MINUTES = 15
 BURN_MAX_MINUTES = 60
 FLOOR_PCT = 5.0  # .. remaining percentage whose crossing `quota_burn` projects besides exhaustion
@@ -998,28 +1025,8 @@ def estimate_cost_usd(by_model: Mapping[str, Mapping[str, Any]], pricing: Mappin
 
 def ensure_quotas_schema(con: Any) -> None:
     with con.cursor() as cur:
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sessions.quotas (
-                id BIGSERIAL PRIMARY KEY,
-                provider TEXT NOT NULL,
-                harness TEXT,
-                bucket TEXT NOT NULL,
-                window_label TEXT NOT NULL,
-                used_pct DOUBLE PRECISION,
-                remaining_pct DOUBLE PRECISION,
-                resets_at TIMESTAMPTZ,
-                host TEXT,
-                account TEXT,
-                captured_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                raw_json JSONB
-            )
-            """
-        )
-        cur.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_quotas_latest "
-            "ON sessions.quotas (provider, bucket, window_label, captured_at DESC)"
-        )
+        for statement in QUOTAS_DDL_STATEMENTS:
+            cur.execute(statement)
 
 
 def _ts_or_none(val: Any, label: str) -> datetime | None:
@@ -1072,26 +1079,31 @@ def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> 
     inserted = 0
     with con.cursor() as cur:
         for s in snapshots:
+            title = "/".join(p for p in (s["provider"], s["harness"], s["account"], s["window_label"]) if p)
+            data = {key: s[key] for key in ("provider", "harness", "account", "host", "bucket", "window_label",
+                                           "used_pct", "remaining_pct", "raw_json")}
+            data["resets_at"] = _iso_or_none(s["resets_at"])
+            # .. The parent generates title from meta and ts from the lower bound of span.
             cur.execute(
                 """
-                INSERT INTO sessions.quotas (provider, harness, bucket, window_label, used_pct, remaining_pct, resets_at,
-                                             host, account, captured_at, raw_json)
-                SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s::timestamptz, now()), %s::jsonb
+                INSERT INTO sessions.quotas (id, type, kind, status, flags, meta, span, data)
+                SELECT s.id, 'quota', s.kind, 'active', 0, jsonb_build_object('display_name', s.title),
+                       tstzrange(s.captured_at, s.captured_at + interval '1 second', '[)'), s.data
+                FROM (VALUES (%s::uuid, %s::text, %s::text, coalesce(%s::timestamptz, now()), %s::jsonb))
+                     AS s(id, kind, title, captured_at, data)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM ONLY sessions.quotas q
-                    WHERE q.provider = %s AND q.bucket = %s AND q.window_label = %s
-                      AND coalesce(q.account, '') = coalesce(%s, '')
-                      AND q.host IS NOT DISTINCT FROM %s
-                      AND round(q.used_pct::numeric, 2) = round(%s::numeric, 2)
-                      AND q.resets_at IS NOT DISTINCT FROM %s::timestamptz
-                      AND q.captured_at > now() - make_interval(secs => %s)
+                    WHERE q.data->>'provider' = s.data->>'provider' AND q.data->>'bucket' = s.data->>'bucket'
+                      AND q.data->>'window_label' = s.data->>'window_label'
+                      AND coalesce(q.data->>'account', '') = coalesce(s.data->>'account', '')
+                      AND q.data->>'host' IS NOT DISTINCT FROM s.data->>'host'
+                      AND round((q.data->>'used_pct')::numeric, 2) = round((s.data->>'used_pct')::numeric, 2)
+                      AND (q.data->>'resets_at')::timestamptz IS NOT DISTINCT FROM (s.data->>'resets_at')::timestamptz
+                      AND q.ts > now() - make_interval(secs => %s)
                 )
                 """,
-                (s["provider"], s["harness"], s["bucket"], s["window_label"], s["used_pct"], s["remaining_pct"],
-                 s["resets_at"], s["host"], s["account"], s["captured_at"],
-                 None if s["raw_json"] is None else json.dumps(s["raw_json"]),
-                 s["provider"], s["bucket"], s["window_label"], s["account"], s["host"], s["used_pct"], s["resets_at"],
-                 QUOTA_DEDUPE_SECONDS),
+                (str(ShardUUID.create(SHARD_SESSIONS_QUOTAS)), s["harness"] or s["provider"], title,
+                 s["captured_at"], json.dumps(data), QUOTA_DEDUPE_SECONDS),
             )
             inserted += max(0, cur.rowcount or 0)
     return {"inserted": inserted, "deduped": len(snapshots) - inserted}
@@ -1099,7 +1111,7 @@ def insert_quota_snapshots(con: Any, snapshots: Sequence[Mapping[str, Any]]) -> 
 
 def prune_quotas(con: Any) -> int:
     with con.cursor() as cur:
-        cur.execute("DELETE FROM ONLY sessions.quotas WHERE captured_at < now() - make_interval(days => %s)",
+        cur.execute("DELETE FROM ONLY sessions.quotas WHERE ts < now() - make_interval(days => %s)",
                     (QUOTA_RETENTION_DAYS,))
         return max(0, cur.rowcount or 0)
 
@@ -1164,21 +1176,27 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
         con,
         """
         WITH latest AS (
-            SELECT DISTINCT ON (provider, bucket, window_label, coalesce(account, '')) *
+            SELECT DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''))
+                   data, ts
             FROM ONLY sessions.quotas
-            ORDER BY provider, bucket, window_label, coalesce(account, ''), captured_at DESC
+            ORDER BY data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''), ts DESC
         )
-        SELECT l.provider, l.harness, l.bucket, l.window_label, l.used_pct, l.remaining_pct, l.resets_at, l.host,
-               l.account, l.captured_at, l.raw_json, coalesce(h.history, '[]'::json) AS history
+        SELECT l.data->>'provider' AS provider, l.data->>'harness' AS harness, l.data->>'bucket' AS bucket,
+               l.data->>'window_label' AS window_label, (l.data->>'used_pct')::double precision AS used_pct,
+               (l.data->>'remaining_pct')::double precision AS remaining_pct, (l.data->>'resets_at')::timestamptz AS resets_at,
+               l.data->>'host' AS host, l.data->>'account' AS account, l.ts AS captured_at, l.data->'raw_json' AS raw_json,
+               coalesce(h.history, '[]'::json) AS history
         FROM latest l
         LEFT JOIN LATERAL (
-            SELECT json_agg(json_build_array(q.captured_at, q.used_pct, q.resets_at) ORDER BY q.captured_at) AS history
+            SELECT json_agg(json_build_array(q.ts, (q.data->>'used_pct')::double precision, q.data->>'resets_at')
+                            ORDER BY q.ts) AS history
             FROM ONLY sessions.quotas q
-            WHERE q.provider = l.provider AND q.bucket = l.bucket AND q.window_label = l.window_label
-              AND coalesce(q.account, '') = coalesce(l.account, '')
-              AND q.captured_at >= l.captured_at - make_interval(mins => %s)
+            WHERE q.data->>'provider' = l.data->>'provider' AND q.data->>'bucket' = l.data->>'bucket'
+              AND q.data->>'window_label' = l.data->>'window_label'
+              AND coalesce(q.data->>'account', '') = coalesce(l.data->>'account', '')
+              AND q.ts >= l.ts - make_interval(mins => %s)
         ) h ON true
-        ORDER BY l.provider, l.bucket, l.window_label, coalesce(l.account, '')
+        ORDER BY l.data->>'provider', l.data->>'bucket', l.data->>'window_label', coalesce(l.data->>'account', '')
         """,
         (BURN_MAX_MINUTES,),
     )
