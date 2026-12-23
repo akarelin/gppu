@@ -246,6 +246,8 @@ def test_explicit_current_work_is_shown_and_none_stays_none(tmp_path, monkeypatc
     assert explicit_compact["agent_slug"] == "planner-pm"
     assert explicit_compact["epic"] == "Platform"
     assert explicit_compact["assignee"] == "worker-dev"
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": explicit_compact})).startswith("🤖 planner-pm 🧹 Platform → worker-dev")
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": {"agent_slug": "coordinator"}})) == "🤖 coordinator"
 
     assert ld_task.ld_task_stats("s-closed-pin", hydrate=True) == {}
     assert ld_task.ld_task_stats("s-no-current", hydrate=True) == {}

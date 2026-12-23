@@ -173,10 +173,12 @@ _OV_SCORE = """
 """
 
 _LD_TASK = """
+{% if ld and ld.agent_slug -%}{{ ('🤖 ' ~ ld.agent_slug) | c('BP') -}}{{ ' ' if ld.epic -}}{% endif -%}
 {% if ld and ld.epic -%}
   {% set icon = ld.kind_icon or '🎯' -%}
   {{ (icon ~ ' ' ~ ld.epic) | c('BG') -}}
   {% if ld.kind and not ld.kind_icon -%}{{ ('·' ~ ld.kind) | c('GRAY3') -}}{% endif -%}
+  {% if ld.assignee -%}{{ (' → ' ~ ld.assignee) | c('BP') -}}{% endif -%}
   {% if ld.extra -%}{{ (' +' ~ ld.extra) | c('GRAY2') -}}{% endif -%}
 {%- endif %}
 """
