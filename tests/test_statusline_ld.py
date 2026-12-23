@@ -1,4 +1,5 @@
-"""Linked Data task status line widget: explicit current_work rendering, agent identity, TTL refresh, and LINE2."""
+"""Linked Data task status line widget: explicit current_work, else the top open verified linked task, agent identity,
+TTL refresh, and LINE2."""
 
 import json
 import re
@@ -20,6 +21,10 @@ def _write_state(tmp_path, sessions):
     (tmp_path / "task_state.json").write_text(
         json.dumps({"sessions": sessions}), encoding="utf-8"
     )
+
+
+def _not_found(url):
+    return urllib.error.HTTPError(url, 404, "Not Found", None, None)
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +79,8 @@ def test_reads_active_task_maps_kind_icon_and_counts_parallel_siblings(tmp_path,
     })
 
     info = ld_task.ld_task_stats("s1")
-    assert info == {"epic": "Project Alpha", "kind": "problem", "kind_icon": "🐛", "extra": 1}
+    # .. t3 from active_work_ids, then t4, the other open verified linked task
+    assert info == {"epic": "Project Alpha", "kind": "problem", "kind_icon": "🐛", "extra": 2}
 
     stats = {
         "project_name": "workspace",
@@ -83,9 +89,9 @@ def test_reads_active_task_maps_kind_icon_and_counts_parallel_siblings(tmp_path,
         "ld": info,
     }
     rendered = _pre_render(stats)
-    assert _plain(rendered["ld_task"]) == "🐛 Project Alpha +1"
+    assert _plain(rendered["ld_task"]) == "🐛 Project Alpha +2"
     line2 = _plain(_render_template(LINE2, {**stats, **rendered}))
-    assert "📂 ~/src | 🐛 Project Alpha +1 | 💻 dev-host" in line2
+    assert "📂 ~/src | 🐛 Project Alpha +2 | 💻 dev-host" in line2
 
 
 def test_every_canonical_kind_has_distinct_icon_and_unknown_falls_back(tmp_path, monkeypatch):
@@ -149,7 +155,7 @@ def test_unconfigured_api_returns_empty_without_network_calls(tmp_path, monkeypa
     assert ld_task._fetch_work_detail("w-1") == {}
 
 
-def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_path, monkeypatch):
+def test_explicit_current_work_wins_else_top_open_verified_linked_task(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
     now = time.time()
     delegated_tasks = [
@@ -178,7 +184,8 @@ def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_pat
     ]
 
     _write_state(tmp_path, {
-        # Persistent agent between tasks: NO current_work / active_work_id -> returns ONLY agent_slug (never guesses!).
+        # Persistent agent between tasks: its linked task belongs to another agent, its own is only in the assigned
+        # backlog -> returns ONLY agent_slug.
         "s-agent-idle": {
             "last_checked_at": now,
             "agent_slug": "coordinator",
@@ -203,7 +210,7 @@ def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_pat
             },
             "tasks": delegated_tasks,
         },
-        # Explicit active_work_id pointing to an abandoned/closed task -> renders empty (never jumps to another task).
+        # Explicit active_work_id pointing to an abandoned/closed task -> the next open verified linked task.
         "s-closed-pin": {
             "last_checked_at": now,
             "active_work_id": "w-abandoned",
@@ -219,7 +226,7 @@ def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_pat
                 *delegated_tasks,
             ],
         },
-        # Regular session with linked tasks but NO active_work_id / current_work -> renders empty (zero heuristics).
+        # Regular session with linked tasks but NO active_work_id / current_work -> the top open verified linked task.
         "s-no-current": {
             "last_checked_at": now,
             "tasks": delegated_tasks,
@@ -241,8 +248,8 @@ def test_dumb_renderer_uses_explicit_current_work_only_and_never_guesses(tmp_pat
     assert explicit_compact["epic"] == "Platform"
     assert explicit_compact["assignee"] == "worker-dev"
 
-    assert ld_task.ld_task_stats("s-closed-pin", hydrate=True) == {}
-    assert ld_task.ld_task_stats("s-no-current", hydrate=True) == {}
+    assert ld_task.ld_task_stats("s-closed-pin", hydrate=True)["id"] == "w-delegated"
+    assert ld_task.ld_task_stats("s-no-current", hydrate=True)["id"] == "w-delegated"
 
 
 def test_stale_cache_refreshes_explicit_current_work_without_n_plus_1(tmp_path, monkeypatch):
@@ -273,7 +280,7 @@ def test_stale_cache_refreshes_explicit_current_work_without_n_plus_1(tmp_path, 
 
     def fake_get(url, timeout=0.6):
         calls.append(url)
-        if url.endswith("/pm/sessions/2001-sess-uuid/files"):
+        if url.endswith("/pm/sessions/s-stale/files"):
             return {
                 "current_work_id": "w-live",
                 "current_work": {
@@ -309,8 +316,8 @@ def test_stale_cache_refreshes_explicit_current_work_without_n_plus_1(tmp_path, 
         "assignee": "worker-dev",
         "assignee_type": "agent",
     }
-    # Single direct call to /pm/sessions/{known_sid}/files — zero /sessions?q= and zero /pm/work/{wid}!
-    assert calls == ["https://ld.example.test/ld/v1/pm/sessions/2001-sess-uuid/files"]
+    # Single direct call to /pm/sessions/{session_id}/files — zero /sessions?q=, zero known_sid, zero /pm/work/{wid}!
+    assert calls == ["https://ld.example.test/ld/v1/pm/sessions/s-stale/files"]
 
 
 def test_closed_selected_task_refreshes_explicit_current_work_or_clears(tmp_path, monkeypatch):
@@ -338,6 +345,8 @@ def test_closed_selected_task_refreshes_explicit_current_work_or_clears(tmp_path
     })
 
     def fake_get(url, timeout=0.6):
+        if url.endswith("/pm/sessions/s-closed-live/files"):
+            raise _not_found(url)
         if url.endswith("/pm/work/w-closed"):
             return {"work": {"id": "w-closed", "work_state": "completed", "display_name": "Just completed task"}}
         if url.endswith("/pm/sessions/2001-live-uuid/files"):
@@ -380,8 +389,7 @@ def test_api_cold_cache_reads_explicit_current_work_or_fails_open(tmp_path, monk
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
 
     responses = {
-        "/sessions?q=s-remote": {"items": [{"id": "2001-uuid", "uid": "s-remote"}]},
-        "/pm/sessions/2001-uuid/files": {
+        "/pm/sessions/s-remote/files": {
             "current_work_id": "0003-active",
             "work_items": [
                 {"work_id": "0003-other", "work_title": "Other linked item", "work_state": "active", "link_status": "active"},
@@ -400,7 +408,8 @@ def test_api_cold_cache_reads_explicit_current_work_or_fails_open(tmp_path, monk
         raise AssertionError(f"Unexpected URL {url}")
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
-    assert ld_task.ld_task_stats("s-remote") == {"epic": "Studio", "kind": "feature", "kind_icon": "✨", "extra": 0}
+    # .. the other open verified linked item counts as a sibling
+    assert ld_task.ld_task_stats("s-remote") == {"epic": "Studio", "kind": "feature", "kind_icon": "✨", "extra": 1}
 
     def fail_get(url, timeout=0.6):
         raise urllib.error.URLError("offline")
@@ -409,23 +418,183 @@ def test_api_cold_cache_reads_explicit_current_work_or_fails_open(tmp_path, monk
     assert ld_task.ld_task_stats("s-remote") == {}
 
 
-def test_api_without_current_work_never_fabricates_from_work_items(tmp_path, monkeypatch):
+def test_api_without_current_work_shows_top_open_verified_linked_task(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
     monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
+    calls = []
 
     def fake_get(url, timeout=0.6):
+        calls.append(url)
         if "/sessions?q=" in url:
-            return {"items": [{"id": "2001-legacy", "uid": "s-legacy"}]}
-        if url.endswith("/pm/sessions/2001-legacy/files"):
+            raise AssertionError(f"/sessions?q= is never asked: {url}")
+        if url.endswith("/pm/sessions/s-legacy/files"):
             return {
                 "current_work_id": None,
                 "current_work": None,
                 "work_items": [
-                    {"work_id": "w-good", "work_title": "Old linked task", "work_path": "Platform > Old linked task", "work_state": "active", "link_status": "active"},
+                    {"work_id": "w-planned", "work_title": "Planned", "work_path": "Platform > Planned", "work_state": "planned",
+                     "link_status": "active", "link_created": "2026-12-22T12:00:00Z"},
+                    {"work_id": "w-old", "work_title": "Old linked task", "work_path": "Platform > Old linked task",
+                     "work_state": "active", "link_status": "active", "link_created": "2026-12-20T10:00:00Z"},
+                    {"work_id": "w-new", "work_title": "New linked task", "work_path": "Platform > New linked task",
+                     "work_state": "active", "link_status": "active", "link_created": "2026-12-22T10:00:00Z"},
+                    {"work_id": "w-proposed", "work_title": "Proposed", "work_path": "Platform > Proposed",
+                     "work_state": "in_progress", "link_status": "new", "link_created": "2026-12-22T11:00:00Z"},
+                    {"work_id": "w-done", "work_title": "Done", "work_path": "Platform > Done", "work_state": "completed",
+                     "link_status": "active", "link_created": "2026-12-22T11:00:00Z"},
                 ],
             }
-        raise AssertionError(f"Should not fetch work detail when current_work is unset: {url}")
+        if url.endswith("/pm/work/w-new"):
+            return {"work": {"id": "w-new", "display_name": "New linked task", "work_state": "active", "total_files": 4}}
+        raise AssertionError(f"Unexpected URL {url}")
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
-    assert ld_task.ld_task_stats("s-legacy", hydrate=True) == {}
+    info = ld_task.ld_task_stats("s-legacy", hydrate=True)
+    assert (info["id"], info["title"], info["total_files"]) == ("w-new", "New linked task", 4)
+    assert info["extra"] == 2 and info["siblings"] == ["Old linked task", "Planned"]  # .. never "new" links or closed tasks
+    assert calls == [
+        "https://ld.example.test/ld/v1/pm/sessions/s-legacy/files",
+        "https://ld.example.test/ld/v1/pm/work/w-new",
+    ]
+
+
+def test_live_fetch_asks_session_id_and_falls_back_to_known_sid_only_on_404(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
+    monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
+    files = {"current_work": {"id": "w1", "work_path": "Platform > Status > One", "work_state": "active", "work_kind": "feature"}}
+    calls = []
+
+    def answer(status):
+        def fake_get(url, timeout=0.6):
+            calls.append(url.rsplit("/ld/v1", 1)[1])
+            if "/sessions?q=" in url:
+                raise AssertionError(f"/sessions?q= is never asked: {url}")
+            if url.endswith("/pm/sessions/uid-1/files"):
+                if status == 200:
+                    return files
+                raise urllib.error.HTTPError(url, status, "err", None, None)
+            if url.endswith("/pm/sessions/2001-known/files"):
+                return files
+            raise AssertionError(f"Unexpected URL {url}")
+        return fake_get
+
+    monkeypatch.setattr(ld_task, "_api_get", answer(200))
+    ok, data = ld_task._fetch_from_api_result("uid-1", known_sid="2001-known")
+    assert ok and data["epic"] == "Platform" and calls == ["/pm/sessions/uid-1/files"]
+
+    calls.clear()
+    monkeypatch.setattr(ld_task, "_api_get", answer(404))
+    ok, data = ld_task._fetch_from_api_result("uid-1", known_sid="2001-known")
+    assert ok and data["epic"] == "Platform" and calls == ["/pm/sessions/uid-1/files", "/pm/sessions/2001-known/files"]
+
+    calls.clear()
+    monkeypatch.setattr(ld_task, "_api_get", answer(500))
+    assert ld_task._fetch_from_api_result("uid-1", known_sid="2001-known") == (False, {})
+    assert calls == ["/pm/sessions/uid-1/files"]
+
+    calls.clear()
+    monkeypatch.setattr(ld_task, "_api_get", answer(404))
+    assert ld_task._fetch_from_api_result("uid-1", agent_slug="dev-agent") == (True, {"agent_slug": "dev-agent"})
+    assert calls == ["/pm/sessions/uid-1/files"]
+
+
+def test_closed_explicit_current_work_falls_through_to_next_open_verified_linked_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    now = time.time()
+    linked = [
+        {"id": "w-done", "path": "Platform > Done", "work_state": "completed", "kind": "chore", "link_status": "active"},
+        {"id": "w-blocked", "path": "Platform > Blocked", "work_state": "blocked", "kind": "problem", "link_status": "active"},
+        {"id": "w-next", "path": "Studio > Next", "work_state": "active", "kind": "feature", "link_status": "active",
+         "link_updated": "2026-12-22T09:00:00Z"},
+        {"id": "w-new-link", "path": "Archive > Proposed", "work_state": "in_progress", "kind": "feature", "link_status": "new"},
+    ]
+    _write_state(tmp_path, {
+        "s-explicit": {
+            "last_checked_at": now,
+            "current_work": {"id": "w-blocked", "work_path": "Platform > Blocked", "work_state": "blocked", "work_kind": "problem"},
+            "tasks": linked,
+        },
+        "s-closed": {
+            "last_checked_at": now,
+            "current_work": {"id": "w-done", "work_path": "Platform > Done", "work_state": "completed", "work_kind": "chore"},
+            "tasks": linked,
+        },
+    })
+
+    # .. explicit current_work wins over the better-ranked linked task; the other open verified one is its sibling
+    assert ld_task.ld_task_stats("s-explicit") == {"epic": "Platform", "kind": "problem", "kind_icon": "🐛", "extra": 1}
+    assert ld_task.ld_task_stats("s-closed") == {"epic": "Studio", "kind": "feature", "kind_icon": "✨", "extra": 1}
+
+
+def test_persistent_agent_shows_only_its_own_linked_task_never_the_backlog(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    now = time.time()
+    _write_state(tmp_path, {
+        "s-agent": {
+            "last_checked_at": now,
+            "agent_slug": "coordinator",
+            "current_work": None,
+            "tasks": [
+                {"id": "w-other", "path": "Platform > Other agent", "work_state": "in_progress", "kind": "problem",
+                 "link_status": "active", "assignee": "worker-dev"},
+                {"id": "w-own", "path": "Planning > Own linked", "work_state": "active", "kind": "plan",
+                 "link_status": "active", "assignee": "Coordinator"},
+            ],
+            "assigned_tasks": [
+                {"id": "w-backlog", "path": "Backlog > Own backlog", "work_state": "in_progress", "kind": "chore",
+                 "link_status": "active", "assignee": "coordinator"},
+            ],
+        },
+    })
+
+    info = ld_task.ld_task_stats("s-agent", hydrate=True)
+    assert (info["id"], info["agent_slug"], info["extra"], info["siblings"]) == ("w-own", "coordinator", 0, [])
+
+
+def test_agent_slug_comes_from_local_agents_cache_when_task_state_lacks_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    (tmp_path / "agents_cache.json").write_text(json.dumps({"fetched_at": 0, "items": [
+        {"slug": "retired-agent", "status": "retired", "active_session_uid": "s-agent"},
+        {"slug": "off-agent", "enabled": False, "active_session_uid": "s-agent"},
+        {"slug": "coordinator", "status": "active", "canonical_session_id": "2001-AGENT"},
+    ]}), encoding="utf-8")
+    _write_state(tmp_path, {
+        "s-agent": {
+            "last_checked_at": time.time(),
+            "session_id": "2001-agent",
+            "tasks": [
+                {"id": "w-other", "path": "Platform > Other", "work_state": "active", "kind": "problem", "assignee": "worker-dev"},
+                {"id": "w-own", "path": "Planning > Own", "work_state": "active", "kind": "plan", "assignee": "coordinator"},
+            ],
+        },
+    })
+    monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout=0.6: pytest.fail(f"no network: {url}"))
+
+    assert ld_task._cached_agent_slug("s-agent", "2001-agent") == "coordinator"
+    assert ld_task._cached_agent_slug("s-agent") == ""
+    assert ld_task.ld_task_stats("s-agent") == {"epic": "Planning", "kind": "plan", "kind_icon": KIND_ICONS["plan"], "extra": 0,
+                                                 "agent_slug": "coordinator"}
+    (tmp_path / "agents_cache.json").unlink()
+    assert ld_task._cached_agent_slug("s-agent", "2001-agent") == ""
+
+
+def test_fresh_local_current_work_survives_an_empty_live_refresh_for_15_seconds(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
+    monkeypatch.setattr(ld_task, "cached", lambda key, ttl, fn: fn())
+    monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout=0.6: {"current_work_id": None, "work_items": []})
+    entry = {
+        "session_id": "2001-sess",
+        "last_checked_at": time.time() - 120.0,
+        "active_work_id": "w-just",
+        "current_work": {"id": "w-just", "work_path": "Platform > Just chosen", "work_state": "active", "work_kind": "feature"},
+    }
+    _write_state(tmp_path, {
+        "s-fresh": {**entry, "current_work_updated_at": time.time() - 2.0},
+        "s-old": {**entry, "current_work_updated_at": time.time() - 60.0},
+    })
+
+    assert ld_task.ld_task_stats("s-fresh") == {"epic": "Platform", "kind": "feature", "kind_icon": "✨", "extra": 0}
+    assert ld_task.ld_task_stats("s-old") == {}

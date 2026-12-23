@@ -1,4 +1,4 @@
-"""Linked Data task state for the status line: dumb renderer of explicit hook/API current_work state."""
+"""Linked Data task state for the status line: the session's explicit current_work, else its top open verified linked task."""
 
 from __future__ import annotations
 
@@ -30,6 +30,14 @@ CLOSED_STATES = frozenset({
     "deleted",
 })
 _EXCLUDED_LINK_STATUSES = frozenset({"rejected", "deleted", "archived", "superseded"})
+_WORK_STATE_RANK = {
+    "in_progress": 0,
+    "active": 1,
+    "blocked": 2,
+    "planned": 3,
+    "suspended": 4,
+    "paused": 4,
+}
 _CONFIG_API_KEYS = (
     "ld_api",
     "management/harness/task_hook/api",
@@ -156,7 +164,54 @@ def _normalize_work(raw: Any) -> dict[str, Any] | None:
         "changed_files": int(raw.get("changed_files") or 0),
         "total_files": int(raw.get("total_files") or 0),
         "child_count": int(raw.get("child_count") or 0),
+        "link_updated": raw.get("link_updated") or "",
+        "link_created": raw.get("link_created") or "",
+        "work_updated": raw.get("work_updated") or raw.get("updated") or "",
     }
+
+
+def _cached_agent_slug(session_id: str, known_sid: str | None = None) -> str:
+    """The persistent agent owning this session, from the local `agents_cache.json` only (no network)."""
+    try:
+        items = json.loads((_state_file().parent / "agents_cache.json").read_text(encoding="utf-8-sig")).get("items") or []
+    except (OSError, ValueError, AttributeError):
+        return ""
+    targets = {s.strip().lower() for s in (session_id, known_sid) if s and s.strip()}
+    keys = ("active_session_uid", "canonical_session_uid", "active_session_id", "canonical_session_id")
+    for agent in items:
+        if not isinstance(agent, dict) or not agent.get("slug") or agent.get("enabled") is False:
+            continue
+        if agent.get("status") in ("archived", "retired", "deleted", "rejected"):
+            continue
+        if targets & {str(agent[k]).strip().lower() for k in keys if agent.get(k)}:
+            return str(agent["slug"])
+    return ""
+
+
+def _eligible_linked_tasks(raw_tasks: list[Any], *, agent_slug: str = "") -> list[dict[str, Any]]:
+    """Open, verified (`link_status == "active"`) linked tasks, a persistent agent's own only, best first:
+    by work state, then by the newest of link and work updates."""
+    slug = agent_slug.strip().lower()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_tasks:
+        norm = _normalize_work(item)
+        if not norm or not _is_open_task(norm) or not _is_verified_link(norm):
+            continue
+        if slug and str(norm.get("assignee") or "").strip().lower() != slug:
+            continue
+        if norm["id"]:
+            if norm["id"] in seen:
+                continue
+            seen.add(norm["id"])
+        out.append(norm)
+
+    def key(t: dict[str, Any]) -> tuple[int, float, float]:
+        link_ts = max(_parse_ts(t.get("link_updated")), _parse_ts(t.get("link_created")))
+        work_ts = _parse_ts(t.get("work_updated"))
+        return (_WORK_STATE_RANK.get(t["work_state"], 5), -max(link_ts, work_ts), -link_ts)
+
+    return sorted(out, key=key)
 
 
 def _split_task_path(task: dict[str, Any]) -> tuple[str, str, str]:
@@ -183,12 +238,14 @@ def _extract_epic(task: dict[str, Any]) -> str:
     return parts[0][:24] if parts else ""
 
 
-def _read_explicit_current_task(entry: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Read ONLY the session's explicit `current_work` or `active_work_id` verbatim.
+def _read_explicit_current_task(
+    entry: dict[str, Any], *, agent_slug: str = ""
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The session's explicit open `current_work` or `active_work_id`; without one, its top open verified linked task.
 
-    Zero task-selection heuristics: never guesses or ranks from `tasks` or `assigned_tasks`
-    when no explicit current task is set or when the explicit current task is closed.
+    Linked tasks come from `tasks` only, never the `assigned_tasks` backlog; a persistent agent sees only its own.
     """
+    eff_slug = str(agent_slug or entry.get("agent_slug") or "").strip()
     by_id: dict[str, dict[str, Any]] = {}
     for seq in (entry.get("assigned_tasks") or [], entry.get("tasks") or []):
         for item in seq:
@@ -217,18 +274,27 @@ def _read_explicit_current_task(entry: dict[str, Any]) -> tuple[dict[str, Any] |
             if found and _is_open_task(found) and _is_verified_link(found):
                 selected = found
 
+    eligible = _eligible_linked_tasks(entry.get("tasks") or [], agent_slug=eff_slug)
+    if selected is None:
+        return (eligible[0], eligible[1:]) if eligible else (None, [])
+
     siblings: list[dict[str, Any]] = []
-    if selected is not None:
-        sel_id = str(selected.get("id") or "")
-        seen: set[str] = {sel_id} if sel_id else set()
-        for raw_id in entry.get("active_work_ids") or []:
-            wid = str(raw_id or "").strip()
-            if not wid or wid in seen:
-                continue
-            sib = by_id.get(wid)
-            if sib and _is_open_task(sib) and _is_verified_link(sib):
-                siblings.append(sib)
-                seen.add(wid)
+    sel_id = str(selected.get("id") or "")
+    seen: set[str] = {sel_id} if sel_id else set()
+    for raw_id in entry.get("active_work_ids") or []:
+        wid = str(raw_id or "").strip()
+        if not wid or wid in seen:
+            continue
+        sib = by_id.get(wid)
+        if sib and _is_open_task(sib) and _is_verified_link(sib):
+            siblings.append(sib)
+            seen.add(wid)
+    for sib in eligible:
+        if sib["id"] in seen:
+            continue
+        siblings.append(sib)
+        if sib["id"]:
+            seen.add(sib["id"])
 
     return selected, siblings
 
@@ -353,30 +419,30 @@ def _fetch_from_api_result(
     api = _api_base()
     if not api:
         return False, {}
+    import urllib.error
     import urllib.parse
     deadline = time.monotonic() + API_BUDGET_SECONDS
     try:
-        sid = str(known_sid or "").strip()
-        if not sid:
-            sess_res = _api_get(f"{api}/sessions?q={urllib.parse.quote(session_id)}&limit=5")
-            items = sess_res.get("items") or sess_res.get("sessions") or []
-            match = next(
-                (
-                    it for it in items
-                    if str(it.get("uid") or (it.get("meta") or {}).get("uid") or it.get("id") or "") == session_id
-                ),
-                None,
-            )
-            if not match or not match.get("id"):
-                return True, ({"agent_slug": agent_slug} if agent_slug else {})
-            sid = str(match["id"])
-
-        rem = deadline - time.monotonic()
-        if rem <= 0.15:
-            return False, {}
-        files_res = _api_get(f"{api}/pm/sessions/{urllib.parse.quote(sid)}/files", timeout=min(PROBE_TIMEOUT, rem))
+        # .. `/pm/sessions/{ref}/files` resolves a harness UID or a d26 id itself and answers the canonical row;
+        # .. the cached `known_sid` is asked only when d26 does not know `session_id` (404).
+        files_res = None
+        for ref in dict.fromkeys(r for r in (session_id, str(known_sid or "").strip()) if r):
+            left = deadline - time.monotonic()
+            if left <= 0.15:
+                break
+            try:
+                files_res = _api_get(f"{api}/pm/sessions/{urllib.parse.quote(ref)}/files", timeout=min(PROBE_TIMEOUT, left))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+        if files_res is None:
+            return True, _format_selected(None, 0, agent_slug=agent_slug or _cached_agent_slug(session_id, known_sid))
         sess_obj = files_res.get("session") if isinstance(files_res.get("session"), dict) else {}
-        eff_slug = str(files_res.get("agent_slug") or sess_obj.get("agent_slug") or agent_slug or "").strip()
+        eff_slug = str(
+            files_res.get("agent_slug") or sess_obj.get("agent_slug") or agent_slug
+            or _cached_agent_slug(session_id, known_sid) or ""
+        ).strip()
 
         selected: dict[str, Any] | None = None
         cw = _normalize_work(files_res.get("current_work"))
@@ -411,21 +477,24 @@ def _fetch_from_api_result(
                         if norm_det and _is_open_task(norm_det):
                             selected = norm_det
 
-        if selected and hydrate_selected and selected.get("id"):
+        eligible = _eligible_linked_tasks(files_res.get("work_items") or [], agent_slug=eff_slug)
+        if selected is None:
+            selected, siblings = (eligible[0], eligible[1:]) if eligible else (None, [])
+        else:
+            siblings = [w for w in eligible if not selected.get("id") or w.get("id") != selected.get("id")]
+
+        # .. a task closed in d26 since the link was read gives way to the next open candidate
+        while selected and hydrate_selected and selected.get("id"):
             left = deadline - time.monotonic()
-            if left > 0.15:
-                detail = _fetch_work_detail(str(selected["id"]), timeout=min(PROBE_TIMEOUT, left))
-                if detail:
-                    live_state = str(detail.get("work_state") or "").strip().lower()
-                    if live_state in CLOSED_STATES:
-                        selected = None
-                    else:
-                        merged = dict(selected)
-                        for k, v in detail.items():
-                            if v not in (None, "", []):
-                                merged[k] = v
-                        selected = merged
-        return True, _format_selected(selected, 0, [], agent_slug=eff_slug, detailed=detailed)
+            if left <= 0.15:
+                break
+            detail = _fetch_work_detail(str(selected["id"]), timeout=min(PROBE_TIMEOUT, left))
+            if str(detail.get("work_state") or "").strip().lower() in CLOSED_STATES:
+                selected = siblings.pop(0) if siblings else None
+                continue
+            selected = {**selected, **{k: v for k, v in detail.items() if v not in (None, "", [])}}
+            break
+        return True, _format_selected(selected, len(siblings), siblings, agent_slug=eff_slug, detailed=detailed)
     except Exception:
         return False, {}
 
@@ -481,12 +550,12 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
     sessions = _read_state().get("sessions") or {}
     entry = sessions.get(session_id)
     if isinstance(entry, dict):
-        agent_slug = str(entry.get("agent_slug") or "").strip()
+        known_sid = str(entry.get("session_id") or "").strip() or None
+        agent_slug = str(entry.get("agent_slug") or _cached_agent_slug(session_id, known_sid) or "").strip()
         if entry.get("ignored") and not agent_slug:
             return {"ignored": True} if hydrate else {}
-        selected, siblings = _read_explicit_current_task(entry)
+        selected, siblings = _read_explicit_current_task(entry, agent_slug=agent_slug)
         stale = _is_entry_stale(entry, state_path)
-        known_sid = str(entry.get("session_id") or "").strip() or None
 
         detail: dict[str, Any] = {}
         invalidated = False
@@ -519,6 +588,12 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
                 ok = bool(isinstance(env, dict) and env.get("ok"))
                 fresh = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else {}
             if ok:
+                # .. a task chosen here moments ago may not have reached d26 yet: the hook's 15-second window
+                cw_ts = _parse_ts(entry.get("current_work_updated_at"))
+                if (not fresh.get("epic") and not fresh.get("title") and selected is not None and not invalidated
+                        and (entry.get("current_work") or entry.get("active_work_id"))
+                        and 0 < cw_ts and (time.time() - cw_ts) <= 15.0):
+                    fresh = _format_selected(selected, len(siblings), siblings, agent_slug=agent_slug, detailed=hydrate)
                 if agent_slug and not fresh.get("agent_slug"):
                     fresh = {**fresh, "agent_slug": agent_slug}
                 return fresh

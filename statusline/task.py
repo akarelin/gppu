@@ -307,8 +307,18 @@ def resolve_session(api: str, ref: str) -> dict[str, Any] | None:
             return detail
     items = api_call(api, "GET", "/sessions?" + urlencode({"q": raw, "limit": 10})).get("items") or []
     chosen = next((it for it in items if raw.lower() in (str(it.get("uid") or "").lower(), str(it.get("id") or "").lower())), None)
-    if not chosen:
-        return None
+    if not chosen:  # .. the search misses some harness UIDs; the session's files resolve any of its references
+        try:
+            files = api_call(api, "GET", f"/pm/sessions/{quote(raw)}/files")
+        except LdError as exc:
+            if getattr(exc.__cause__, "code", None) == 404:
+                return None
+            raise
+        sess = files.get("session") if isinstance(files.get("session"), dict) else {}
+        if not sess.get("id"):
+            return None
+        detail = api_call(api, "GET", f"/sessions/{sess['id']}")
+        return detail if (detail.get("session") or {}).get("id") else {"session": sess}
     detail = api_call(api, "GET", f"/sessions/{chosen['id']}")
     detail["_summary"] = chosen
     return detail
@@ -669,6 +679,8 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
     node = work(args.api, work_id)
     state = str(node.get("work_state") or args.state or "active").lower()
     current = None if is_cleared(state) else work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind)
+    if current is not None:
+        api_call(args.api, "PATCH", f"/pm/sessions/{sid}/current-work", {"work_id": current["id"], "who": who})
     tasks = session_state(args.api, sid)["tasks"]
     if not any(t["id"] == work_id for t in tasks):
         tasks.append({**work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind), "link_status": "active"})
@@ -703,7 +715,8 @@ def cmd_switch(args: argparse.Namespace) -> None:
             body["outcome_summary"] = args.prev_summary
         prev_updated = api_call(args.api, "PATCH", f"/pm/work/{prev}", body)
     res = register(args)
-    api_call(args.api, "PATCH", f"/pm/sessions/{res['session_id']}/current-work", {"work_id": res["current_work_id"], "who": who})
+    if res["current_work_id"] is None:  # .. register already made an open task current in d26
+        api_call(args.api, "PATCH", f"/pm/sessions/{res['session_id']}/current-work", {"work_id": None, "who": who})
     if prev_updated is not None:
         res["previous_updated"] = prev_updated
     out(res)

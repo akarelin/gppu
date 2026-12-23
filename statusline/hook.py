@@ -29,7 +29,9 @@ from typing import Any
 from urllib.parse import urlencode
 from uuid import UUID, uuid5
 
-from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _is_open_task, _parse_ts, _state_file
+from statusline.ld_task import (
+    CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _eligible_linked_tasks, _is_open_task, _parse_ts, _state_file,
+)
 from statusline.quota_push import discover_agy_quotas, extract_codex_rate_limits, push_due
 from statusline.task import (
     UUID_RE, _strings, agents, api_call, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
@@ -525,11 +527,13 @@ def export(p: dict[str, Any], hook: dict[str, Any], args: argparse.Namespace) ->
 
 # region - context: task_state.json synced with d26, <ld-task-context>
 def sync_current_work(entry: dict[str, Any], tasks: list[dict[str, Any]], assigned: list[dict[str, Any]],
-                      remote: dict[str, Any] | None) -> tuple[str | None, list[str], dict[str, Any] | None]:
-    """The session's explicit current task, `(active_work_id, active_work_ids, current_work)`, never picked from its tasks.
+                      remote: dict[str, Any] | None, *, agent_slug: str | None = None
+                      ) -> tuple[str | None, list[str], dict[str, Any] | None]:
+    """The session's current task, `(active_work_id, active_work_ids, current_work)`.
 
-    A newer local choice (written by `statusline task`) stays while open; d26's wins otherwise; closed or cleared in d26
-    clears it. Without a fresh d26 answer the local choice is kept while open."""
+    A newer local choice (written by `statusline task`) stays while open; d26's wins otherwise; closed in d26 clears it.
+    With no current task in d26, the top open verified linked task (a persistent agent's own only) is current unless d26
+    cleared it after that task was linked. Without a fresh d26 answer the local choice is kept while open."""
     known = {w["id"]: w for w in (work_summary(t) for t in tasks + assigned) if w}
     if remote and remote["current_work"]:
         known[remote["current_work"]["id"]] = remote["current_work"]
@@ -554,6 +558,13 @@ def sync_current_work(entry: dict[str, Any], tasks: list[dict[str, Any]], assign
     if rem_id is None and local_open and local_ts > 0 and (
             (rem_ts > 0 and local_ts > rem_ts) or (rem_ts == 0 and time.time() - local_ts <= 15.0)):
         return local_id, [local_id], local_work
+    if rem_id is None:
+        eligible = [w for w in _eligible_linked_tasks(tasks, agent_slug=agent_slug or "") if w["id"]]
+        if eligible:
+            top = eligible[0]
+            top_link_ts = max(_parse_ts(top.get("link_updated")), _parse_ts(top.get("link_created")))
+            if rem_ts == 0 or top_link_ts > rem_ts:
+                return top["id"], [w["id"] for w in eligible], work_summary(top)
     return None, [], None
 
 
@@ -716,7 +727,8 @@ def identity_block(agent: dict[str, Any], items: list[dict[str, Any]]) -> str:
 
 
 def context_text(*, session_uid: str, session_id: str | None, harness: str, tasks: list[dict[str, Any]], cat: dict[str, Any],
-                 topic_switch: bool, agent: dict[str, Any] | None, items: list[dict[str, Any]], assigned: list[dict[str, Any]]) -> str:
+                 topic_switch: bool, agent: dict[str, Any] | None, items: list[dict[str, Any]], assigned: list[dict[str, Any]],
+                 current: dict[str, Any] | None = None) -> str:
     cli = task_cli()
     sid = session_id or session_uid
     tag = f'<ld-task-context session_uid="{session_uid}" session_id="{sid}" harness="{harness}"'
@@ -730,6 +742,11 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
         slug = agent["slug"]
         open_assigned = [t for t in assigned if _is_open_task(t)]
         parts = [f'{tag} state="{"bound" if open_assigned else "agent"}" agent="{slug}">', identity_block(agent, items)]
+        if current:
+            parts.append(f"Current session task: {current.get('path') or current.get('title')} (id={current.get('id')})")
+        else:
+            parts.append(f"Current session task: none — run `{cli} register|switch --session {session_uid} --work <task-id>` "
+                         f"when starting a task so the status line shows it.")
         if open_assigned:
             parts.append(f"Assigned active task(s) for `{slug}` (live from d26, status=active only):")
             parts += listed(open_assigned[:MAX_ASSIGNED_SHOWN])
@@ -741,6 +758,8 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
         return "\n".join(parts)
 
     open_linked = [t for t in tasks if _is_open_task(t)]
+    if current:  # .. the session's current task leads the list
+        open_linked.sort(key=lambda t: t.get("id") != current.get("id"))
     if open_linked:
         parts = [f'{tag} state="bound">', "Active Linked Data task(s):", *listed(open_linked[:5])]
         if topic_switch:
@@ -809,13 +828,13 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
     if agent and (event == "SessionStart" or entry.get("agent_slug") != slug or "assigned_tasks" not in entry or now - assigned_checked > TASK_REFRESH):
         assigned, assigned_checked = assigned_tasks(api, slug), now
 
-    active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote)
+    active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote, agent_slug=slug)
     open_tasks = [t for t in tasks if _is_open_task(t)]
     topic_switch = not agent and bool(open_tasks) and looks_like_topic_switch(latest_prompt(hook, p), open_tasks)
     cat = catalog(api) if not agent and (not open_tasks or topic_switch) else {}
     cw_updated = entry.get("current_work_updated_at")
-    if remote and remote["has_current_work"] and active_id != entry.get("active_work_id"):
-        cw_updated = _parse_ts(remote["current_work_updated_at"]) or now
+    if remote and remote["has_current_work"] and remote.get("current_work_id") and active_id != entry.get("active_work_id"):
+        cw_updated = _parse_ts(remote["current_work_updated_at"]) or now  # .. never for a task taken from the links
     update_session(uid, {
         "session_id": sid or None,
         "harness": p["harness"],
@@ -831,7 +850,7 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
         "last_checked_at": max(last_checked, assigned_checked),
     })
     return context_text(session_uid=uid, session_id=sid or None, harness=p["harness"], tasks=tasks, cat=cat,
-                        topic_switch=topic_switch, agent=agent, items=items, assigned=assigned)
+                        topic_switch=topic_switch, agent=agent, items=items, assigned=assigned, current=current)
 
 
 def hook_output(p: dict[str, Any], text: str | None) -> dict[str, Any]:

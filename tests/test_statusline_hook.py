@@ -217,3 +217,53 @@ def test_hook_dispatch_imports_no_heavy_modules(tmp_path):
     env = {**os.environ, "PYTHONPATH": REPO_ROOT, "LD_TASK_STATE_DIR": str(tmp_path), "STATUSLINE_CACHE_DIR": str(tmp_path)}
     r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=30)
     assert json.loads(r.stderr.strip().splitlines()[-1]) == []
+
+
+def _linked(wid: str, assignee: str, link_ts: str, *, state: str = "active", link_status: str = "active") -> dict:
+    return {"id": wid, "title": wid, "path": f"Platform > {wid}", "work_state": state, "link_status": link_status,
+            "link_created": link_ts, "assignee": assignee}
+
+
+def test_sync_current_work_keeps_the_top_open_verified_linked_task_when_d26_has_none():
+    tasks = [
+        _linked("w-old", "dev-agent", "2026-12-20T10:00:00Z"),
+        _linked("w-new", "dev-agent", "2026-12-22T10:00:00Z"),
+        _linked("w-other", "worker-dev", "2026-12-22T11:00:00Z"),
+        _linked("w-proposed", "dev-agent", "2026-12-22T12:00:00Z", link_status="new"),
+        _linked("w-done", "dev-agent", "2026-12-22T12:00:00Z", state="completed"),
+    ]
+    never_set = {"has_current_work": True, "current_work_id": None, "current_work": None, "current_work_updated_at": None}
+
+    active_id, ids, current = hook.sync_current_work({}, tasks, [], never_set)
+    assert (active_id, ids, current["path"]) == ("w-other", ["w-other", "w-new", "w-old"], "Platform > w-other")
+    assert hook.sync_current_work({}, tasks, [], never_set, agent_slug="dev-agent")[:2] == ("w-new", ["w-new", "w-old"])
+    backlog = [_linked("w-backlog", "dev-agent", "2026-12-22T12:00:00Z")]
+    assert hook.sync_current_work({}, [], backlog, never_set, agent_slug="dev-agent") == (None, [], None)
+
+    cleared = {**never_set, "current_work_updated_at": "2026-12-22T10:30:00Z"}  # .. after w-new was linked, before w-other
+    assert hook.sync_current_work({}, tasks, [], cleared, agent_slug="dev-agent") == (None, [], None)
+    assert hook.sync_current_work({}, tasks, [], cleared)[0] == "w-other"
+
+
+def test_session_start_without_d26_current_work_keeps_the_linked_task_unstamped(tmp_path, monkeypatch, capsys, ld):
+    work = {"work_id": "w1", "work_title": "Fix UI", "work_path": "Project Alpha > Tracker > Fix UI", "work_state": "active",
+            "work_kind": "problem", "link_status": "active", "link_created": "2026-12-22T10:00:00Z"}
+    _d26(ld, files={"work_items": [work], "current_work_id": None})
+    payload = {"hook_event_name": "SessionStart", "session_id": UID, "source": "startup", "transcript_path": ""}
+
+    code, out, _ = _run(monkeypatch, capsys, payload, "--api", ld.url)
+
+    assert code == 0 and "Project Alpha > Tracker > Fix UI (id=w1" in out["hookSpecificOutput"]["additionalContext"]
+    entry = _state(tmp_path)["sessions"][UID]
+    assert (entry["active_work_id"], entry["active_work_ids"], entry["current_work"]["id"]) == ("w1", ["w1"], "w1")
+    assert entry["current_work_updated_at"] is None  # .. no stamp that would look like a fresh switch
+
+
+def test_persistent_agent_context_names_the_current_session_task():
+    agent = {"slug": "dev-agent", "role": "developer", "domain": "Platform", "kind": "dev"}
+    common = dict(session_uid=UID, session_id=SID, harness="cc", tasks=[], cat={}, topic_switch=False, agent=agent, items=[],
+                  assigned=[])
+    text = hook.context_text(**common, current={"id": "w1", "title": "Fix UI", "path": "Alpha > Fix UI"})
+    assert "Current session task: Alpha > Fix UI (id=w1)" in text
+    assert f"Current session task: none — run `{hook.task_cli()} register|switch --session {UID} --work <task-id>`" in \
+        hook.context_text(**common)

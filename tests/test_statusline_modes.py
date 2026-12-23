@@ -68,7 +68,7 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
     assert len(bound_lines) == 2
     assert "💻 dev-host" in bound_lines[0]
     assert "🐛 Project Alpha › Tracker · Fix UI" in bound_lines[1]
-    assert "+1 (Feature sibling)" in bound_lines[1]
+    assert "+2 (Feature sibling)" in bound_lines[1]  # .. t3 from active_work_ids, then the open linked t4
 
     by_conv = _plain(agy.format_agy_line({"conversation_id": "s-bound", "terminal_width": 160}))
     assert "🐛 Project Alpha › Tracker · Fix UI" in by_conv

@@ -59,6 +59,8 @@ def test_register_links_work_keeps_named_assignee_and_binds_current_work(tmp_pat
     assert patch["work_state"] == "active" and "assignee" not in patch  # .. the named agent stays on the task
     link = next(b for m, p, b in ld.calls if p == "/pm/links")
     assert (link["from_id"], link["to_id"]) == (SID, "w1")
+    current = [b for m, p, b in ld.calls if m == "PATCH" and p == f"/pm/sessions/{SID}/current-work"]
+    assert current == [{"work_id": "w1", "who": "agent/claude"}]  # .. d26 keeps the current task, as on switch
     entry = _entry(tmp_path)
     assert entry["active_work_id"] == "w1" and entry["active_work_ids"] == ["w1"] and entry["ignored"] is False
     assert entry["current_work"]["path"] == WORK["path"] and [t["id"] for t in entry["tasks"]] == ["w1"]
@@ -81,7 +83,7 @@ def test_switch_suspends_the_cached_current_task_and_moves_d26_current_work(tmp_
     assert code == 0 and json.loads(out)["previous_updated"]
     prev = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
     assert (prev["work_state"], prev["outcome"], prev["outcome_summary"]) == ("suspended", "paused", "paused for w2")
-    assert next(b for m, p, b in ld.calls if p.endswith("/current-work"))["work_id"] == "w2"
+    assert [b["work_id"] for m, p, b in ld.calls if p.endswith("/current-work")] == ["w2"]
     assert _entry(tmp_path)["active_work_id"] == "w2"
 
 
@@ -118,3 +120,16 @@ def test_no_api_is_an_error(capsys):
                                            ("agent/ld-dev", ("agent", "ld-dev", None))])
 def test_assignee_from_who(who, expected):
     assert task.assignee_from_who(who) == expected
+
+
+def test_resolve_session_falls_back_to_session_files_when_search_misses(ld):
+    ld.routes[("GET", "/sessions?")] = {"items": []}
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID}, "work_items": []}
+    ld.routes[("GET", f"/sessions/{SID}")] = {"session": {"id": SID, "uid": UID, "harness": "cx"}}
+    assert task.resolve_session(ld.url, UID) == {"session": {"id": SID, "uid": UID, "harness": "cx"}}
+    assert task.resolve_session(ld.url, "unknown-ref") is None  # .. 404 from the files route
+    ld.routes[("GET", f"/sessions/{SID}")] = {}
+    assert task.resolve_session(ld.url, UID) == {"session": {"id": SID, "uid": UID}}
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = (500, {"detail": "down"})
+    with pytest.raises(task.LdError, match="HTTP 500"):
+        task.resolve_session(ld.url, UID)
