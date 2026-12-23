@@ -319,6 +319,7 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
             "s-agent-idle": {
                 "last_checked_at": now,
                 "agent_slug": "coordinator",
+                "assigned_tasks": [{"id": "w-queued", "title": "Queued item", "work_state": "planned"}],
                 "active_work_id": None,
                 "current_work": None,
                 "tasks": [
@@ -392,9 +393,9 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         },
     )
 
-    # 1. Persistent agent between tasks displays JUST its own agent identity (no LD unbound, no leaked delegated task).
+    # 1. Persistent agent between tasks displays its identity and its queue (no LD unbound, no leaked delegated task).
     idle_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-idle", "terminal_width": 140})).splitlines()[1]
-    assert idle_row2 == "🤖 coordinator"
+    assert idle_row2 == "🤖 coordinator | ○ idle (1 queued)"
     assert "worker-dev" not in idle_row2
     assert "LD unbound" not in idle_row2
 
@@ -437,5 +438,5 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         codex.render_codex({"thread": {"id": "s-agent-idle", "model": {"display_name": "gpt-test"}}}),
         ensure_ascii=False,
     )
-    assert "🤖 coordinator" in cx_idle
+    assert "🤖 coordinator" in cx_idle and "○ idle (1 queued)" in cx_idle
     assert "Delegated" not in cx_idle

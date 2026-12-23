@@ -28,6 +28,7 @@ from statusline.cache import cached, transcript_stats_cached
 from statusline.codex import run_codex_mcp
 from statusline.ld_task import ld_task_stats
 from statusline.ov import ov_stats
+from statusline.quota_push import quota_eta
 from statusline.stats import git_info
 from statusline.templates import (
     CONTEXT_BAR_WIDTH, GIT_TTL, JSONL_TTL, LD_TTL, MCP_ICON, OV_TTL, SHELL_ICON, TEMPLATES, TOOL_ICONS,
@@ -279,6 +280,7 @@ def build_stats(data):
         "subagents": subagent_count,
         "git": cached(f"git:{cwd}", GIT_TTL, lambda: git_info(cwd)) if cwd else git_info(cwd),
         "ld": ld_task_stats(data.get("session_id", ""), LD_TTL),
+        "quota": quota_eta("anthropic"),
         "ov": ov_stats(data.get("session_id", ""), OV_TTL),
         "project_dir": project_dir,
         "project_name": Path(project_dir).name if project_dir else "",

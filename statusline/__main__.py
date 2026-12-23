@@ -1,4 +1,4 @@
-"""Fast entrypoint: route hook, task, clean, --agy and --codex-mcp before importing gppu/jinja2."""
+"""Fast entrypoint: route hook, task, clean, quotas, --agy and --codex-mcp before importing gppu/jinja2."""
 
 from __future__ import annotations
 
@@ -21,6 +21,10 @@ def _dispatch() -> None:
     if args[:1] == ["clean"]:
         from statusline.clean import main as clean
         clean(args[1:])
+        return
+    if args[:1] == ["quotas"]:
+        from statusline.quota_push import main as quotas
+        quotas(args[1:])
         return
     if "--codex-mcp" in args:
         from statusline.codex import run_codex_mcp

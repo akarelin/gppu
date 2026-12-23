@@ -8,7 +8,7 @@ Each event runs independent steps; a failing step is reported (stderr, exit 1) a
   `<ld-task-context>` injected, with `<ld-agent-identity>` for a persistent agent's session.
 - clean: at SessionEnd with `--clean-empty`, after its export, a transcript nobody typed in is moved to the archive
   (`statusline clean`).
-- quotas: Antigravity's quotas from its local hub, and Codex `rate_limits` from its transcript, to
+- quotas: Antigravity's quotas from its local hub (in the background, `statusline quotas`), and Codex `rate_limits` from its transcript, to
   `POST {api}/sessions/manager/quotas` at most once a minute (`statusline/quota_push.py`). Live-ingest bodies carry the
   session's token `usage` so far, with its 15-minute UTC `buckets`, and the last `rate_limits`.
 Stdlib only: hooks fire on every prompt.
@@ -32,7 +32,7 @@ from uuid import UUID, uuid5
 from statusline.ld_task import (
     CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base, _is_open_task, _parse_ts, _state_file,
 )
-from statusline.quota_push import discover_agy_quotas, extract_codex_rate_limits, push_due
+from statusline.quota_push import extract_codex_rate_limits, push_due, refresh_due
 from statusline.task import (
     _strings, agents, api_call, canonical_session, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
     work_summary, write_json,
@@ -563,7 +563,7 @@ def approved_active(item: dict[str, Any]) -> bool:
 
 def assigned_tasks(api: str, slug: str) -> list[dict[str, Any]]:
     """Open tasks assigned to a persistent agent (`GET /pm/work?assignee=`), epics and projects left out."""
-    data = api_call(api, "GET", "/pm/work?" + urlencode({"assignee": slug, "status": "active", "limit": 50}), timeout=CONTEXT_TIMEOUT)
+    data = api_call(api, "GET", "/pm/work?" + urlencode({"assignee": slug, "status": "active", "limit": 200}), timeout=CONTEXT_TIMEOUT)
     rows = []
     for it in data.get("items") or []:
         state = str(it.get("work_state") or "active").lower()
@@ -897,7 +897,7 @@ def main(argv: list[str]) -> None:
         errors.append(f"context: {exc}")
     if p["agy"]:
         try:
-            push_due("google", discover_agy_quotas, api_url=args.api)
+            refresh_due(args.api)
         except Exception as exc:
             errors.append(f"quotas: {exc}")
     transcript = Path(p["transcript"])

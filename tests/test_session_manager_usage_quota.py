@@ -207,13 +207,13 @@ def test_quotas_of_two_accounts_keep_their_own_rows_history_and_dedupe():
     con = FakeConnection(rows)
     out = m.list_quotas(con, now=NOW, floor_pct=10)
     sql = con.calls[0][0]
-    assert "DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''))" in sql
+    assert "DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''), data->>'host')" in " ".join(sql.split())
     assert "coalesce(q.data->>'account', '') = coalesce(l.data->>'account', '')" in sql
     assert "q.ts >= l.ts - make_interval" in sql and "l.ts AS captured_at" in sql
     assert "l.data->'raw_json' AS raw_json" in sql
     for pct in ("used_pct", "remaining_pct"):
         assert f"(l.data->>'{pct}')::double precision AS {pct}" in sql
-    assert set(out) == {"generated_at", "floor_pct", "items", "providers", "accounts"}
+    assert set(out) == {"generated_at", "floor_pct", "items", "providers", "accounts", "excluded"}
     assert set(out["items"][0]) == {
         "provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct", "host", "account", "raw_json",
         "resets_at", "captured_at", "burn_rate_pct_per_hr", "projected_exhaustion_at", "exhausts_before_reset",
@@ -237,6 +237,72 @@ def test_list_quotas_reports_each_quota_and_the_tightest_per_provider():
     out = m.list_quotas(FakeConnection(rows), now=NOW)
     assert [(i["bucket"], i["burn_rate_pct_per_hr"]) for i in out["items"]] == [("five_hour", 20.0), ("seven_day", None)]
     assert out["providers"]["anthropic"]["bucket"] == "seven_day" and out["providers"]["anthropic"]["min_remaining_pct"] == 30.0
+
+
+def test_list_quotas_never_lets_a_stale_account_mask_a_fresh_one():
+    def row(account, remaining, minutes_old, provider="google", window="5d", host="host-a"):
+        return {"provider": provider, "harness": "agy", "bucket": "gemini", "window_label": window, "used_pct": 100 - remaining,
+                "remaining_pct": remaining, "resets_at": NOW + timedelta(days=3), "host": host, "account": account, "raw_json": {},
+                "captured_at": NOW - timedelta(minutes=minutes_old), "history": []}
+    retired, active = row("retired@example.invalid", 3.0, 250), row("user@example.invalid", 88.0, 1)
+    for rows in ([retired, active], [active, retired]):
+        out = m.list_quotas(FakeConnection(rows), now=NOW)
+        assert out["providers"]["google"]["account"] == "user@example.invalid"
+        assert {k: v["min_remaining_pct"] for k, v in out["accounts"].items()} == {
+            "google:user@example.invalid": 88.0}
+    # .. the least headroom still wins among fresh ones, up to exactly 1800 seconds
+    out = m.list_quotas(FakeConnection([active, row("second@example.invalid", 40.0, 30, host="host-b")]), now=NOW)
+    assert out["providers"]["google"]["account"] == "second@example.invalid"
+    # .. every account stale: the tightest is still reported, with its age
+    out = m.list_quotas(FakeConnection([row(None, 50.0, 60, "openai"), row("user@example.invalid", 8.0, 250, "openai", host="host-b")]), now=NOW)
+    assert out["providers"]["openai"]["min_remaining_pct"] == 8.0 and out["providers"]["openai"]["stale_seconds"] == 15000.0
+    # .. one account whose window label changed: its old label does not stand for it
+    out = m.list_quotas(FakeConnection([row("user@example.invalid", 2.0, 250), row("user@example.invalid", 88.0, 1, window="5h")]), now=NOW)
+    assert out["accounts"]["google:user@example.invalid"]["window_label"] == "5h"
+    assert "floor_before_reset" in out["accounts"]["google:user@example.invalid"]
+
+
+def _quota(host, account, minutes_old, provider="google", bucket="gemini", resets=timedelta(days=3), window="5d"):
+    return {"provider": provider, "harness": "cli", "bucket": bucket, "window_label": window, "used_pct": 97.0,
+            "remaining_pct": 3.0, "resets_at": None if resets is None else NOW + resets, "host": host, "account": account, "raw_json": {},
+            "captured_at": NOW - timedelta(minutes=minutes_old), "history": []}
+
+
+A, B = "user-a@example.com", "user-b@example.com"
+
+
+@pytest.mark.parametrize("rows, kept, excluded", [
+    # .. a host's newer account replaces its older one, in every bucket, fresh or not
+    ([_quota("host-a", A, 20), _quota("host-a", A, 20, bucket="claude"), _quota("host-a", B, 1)],
+     [("host-a", B)], {"superseded_on_host": 2}),
+    ([_quota("host-a", None, 200), _quota("host-a", A, 100)], [("host-a", A)], {"superseded_on_host": 1}),
+    # .. the superseded host's snapshot does not hide the account where another host still uses it
+    ([_quota("host-a", A, 10), _quota("host-a", B, 1), _quota("host-b", A, 12)],
+     [("host-a", B), ("host-b", A)], {"superseded_on_host": 1}),
+    # .. the legacy provider name: replaced on its own host at once, by the fleet once stale
+    ([_quota("host-a", None, 10, "antigravity"), _quota("host-a", A, 5)], [("host-a", A)], {"legacy_provider": 1}),
+    ([_quota("host-a", None, 300, "antigravity"), _quota("host-b", A, 1)], [("host-b", A)], {"legacy_provider": 1}),
+    ([_quota("host-a", None, 10, "antigravity"), _quota("host-b", A, 1)], [("host-a", None), ("host-b", A)], {}),
+    # .. a window that has reset, up to this very moment; its host's newer account still supersedes the older one
+    ([_quota("host-a", A, 1, resets=timedelta(0)), _quota("host-a", A, 1, bucket="claude", resets=timedelta(seconds=1))],
+     [("host-a", A)], {"expired_window": 1}),
+    ([_quota("host-a", A, 50), _quota("host-a", B, 20, resets=timedelta(minutes=-1))], [],
+     {"superseded_on_host": 1, "expired_window": 1}),
+    # .. a stale account behind a fresh one of the same bucket on another host
+    ([_quota("host-a", A, 31), _quota("host-b", B, 30)], [("host-b", B)], {"retired_account": 1}),
+    ([_quota("host-a", A, 30), _quota("host-b", B, 1)], [("host-a", A), ("host-b", B)], {}),
+    ([_quota("host-a", A, 300), _quota("host-b", B, 1, bucket="claude")], [("host-a", A), ("host-b", B)], {}),
+    # .. a provider's only account stays however old, once, from the host that saw it last
+    ([_quota("host-a", None, 900, "anthropic"), _quota("host-b", None, 800, "anthropic"), _quota("host-a", A, 1)],
+     [("host-b", None), ("host-a", A)], {}),
+])
+def test_list_quotas_leaves_out_superseded_host_snapshots(rows, kept, excluded):
+    for given in (rows, rows[::-1]):
+        out = m.list_quotas(FakeConnection(given), now=NOW)
+        assert sorted((i["host"], str(i["account"])) for i in out["items"]) == sorted((h, str(a)) for h, a in kept)
+        assert out["excluded"] == excluded
+        assert set(out["accounts"]) == {f"{i['provider']}:{i['account'] or ''}" for i in out["items"]}
+        assert set(out["providers"]) == {i["provider"] for i in out["items"]}
 
 
 def _session(sid, host, harness, usage, agent=None, parent=None):

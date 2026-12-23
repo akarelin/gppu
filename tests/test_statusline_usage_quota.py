@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from statusline import codex, hook, ld_task, quota_push, status_line
+from statusline import agy, codex, hook, ld_task, quota_push, status_line
 
 
 @pytest.fixture
@@ -195,6 +195,92 @@ def test_status_line_and_codex_push_their_rate_limits(tmp_path, monkeypatch, cap
     assert [(s["provider"], s["bucket"], s["used_pct"]) for s in _quota_posts(api)] == [
         ("anthropic", "five_hour", 33.0), ("openai", "secondary_limit", 20.0)]
     assert "quota_push" not in capsys.readouterr().out
+# endregion
+
+
+# region - hours to the floor
+def _head(remaining=60.0, burn=20.0, eta=108.0, window="5d", stale=30.0, **more):
+    return {"min_remaining_pct": remaining, "burn_rate_pct_per_hr": burn, "eta_floor_minutes": eta, "window_label": window,
+            "stale_seconds": stale, "resets_at": _in(days=3), "floor_before_reset": True, **more}
+
+
+def _cache_eta(tmp_path, fetched=0.0, **cache):
+    now = time.time()
+    (tmp_path / "cache").mkdir(exist_ok=True)
+    (tmp_path / "cache" / "quota_eta.json").write_text(json.dumps({"attempted_at": now, "fetched_at": now - fetched, **cache}))
+
+
+@pytest.mark.parametrize("head, expected", [
+    (_head(), ("⏳ 1.8h→5% (5d)", "red")),
+    (_head(eta=480.0), ("⏳ 8.0h→5% (5d)", "orange")),
+    (_head(eta=1002.0, window="5h"), ("⏳ 16.7h→5% (5h)", "dim")),
+    (_head(floor_before_reset=False), ("⏳ 1.8h→5% (5d)", "dim")),  # .. the window resets first
+    (_head(remaining=5.0, burn=0.0, eta=0.0), ("⏳ 0h→5% (5d)", "red")),
+    (_head(burn=0.0, eta=None), None),
+    (_head(burn=None, eta=None), None),
+    (_head(stale=1900.0), None),
+    (_head(resets_at="2020-01-01T00:00:00+00:00"), None),
+    (None, None),
+])
+def test_quota_eta_text_and_urgency(tmp_path, head, expected):
+    _cache_eta(tmp_path, providers={"openai": head} if head else {}, accounts={})
+    assert quota_push.quota_eta("openai") == (dict(zip(("text", "urgency"), expected)) if expected else {})
+
+
+def test_quota_eta_is_of_the_account_signed_in_here(tmp_path, monkeypatch):
+    monkeypatch.setattr(quota_push, "_host", lambda: "box")
+    other, mine = _head(remaining=3.0, eta=0.0), _head(eta=600.0)
+    _cache_eta(tmp_path, providers={"google": other},
+               accounts={"google:retired@example.invalid": other, "google:user@example.invalid": mine})
+    assert quota_push.quota_eta("google")["text"] == "⏳ 0h→5% (5d)"  # .. no local account known
+    state = {"probe|google|box": 9e9, "last_error": None, "google|gemini|box|retired@example.invalid": 100.0,
+             "google|gemini|box|user@example.invalid": 200.0, "google|gemini|elsewhere|third@example.invalid": 300.0}
+    (tmp_path / "cache" / "quota_push.json").write_text(json.dumps(state))
+    assert quota_push.quota_eta("google") == {"text": "⏳ 10.0h→5% (5d)", "urgency": "dim"}
+    _cache_eta(tmp_path, providers={"google": other}, accounts={"google:retired@example.invalid": other})
+    assert quota_push.quota_eta("google") == {}  # .. never another account's number
+    _cache_eta(tmp_path, fetched=1800, providers={}, accounts={"google:user@example.invalid": mine})
+    assert quota_push.quota_eta("google") == {}  # .. a refresh that keeps failing lets the number age out
+
+
+def test_a_render_starts_one_background_refresh_a_minute_and_reads_what_it_wrote(tmp_path, monkeypatch, capsys, no_background_statusline):
+    assert quota_push.quota_eta("google") == {} and quota_push.quota_eta("google") == {}
+    quota_push.refresh_due("http://api.example.invalid")
+    assert no_background_statusline == [["quotas"]]
+
+    probes = []
+    monkeypatch.setattr(quota_push, "push_due", lambda *a, **k: probes.append(a[0]))
+    answer = {"providers": {"google": _head()}, "accounts": {}}
+    monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout: answer if url.endswith("/quotas?floor_pct=5") else pytest.fail(url))
+    quota_push.main(["--api", "http://api.example.invalid"])
+    assert probes == ["google"] and quota_push.quota_eta("google")["text"] == "⏳ 1.8h→5% (5d)"
+
+    def down(url, timeout):
+        raise OSError("down")
+
+    monkeypatch.setattr(ld_task, "_api_get", down)
+    with pytest.raises(SystemExit):
+        quota_push.main(["--api", "http://api.example.invalid"])
+    state = json.loads((tmp_path / "cache" / "quota_eta.json").read_text())
+    assert "down" in state["last_error"]["error"] and state["providers"] and "down" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("width", [100, 140])
+def test_quota_eta_shows_in_all_three_status_lines(tmp_path, monkeypatch, capsys, width):
+    monkeypatch.setenv("OPENVIKING_HOME", str(tmp_path / "ov"))
+    _cache_eta(tmp_path, accounts={}, providers={p: _head() for p in ("google", "anthropic", "openai")})
+    monkeypatch.setattr(agy, "_get_git", lambda _cwd: {"branch": "a-rather-long-branch-name", "remote": "example/repository", "dirty": True})
+    monkeypatch.setattr(agy, "_get_ov", lambda _sid: {"health": "ok", "latency_ms": 5})
+    row1 = agy.format_agy_line({"session_id": "s", "terminal_width": width, "cwd": "/work/some/deep/folder/project",
+                                "context_window": {"total_input_tokens": 90000, "total_output_tokens": 9000}}).splitlines()[0]
+    assert "\x1b[38;5;196;1m⏳ 1.8h→5% (5d)" in row1 and agy._visible_len(row1) <= width
+    tree = codex.render_codex({"thread": {"id": "cx"}})
+    assert {"type": "text", "props": {"color": "red"}, "children": ["⏳ 1.8h→5% (5d)"]} in tree["children"]
+    monkeypatch.setattr(status_line, "StatusLine", lambda: None)
+    monkeypatch.setattr(status_line.sys, "stdin", io.StringIO(json.dumps({"session_id": "cc", "model": {"display_name": "Opus"},
+                                                                          "workspace": {"current_dir": str(tmp_path)}})))
+    status_line.main([])
+    assert "⏳ 1.8h→5% (5d)" in capsys.readouterr().out.splitlines()[0]
 # endregion
 
 

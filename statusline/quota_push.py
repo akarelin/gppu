@@ -1,8 +1,12 @@
-"""Quota snapshots of Claude Code, Codex and Antigravity to `POST {api}/sessions/manager/quotas`.
+"""Quota snapshots of Claude Code, Codex and Antigravity to `POST {api}/sessions/manager/quotas`, and the hours left to
+the 5% floor read back from it (`quota_eta`).
 
 At most one push a minute per `(provider, bucket, host, account)`, gated by `quota_push.json` in the status line cache;
 a failed push or probe is written to that file (`last_error`) and to stderr, never to stdout, and returns False. Stdlib
 only, and urllib is imported only when a push is due: the status line and hooks call this on every render.
+
+`quota_eta` only reads `quota_eta.json`. Once a minute it starts a detached `statusline quotas`, which probes the
+Antigravity hub, pushes its quotas and fetches the fleet's into that file: no render or hook waits for any of it.
 """
 
 from __future__ import annotations
@@ -20,6 +24,9 @@ from statusline.cache import _cache_dir
 
 AGY_DAEMON = Path.home() / ".gemini" / "antigravity-cli" / "daemon"
 AGY_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+ETA_TTL = 60  # .. seconds between refreshes of `quota_eta.json`
+FRESH_SECONDS = 1800  # .. an older snapshot says nothing about now
+FLOOR_PCT = 5
 AGY_FAMILIES = ("claude", "gpt")  # .. any other Antigravity model is a Gemini one
 FIELDS = ("provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct", "resets_at", "host", "account",
           "captured_at", "raw_json")
@@ -104,7 +111,7 @@ def _agy_window(reset_time: Any) -> str:
     return "5d" if (reset - datetime.now(timezone.utc)).total_seconds() > 86400 else "5h"
 
 
-def discover_agy_quotas(timeout: float = 0.3, host: str | None = None) -> list[dict[str, Any]]:
+def discover_agy_quotas(timeout: float = 2.0, host: str | None = None) -> list[dict[str, Any]]:
     """Antigravity's quota per model family (the most used model of each) from the local hub's `GetUserStatus`, found by
     its daemon file (port, CSRF token); the newest file whose hub answers wins. No daemon file: no snapshots. The window
     label comes from each family's resetTime (`_agy_window`), the account from the hub's user email."""
@@ -195,10 +202,7 @@ def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, sta
         return False
     error = None
     try:
-        api = (api_url or os.environ.get("LD_API_URL", "").strip() or _api_base()).rstrip("/")
-        if not api:
-            raise RuntimeError("no Linked Data API: pass api_url, set LD_API_URL or LD_API, or configure ld_api in gppu")
-        _post(f"{api}/sessions/manager/quotas", {"snapshots": fresh}, timeout)
+        _post(f"{_api(api_url)}/sessions/manager/quotas", {"snapshots": fresh}, timeout)
     except Exception as exc:  # .. declared recovery: the status line and hooks go on; the error is kept and printed
         error = f"{type(exc).__name__}: {exc}"
     return _finish(path, state, error)
@@ -224,6 +228,97 @@ def push_due(provider: str, extract: Callable[..., list[dict[str, Any]]], *args:
     return push_quotas(snapshots, api_url, state_path, min_interval_sec=min_interval_sec)
 
 
+def _api(api_url: str | None) -> str:
+    api = (api_url or os.environ.get("LD_API_URL", "").strip() or _api_base()).rstrip("/")
+    if not api:
+        raise RuntimeError("no Linked Data API: pass api_url, set LD_API_URL or LD_API, or configure ld_api in gppu")
+    return api
+
+
 def _api_base() -> str:
     from statusline.ld_task import _api_base as base  # .. the status line's own discovery: LD_API, cache, gppu config
     return base()
+
+
+# region - hours to the floor
+def _eta_path() -> Path:
+    return _cache_dir() / "quota_eta.json"
+
+
+def _spawn(args: list[str]) -> None:
+    """`statusline <args>` detached: it outlives this process and holds none of its pipes."""
+    import subprocess
+    frozen = getattr(sys, "frozen", False)
+    detach = {"creationflags": 0x08000200} if sys.platform == "win32" else {"start_new_session": True}  # .. no window, own group
+    subprocess.Popen([sys.executable, *([] if frozen else ["-m", "statusline"]), *args],
+                     cwd=None if frozen else Path(__file__).parent.parent,
+                     env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},  # .. a onefile parent's unpacked folder goes with it
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+
+
+def refresh_due(api_url: str | None = None) -> dict[str, Any]:
+    """The cached quotas as they are; a refresh is started in the background when the last one is ETA_TTL seconds old."""
+    path = _eta_path()
+    cache = _load(path)
+    now = time.time()
+    if now - float(cache.get("attempted_at") or 0) >= ETA_TTL:
+        cache["attempted_at"] = now
+        _save(path, cache)
+        _spawn(["quotas", *(["--api", api_url] if api_url else [])])
+    return cache
+
+
+def refresh(api_url: str | None = None) -> bool:
+    """Antigravity's quotas pushed when due, then the fleet's `providers` and `accounts` fetched into `quota_eta.json`."""
+    push_due("google", discover_agy_quotas, api_url=api_url)
+    path = _eta_path()
+    cache = _load(path)
+    error = None
+    try:
+        from statusline.ld_task import _api_get
+        data = _api_get(f"{_api(api_url)}/sessions/manager/quotas?floor_pct={FLOOR_PCT}", timeout=10)
+        cache.update(fetched_at=time.time(), providers=data["providers"], accounts=data["accounts"])
+    except Exception as exc:  # .. declared recovery: the error is kept beside the last answer, which ages out by itself
+        error = f"{type(exc).__name__}: {exc}"
+    return _finish(path, cache, error)
+
+
+def main(argv: list[str]) -> None:
+    import argparse
+    ap = argparse.ArgumentParser(prog="statusline quotas", description="Push this host's Antigravity quotas and refresh the cached quota ETA.")
+    ap.add_argument("--api", help="Linked Data API base URL (default: LD_API_URL, LD_API, else the gppu configuration)")
+    if not refresh(ap.parse_args(argv).api):
+        sys.exit(1)
+
+
+def _local_account(provider: str) -> str:
+    """The account of `provider` this host pushed last: the one signed in here."""
+    mine = [(float(ts), key.split("|", 3)[3]) for key, ts in _load(_state_path(None)).items()
+            if key.startswith(f"{provider}|") and key.split("|", 3)[2] == _host()]
+    return max(mine)[1] if mine else ""
+
+
+def quota_eta(provider: str) -> dict[str, str]:
+    """`{text, urgency}` (`⏳ 1.8h→5% (5d)`; red, orange or dim) of the tightest quota of this host's own account, or of
+    the provider when no local account is known. `{}` without a fresh snapshot, and while nothing burns above the floor.
+    A quota whose window resets before it reaches the floor stays dim."""
+    cache = refresh_due()
+    account = _local_account(provider)
+    head = (cache.get("accounts") or {}).get(f"{provider}:{account}") if account else (cache.get("providers") or {}).get(provider)
+    if not head:
+        return {}
+    now = time.time()
+    if head["stale_seconds"] + now - cache["fetched_at"] > FRESH_SECONDS:
+        return {}
+    if head["resets_at"] and datetime.fromisoformat(head["resets_at"]).timestamp() <= now:
+        return {}
+    if head["min_remaining_pct"] <= FLOOR_PCT:
+        hours, urgency = "0", "red"
+    elif head["burn_rate_pct_per_hr"] and head["eta_floor_minutes"] is not None:
+        eta = head["eta_floor_minutes"] / 60
+        hours = f"{eta:.1f}"
+        urgency = "dim" if eta > 8 or head.get("floor_before_reset") is False else "orange" if eta > 2 else "red"
+    else:
+        return {}
+    return {"text": f"⏳ {hours}h→{FLOOR_PCT}% ({head['window_label']})", "urgency": urgency}
+# endregion

@@ -16,7 +16,7 @@ OV_TTL = 5
 # .. Colors that ramp (context badge, weekly limit, +/- lines, OV health) mean state;
 # .. every other color is just that element's identity.
 # endregion
-LINE1 = "{{ model }}{{ effort_icon }} {{ context_pct }}{{ limit_7d|sep }}{{ user_turns|c('DC','🐯 ')|sep }} {{ assistant_msgs|c('BP','🤖 ') }}{{ top_tools|sep }}{{ started_ago|c('DGOLD','🕐 ')|sep }}{{ wall_time|c('BO','⏱️ ')|sep }}{{ api_time|c('DPINK','⚙️ ')|sep }}"
+LINE1 = "{{ model }}{{ effort_icon }} {{ context_pct }}{{ limit_7d|sep }}{{ quota_eta|sep }}{{ user_turns|c('DC','🐯 ')|sep }} {{ assistant_msgs|c('BP','🤖 ') }}{{ top_tools|sep }}{{ started_ago|c('DGOLD','🕐 ')|sep }}{{ wall_time|c('BO','⏱️ ')|sep }}{{ api_time|c('DPINK','⚙️ ')|sep }}"
 LINE2 = "{{ project|c('BGOLD') }} {{ project_folder|c('GRAY4','📂 ') }}{{ ld_task|sep }}{{ hostname|c('DM','💻 ')|sep }}{{ git_remote|c('DB')|sep }}{{ git_branch|sep }}{{ lines_changed|sep }}{{ ov_score|sep }}{{ ov_recall|sep }}{{ ov_state|sep }}{{ ov_capture|sep }}"
 LINE2_INDENT = "  "
 
@@ -127,6 +127,12 @@ _LIMIT_7D = """
 {%- endif %}
 """
 
+_QUOTA_ETA = """
+{% if quota -%}
+  {{ quota.text | c({'red': 'DR', 'orange': 'BO', 'dim': 'GRAY3'}[quota.urgency]) }}
+{%- endif %}
+"""
+
 _EFFORT = """
 {% if thinking is mapping and thinking.enabled is sameas false -%}
   {{ 'disabled' | effort_icon }}
@@ -173,7 +179,7 @@ _OV_SCORE = """
 """
 
 _LD_TASK = """
-{% if ld and ld.agent_slug -%}{{ ('🤖 ' ~ ld.agent_slug) | c('BP') -}}{{ ' ' if ld.epic -}}{% endif -%}
+{% if ld and ld.agent_slug -%}{{ ('🤖 ' ~ ld.agent_slug) | c('BP') -}}{% if ld.epic %}{{ ' ' }}{% else %}{{ (' | ' ~ (ld.agent_state or '○ idle')) | c('GRAY3') -}}{% endif -%}{% endif -%}
 {% if ld and ld.epic -%}
   {% set icon = ld.kind_icon or '🎯' -%}
   {{ (icon ~ ' ' ~ ld.epic) | c('BG') -}}
@@ -229,6 +235,7 @@ TEMPLATES = {
     "context_pct": _CONTEXT_PCT,
     "limit_5h": _LIMIT_5H,
     "limit_7d": _LIMIT_7D,
+    "quota_eta": _QUOTA_ETA,
     "ov_state": _OV_STATE,
     "ov_recall": _OV_RECALL,
     "ov_score": _OV_SCORE,

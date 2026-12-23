@@ -11,8 +11,9 @@ import threading
 from typing import Any
 
 from statusline.cache import cached
-from statusline.ld_task import ld_task_stats
+from statusline.ld_task import AGENT_IDLE, ld_task_stats
 from statusline.ov import ov_stats
+from statusline.quota_push import quota_eta
 from statusline.stats import git_info
 from statusline.templates import DEFAULT_KIND_ICON, GIT_TTL, OV_TTL
 
@@ -185,6 +186,11 @@ def _fmt_ov(ov: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _fmt_quota_eta(quota: dict[str, str]) -> str:
+    color = {"red": "196;1", "orange": "214", "dim": "244"}
+    return f"\x1b[38;5;{color[quota['urgency']]}m{quota['text']}\x1b[0m" if quota else ""
+
+
 def _fmt_ld_task(ld: dict[str, Any], max_width: int) -> str:
     if not ld or (not ld.get("epic") and not ld.get("title")):
         return ""
@@ -236,7 +242,8 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
 
     if not ld or (not ld.get("epic") and not ld.get("title")):
         if agent_seg:
-            return agent_seg
+            state = ld.get("agent_state") or AGENT_IDLE
+            return _SEP.join([agent_seg, f"\x1b[38;5;{'82' if state.endswith('active') else '244'}m{state}\x1b[0m"])
         segs = ["\x1b[38;5;214m🔗 LD unbound\x1b[0m"]
         if conv_title:
             rem = max(12, budget - _visible_len(segs[0]) - sep_w - 3)
@@ -369,7 +376,7 @@ def _run_parallel(*funcs):
 def format_agy_line(data: dict[str, Any]) -> str:
     """Format a 2-line width-aware ANSI status bar for Antigravity CLI.
 
-    Row 1: Workspace, host, git, tokens, activity, OpenViking health/recall.
+    Row 1: Workspace, hours to the 5% quota floor, host, git, tokens, activity, OpenViking health/recall.
     Row 2: Full-width Linked Data task row (hierarchy, full title, state, assignee, files, siblings).
     """
     terminal_width = int(data.get("terminal_width") or 140)
@@ -394,11 +401,12 @@ def format_agy_line(data: dict[str, Any]) -> str:
     hostname = socket.gethostname()
     host_seg = f"\x1b[38;5;135m💻 {hostname}\x1b[0m" if hostname else ""
     ov_seg = _fmt_ov(ov)
+    quota_seg = _fmt_quota_eta(quota_eta("google"))
 
     if _visible_len(ws_seg) > budget // 3:
         ws_seg = _fmt_workspace(data, include_folder=False)
 
-    core_right = [s for s in (git_branch_seg, host_seg) if s]
+    core_right = [s for s in (quota_seg, git_branch_seg, host_seg) if s]
     optional_right = [s for s in (git_remote_seg, tokens_seg, activity_seg, ov_seg) if s]
 
     used = _visible_len(ws_seg) if ws_seg else 0
@@ -415,7 +423,7 @@ def format_agy_line(data: dict[str, Any]) -> str:
             used += w
 
     ordered_right = [
-        s for s in (host_seg, git_remote_seg, git_branch_seg, tokens_seg, activity_seg, ov_seg)
+        s for s in (quota_seg, host_seg, git_remote_seg, git_branch_seg, tokens_seg, activity_seg, ov_seg)
         if s in chosen_right
     ]
     row1_segs = [s for s in (ws_seg, *ordered_right) if s]
@@ -442,5 +450,3 @@ def run_agy() -> None:
     out = format_agy_line(data)
     if out:
         print(out, flush=True)
-    from statusline.quota_push import discover_agy_quotas, push_due
-    push_due("google", discover_agy_quotas)

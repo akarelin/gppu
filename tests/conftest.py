@@ -95,3 +95,12 @@ def ld():
     finally:
         with psycopg.connect(dsn, autocommit=True) as server:
             server.execute(f'DROP DATABASE {db} WITH (FORCE)')
+
+
+@pytest.fixture(autouse=True)
+def no_background_statusline(monkeypatch):
+    """A render starts `statusline quotas` detached; a test never starts one, the calls are recorded."""
+    from statusline import quota_push
+    started: list[list[str]] = []
+    monkeypatch.setattr(quota_push, '_spawn', started.append)
+    return started

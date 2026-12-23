@@ -971,6 +971,7 @@ QUOTAS_DDL_STATEMENTS = (
 )
 BURN_MIN_MINUTES = 15
 BURN_MAX_MINUTES = 60
+QUOTA_FRESH_SECONDS = 1800  # .. a snapshot older than this never stands for its provider or account while a fresher one exists
 FLOOR_PCT = 5.0  # .. remaining percentage whose crossing `quota_burn` projects besides exhaustion
 SAME_RESET_SECONDS = 300  # .. Codex derives resets_at from a countdown, so one window's snapshots differ by seconds
 USAGE_WINDOWS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "6h": timedelta(hours=6),
@@ -1164,10 +1165,48 @@ def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, rese
     return out
 
 
+def current_quotas(rows: Sequence[Mapping[str, Any]], now: datetime) -> tuple[list[Mapping[str, Any]], dict[str, int]]:
+    """Of the latest snapshots per `(host, provider, bucket, window_label, account)`, the latest per quota over all hosts
+    that still stands, and how many were left out for each reason. A left-out snapshot still testifies to which account
+    its host uses."""
+    def fresh(row: Mapping[str, Any]) -> bool:
+        return (now - row["captured_at"]).total_seconds() <= QUOTA_FRESH_SECONDS
+
+    def reason(r: Mapping[str, Any]) -> str | None:
+        at, provider, account = r["captured_at"], r["provider"], r.get("account")
+        if r.get("resets_at") and r["resets_at"] <= now:
+            return "expired_window"
+        for o in rows:
+            newer = o["captured_at"] > at
+            same_host = r.get("host") is not None and o.get("host") == r["host"]
+            if provider == "antigravity" and account is None and o["provider"] == "google" and newer \
+                    and (same_host or (fresh(o) and not fresh(r))):
+                return "legacy_provider"
+            if o["provider"] != provider or o.get("account") == account or not newer:
+                continue
+            if same_host:
+                return "superseded_on_host"
+            if o["bucket"] == r["bucket"] and fresh(o) and not fresh(r):
+                return "retired_account"
+        return None
+
+    current: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    excluded: dict[str, int] = {}
+    for r in rows:
+        if why := reason(r):
+            excluded[why] = excluded.get(why, 0) + 1
+            continue
+        key = (r["provider"], r["bucket"], r["window_label"], r.get("account"))
+        if key not in current or r["captured_at"] > current[key]["captured_at"]:
+            current[key] = r
+    return list(current.values()), excluded
+
+
 def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLOOR_PCT) -> dict[str, Any]:
-    """The latest snapshot of each `(provider, bucket, window_label, account)` with its burn rate and its ETA to
+    """The latest standing snapshot (`current_quotas`) of each `(provider, bucket, window_label, account)` with its burn rate and its ETA to
     `floor_pct` remaining, and the quota with the least headroom per provider (`providers`) and per
-    `provider:account` (`accounts`)."""
+    `provider:account` (`accounts`), a stale one (QUOTA_FRESH_SECONDS) only where all are. `excluded` counts the
+    superseded and expired host snapshots left out, by reason; `sessions.quotas` keeps them."""
     if not 0.0 <= floor_pct < 100.0:
         raise ValueError(f"floor_pct must be at least 0 and below 100: {floor_pct!r}")
     now = now or datetime.now(UTC)
@@ -1176,10 +1215,12 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
         con,
         """
         WITH latest AS (
-            SELECT DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''))
+            SELECT DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''),
+                                data->>'host')
                    data, ts
             FROM ONLY sessions.quotas
-            ORDER BY data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''), ts DESC
+            ORDER BY data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''),
+                     data->>'host', ts DESC
         )
         SELECT l.data->>'provider' AS provider, l.data->>'harness' AS harness, l.data->>'bucket' AS bucket,
                l.data->>'window_label' AS window_label, (l.data->>'used_pct')::double precision AS used_pct,
@@ -1203,6 +1244,7 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
     items: list[dict[str, Any]] = []
     providers: dict[str, dict[str, Any]] = {}
     accounts: dict[str, dict[str, Any]] = {}
+    rows, excluded = current_quotas(rows, now)
     for r in rows:
         history = r.get("history")
         history = json.loads(history) if isinstance(history, str) else history or []
@@ -1217,17 +1259,18 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
             continue
         for tightest, key in ((providers, item["provider"]), (accounts, f"{item['provider']}:{item['account'] or ''}")):
             head = tightest.get(key)
-            if head is None or item["remaining_pct"] < head["min_remaining_pct"]:
+            if head is None or ((item["stale_seconds"] > QUOTA_FRESH_SECONDS, item["remaining_pct"])
+                                < (head["stale_seconds"] > QUOTA_FRESH_SECONDS, head["min_remaining_pct"])):
                 tightest[key] = {
                     "min_remaining_pct": item["remaining_pct"], "account": item["account"], "bucket": item["bucket"],
                     "window_label": item["window_label"], "resets_at": item["resets_at"],
                     "burn_rate_pct_per_hr": item["burn_rate_pct_per_hr"],
                     "projected_exhaustion_at": item["projected_exhaustion_at"],
                     "projected_floor_at": item["projected_floor_at"], "eta_floor_minutes": item["eta_floor_minutes"],
-                    "stale_seconds": item["stale_seconds"],
+                    "floor_before_reset": item["floor_before_reset"], "stale_seconds": item["stale_seconds"],
                 }
     return {"generated_at": now.isoformat(), "floor_pct": floor_pct, "items": items, "providers": providers,
-            "accounts": accounts}
+            "accounts": accounts, "excluded": excluded}
 
 
 def _tokens(row: Mapping[str, Any]) -> int:
