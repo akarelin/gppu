@@ -90,7 +90,8 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
         "terminal_width": 160,
     })).splitlines()
     assert "💻 dev-host" in unbound_lines[0]
-    assert "🔗 LD unbound" in unbound_lines[1]
+    assert "○ No task" in unbound_lines[1]
+    assert "LD unbound" not in unbound_lines[1]
     assert "💬 Investigate status bar" in unbound_lines[1]
 
 

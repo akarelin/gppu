@@ -247,7 +247,7 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
                 rem = max(12, budget - _visible_len(agent_seg) - sep_w - 3)
                 segs.append(f"\x1b[38;5;244m💬 {_truncate(conv_title, rem)}\x1b[0m")
             return _SEP.join(segs)
-        segs = ["\x1b[38;5;214m🔗 LD unbound\x1b[0m"]
+        segs = ["\x1b[38;5;214m○ No task\x1b[0m"]
         if conv_title:
             rem = max(12, budget - _visible_len(segs[0]) - sep_w - 3)
             segs.append(f"\x1b[38;5;244m💬 {_truncate(conv_title, rem)}\x1b[0m")

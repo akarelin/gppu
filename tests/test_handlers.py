@@ -1144,6 +1144,88 @@ def test_agy_user_request_envelope_and_antigravity_brain_folder(tmp_path: Path) 
     assert probe(brain).type == 'sessionfolder'
 
 
+def test_talker_agent_context_extracts_only_user_turns() -> None:
+    # 1. Single timestamped user turn interleaved with talker lines (real cc6a12c8 shape)
+    single = (
+        '<talker_agent_context>\n'
+        '[2026-12-24T11:57:32-08:00] talker: "query and run it."\n'
+        '[2026-12-24T11:57:34-08:00] user: "in the linked data query. Update the query and run it."\n'
+        '[2026-12-24T11:57:42-08:00] talker: "I\'ll check the task configuration to verify"\n'
+        '</talker_agent_context>'
+    )
+    assert SessionHandler.typed(single) == 'in the linked data query. Update the query and run it.'
+
+    # 2. Multi-turn with timestamps + untimestamped user line + interleaved talker lines (real cc6a12c8 shape)
+    multi = (
+        '<talker_agent_context>\n'
+        '[2026-12-24T11:58:12-08:00] talker: "this session is properly linked."\n'
+        '[2026-12-24T11:58:19-08:00] user: "Okay, so"\n'
+        'user: "Confirm both the session and task links have opened correctly."\n'
+        '[2026-12-24T11:58:31-08:00] talker: "I\'ll verify the tab"\n'
+        '[2026-12-24T11:58:41-08:00] user: "Comment on the work hierarchy."\n'
+        '</talker_agent_context>'
+    )
+    assert SessionHandler.typed(multi) == (
+        'Okay, so\n'
+        'Confirm both the session and task links have opened correctly.\n'
+        'Comment on the work hierarchy.'
+    )
+
+    # 3. Combined with <USER_REQUEST> + <voice_instructions> (which mentions <talker_agent_context> in prose) + <ADDITIONAL_METADATA>
+    combined = (
+        '<USER_REQUEST>\n'
+        '<voice_instructions>\n'
+        'With <talker_agent_context>, a live voice handles casual chat.\n'
+        '<talker_agent_context> lists timestamped user and talker lines oldest first.\n'
+        '</voice_instructions>\n'
+        '<talker_agent_context>\n'
+        '[2026-12-12T21:26:28-08:00] user: "So"\n'
+        '[2026-12-12T21:26:42-08:00] talker: "To separate spam-"\n'
+        '[2026-12-12T21:26:42-08:00] user: "I need a better way to classify spam and ignore."\n'
+        '</talker_agent_context>\n'
+        '</USER_REQUEST>\n'
+        '<ADDITIONAL_METADATA>\nThe user has uploaded 1 audio file(s).\n</ADDITIONAL_METADATA>'
+    )
+    assert SessionHandler.typed(combined) == 'So\nI need a better way to classify spam and ignore.'
+
+    # 4. Unquoted user line and multiline user turn
+    unquoted_multi = (
+        '<talker_agent_context>\n'
+        '[2026-12-24T12:00:00-08:00] user: Open admin.karel.in\n'
+        'and check the inbox tab\n'
+        '[2026-12-24T12:00:05-08:00] talker: "Opening it now."\n'
+        'user: "Line one\n'
+        'Line two"\n'
+        '</talker_agent_context>'
+    )
+    assert SessionHandler.typed(unquoted_multi) == 'Open admin.karel.in\nand check the inbox tab\nLine one\nLine two'
+
+    # 5. Truncated mid-block (<truncated N bytes>) must not bleed resumed talker tail into user turn
+    truncated = (
+        '<talker_agent_context>\n'
+        '[2026-12-17T19:29:22-08:00] user: "I like the routing layer idea\n'
+        '<truncated 1173 bytes>\n'
+        'talker tail that must not bleed.-"\n'
+        '[2026-12-17T19:30:32-08:00] user: "Is the entry point a session?"\n'
+        '</talker_agent_context>'
+    )
+    assert SessionHandler.typed(truncated) == 'I like the routing layer idea\nIs the entry point a session?'
+
+    # 6. Empty or talker-only blocks return ""
+    assert SessionHandler.typed('<talker_agent_context>\n</talker_agent_context>') == ''
+    talker_only = (
+        '<talker_agent_context>\n'
+        '[2026-12-24T11:57:32-08:00] talker: "Still working on it."\n'
+        'talker: "Done."\n'
+        '</talker_agent_context>'
+    )
+    assert SessionHandler.typed(talker_only) == ''
+
+    # 7. Ordinary prose mentioning <talker_agent_context> is preserved intact
+    prose = 'Fix SessionHandler.typed() to parse <talker_agent_context> blocks cleanly.'
+    assert SessionHandler.typed(prose) == prose
+
+
 def test_probe_path_and_probe_name_share_case_insensitive_ignored_folders(tmp_path: Path) -> None:
     """probe_path and probe_name ignore dot-folders (except explicit session_folders like .hermes) and
     named noise dirs, plus temp/backup/system file extensions, while preserving regular dot-files."""

@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
@@ -674,6 +675,44 @@ def assigned_tasks(api: str, slug: str) -> list[dict[str, Any]]:
     return rows
 
 
+def export_claude_session_id(harness: str, event: str, session_uid: str) -> bool:
+    """Export `CLAUDE_SESSION_ID` into Claude Code's `CLAUDE_ENV_FILE` on `SessionStart`."""
+    if harness != "cc" or event != "SessionStart" or not session_uid:
+        return False
+    env_file = str(os.environ.get("CLAUDE_ENV_FILE") or "").strip()
+    if not env_file:
+        return False
+    line = f"export CLAUDE_SESSION_ID={shlex.quote(session_uid)}\n"
+    path = Path(env_file)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        if line.strip() in (ln.strip() for ln in existing.splitlines()):
+            return True
+        with path.open("a", encoding="utf-8") as fh:
+            if existing and not existing.endswith("\n"):
+                fh.write("\n")
+            fh.write(line)
+        return True
+    except OSError:
+        return False
+
+
+def _task_recency_key(item: dict[str, Any]) -> tuple[float, str]:
+    ts = (
+        _parse_ts(
+            item.get("updated")
+            or item.get("work_updated")
+            or item.get("effective_end")
+            or item.get("ended_at")
+            or item.get("created")
+        )
+        or 0.0
+    )
+    path = str(item.get("path") or item.get("display_name") or item.get("id") or "").lower()
+    return (-ts, path)
+
+
 def catalog(api: str) -> dict[str, Any]:
     """Active Epics/Projects and open tasks offered to an unbound session, cached for CATALOG_TTL seconds."""
     path = _state_file().parent / "catalog_cache.json"
@@ -689,11 +728,20 @@ def catalog(api: str) -> dict[str, Any]:
     if not tasks:
         tasks = [it for it in api_call(api, "GET", "/pm/work?status=active&limit=200", timeout=CONTEXT_TIMEOUT).get("items") or []
                  if it.get("type") not in ("epic", "project")]
-    open_tasks = [
-        {"id": it["id"], "path": it.get("path") or it.get("display_name") or it["id"],
-         "work_state": it.get("work_state") or it.get("status") or "active", "assignee": it.get("assignee") or "unassigned"}
-        for it in tasks
+    eligible_tasks = [
+        it for it in tasks
         if it.get("id") and approved_active(it) and str(it.get("work_state") or "active").lower() not in CLOSED_STATES
+    ]
+    eligible_tasks.sort(key=_task_recency_key)
+    open_tasks = [
+        {
+            "id": it["id"],
+            "path": it.get("path") or it.get("display_name") or it["id"],
+            "work_state": it.get("work_state") or it.get("status") or "active",
+            "assignee": it.get("assignee") or "unassigned",
+            "updated": it.get("updated") or it.get("work_updated") or it.get("effective_end") or it.get("ended_at") or it.get("created"),
+        }
+        for it in eligible_tasks
     ]
     fresh = {"fetched_at": time.time(), "containers": containers, "open_tasks": open_tasks[:25]}
     write_json(path, fresh)
@@ -922,6 +970,7 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
 def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
     """The session's entry in `task_state.json` synced with d26, and the `<ld-task-context>` text to inject."""
     event, uid = p["event"], p["uid"]
+    export_claude_session_id(p["harness"], event, uid)
     if event not in CONTEXT_EVENTS or not uid or (p["agy"] and event == "PreInvocation" and hook.get("invocationNum") not in (None, 0)):
         return None
     entry = session_entry(uid)

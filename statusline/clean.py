@@ -22,6 +22,12 @@ from statusline.hook import AGY_SUBAGENT_RE, USER_REQ_RE, cc_queued, cc_turn, ex
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 CODEX_REQUEST = re.compile(r"\A.*?^##\s*My request for Codex:[^\S\n]*$", re.S | re.M)
+REALTIME_INPUT = re.compile(r"<realtime_delegation>\s*<input>(.*?)</input>", re.I | re.S)
+VOICE_INSTRUCTIONS = re.compile(r"^\s*(?:<voice_instructions\b[^>]*>.*?</voice_instructions>\s*)+", re.I | re.S)
+TALKER_CONTEXT_OPEN = re.compile(r"^\s*<talker_agent_context\b[^>]*>", re.I)
+TALKER_CONTEXT = re.compile(r"<talker_agent_context\b[^>]*>(.*?)(?:</talker_agent_context>|\Z)", re.I | re.S)
+TALKER_LINE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?(user|talker):\s*(.*)$", re.I)
+TALKER_TRUNCATED = re.compile(r"^\s*<truncated\s+\d+\s+bytes>\s*$", re.I)
 SLASH_ONLY = re.compile(r"\s*/\S*\s*")
 CONTINUED = "This session is being continued from a previous conversation"
 AGY_SENDER = re.compile(r"\[Message\][^\n]*?\bsender=([0-9a-f-]{36})", re.I)
@@ -44,11 +50,53 @@ def config() -> dict[str, Any]:
     }
 
 
+def _talker_user_text(text: str) -> str | None:
+    """Extract spoken `user:` turns from a `<talker_agent_context>` wrapper, or None when not wrapped."""
+    stripped = VOICE_INSTRUCTIONS.sub("", text).strip()
+    if not TALKER_CONTEXT_OPEN.match(stripped):
+        return None
+    turns: list[str] = []
+    for block in TALKER_CONTEXT.finditer(stripped):
+        speaker: str | None = None
+        chunks: list[str] = []
+
+        def flush() -> None:
+            if speaker == "user" and chunks:
+                utterance = "\n".join(chunks).strip()
+                if len(utterance) >= 2 and utterance[0] == '"' and utterance[-1] == '"':
+                    utterance = utterance[1:-1].replace('\\"', '"').strip()
+                elif utterance.startswith('"'):
+                    utterance = utterance[1:].replace('\\"', '"').strip()
+                if utterance:
+                    turns.append(utterance)
+            chunks.clear()
+
+        for raw_line in block.group(1).splitlines():
+            if TALKER_TRUNCATED.match(raw_line):
+                flush()
+                speaker = None
+                continue
+            if m := TALKER_LINE.match(raw_line):
+                flush()
+                speaker = m.group(1).lower()
+                chunks.append(m.group(2))
+            elif speaker == "user":
+                cont = raw_line.strip()
+                if cont:
+                    chunks.append(cont)
+        flush()
+    return "\n".join(turns)
+
+
 def typed(text: str) -> bool:
     """Whether a user message is what a person typed: not a tag, an instruction file, or a bare slash command."""
-    if m := USER_REQ_RE.search(text):
+    if m := REALTIME_INPUT.search(text):
+        text = m.group(1)
+    elif m := USER_REQ_RE.search(text):
         text = m.group(1)
     text = CODEX_REQUEST.sub("", text, count=1).strip()
+    if (talker := _talker_user_text(text)) is not None:
+        text = talker
     if not text:
         return False
     first = text.splitlines()[0].strip()

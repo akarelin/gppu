@@ -121,6 +121,10 @@ def test_a_different_file_already_archived_is_kept_beside(home, capsys):
 @pytest.mark.parametrize("text, human", [
     ("Fix it", True), ("/clear", False), ("<command-name>/x</command-name>", False), ("# AGENTS.md instructions\nbe nice", False),
     ("<USER_REQUEST>\nDo the thing\n</USER_REQUEST>", True), ("Context\n## My request for Codex:\nShip it", True), ("", False),
+    ('<talker_agent_context>\n[2026-12-24T11:57:34-08:00] user: "Update the query"\n</talker_agent_context>', True),
+    ('<USER_REQUEST>\n<voice_instructions>\nWith <talker_agent_context>\n</voice_instructions>\n<talker_agent_context>\n[2026-12-24T11:57:34-08:00] user: "Open admin"\n</talker_agent_context>\n</USER_REQUEST>', True),
+    ('<talker_agent_context>\n[2026-12-24T11:57:32-08:00] talker: "Working."\n</talker_agent_context>', False),
+    ('<talker_agent_context>\n</talker_agent_context>', False),
 ])
 def test_typed(text, human):
     assert clean.typed(text) is human

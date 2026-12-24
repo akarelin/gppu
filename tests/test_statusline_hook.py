@@ -315,3 +315,35 @@ def test_compact_orchestrator_context_stays_under_1kb_even_with_many_assigned_ta
         )
         assert len(bound_text.encode("utf-8")) < 1024
         assert "Current task: Infrastructure > Hosts > Harness > Rollover fix" in bound_text
+
+
+def test_session_start_exports_claude_session_id_and_sorts_open_tasks_by_recency(tmp_path, monkeypatch, capsys, ld):
+    env_file = tmp_path / "claude.env"
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    _d26(ld, files={"session": {"id": SID, "uid": UID}, "work_items": [], "current_work_id": None})
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID}}
+    ld.routes[("GET", "/pm/work?status=active&type=epic,project&limit=500")] = {"items": []}
+    ld.routes[("GET", "/pm/work?status=active&limit=200")] = {
+        "items": [
+            {"id": "w-old", "type": "task", "status": "active", "flags": 0, "work_state": "active",
+             "path": "Linked Data > Old task", "updated": "2026-10-01T10:00:00Z"},
+            {"id": "w-newest", "type": "task", "status": "active", "flags": 0, "work_state": "active",
+             "path": "Linked Data > Newest task", "updated": "2026-12-24T20:00:00Z"},
+            {"id": "w-mid", "type": "task", "status": "active", "flags": 0, "work_state": "active",
+             "path": "Linked Data > Mid task", "updated": "2026-12-10T10:00:00Z"},
+        ]
+    }
+    payload = {"hook_event_name": "SessionStart", "session_id": UID, "source": "startup", "transcript_path": ""}
+
+    code, out, _ = _run(monkeypatch, capsys, payload, "--api", ld.url)
+    assert code == 0
+    assert env_file.is_file()
+    assert f"export CLAUDE_SESSION_ID={UID}" in env_file.read_text(encoding="utf-8")
+
+    # Running SessionStart again does not duplicate the export line.
+    assert hook.export_claude_session_id("cc", "SessionStart", UID) is True
+    assert env_file.read_text(encoding="utf-8").count("export CLAUDE_SESSION_ID=") == 1
+    assert hook.export_claude_session_id("cx", "SessionStart", "cx-uid") is False
+
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert ctx.index("w-newest") < ctx.index("w-mid") < ctx.index("w-old")

@@ -149,6 +149,17 @@ REALTIME_INPUT = re.compile(
 USER_REQUEST = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.I | re.S
 )
+VOICE_INSTRUCTIONS = re.compile(
+    r"^\s*(?:<voice_instructions\b[^>]*>.*?</voice_instructions>\s*)+",
+    re.I | re.S,
+)
+TALKER_CONTEXT_OPEN = re.compile(r"^\s*<talker_agent_context\b[^>]*>", re.I)
+TALKER_CONTEXT = re.compile(
+    r"<talker_agent_context\b[^>]*>(.*?)(?:</talker_agent_context>|\Z)",
+    re.I | re.S,
+)
+TALKER_LINE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?(user|talker):\s*(.*)$", re.I)
+TALKER_TRUNCATED = re.compile(r"^\s*<truncated\s+\d+\s+bytes>\s*$", re.I)
 AGY_CHUNKS = ".system_generated/logs/chunks"
 HOMES: dict[Harness, tuple[str, ...]] = {
     "hermes": ("state.db",),
@@ -1652,6 +1663,44 @@ class SessionHandler(FileHandler):
         )
 
     @staticmethod
+    def _talker_user_text(text: str) -> str | None:
+        """Extract spoken `user:` turns from a `<talker_agent_context>` wrapper, or None when not wrapped."""
+        stripped = VOICE_INSTRUCTIONS.sub("", text).strip()
+        if not TALKER_CONTEXT_OPEN.match(stripped):
+            return None
+        turns: list[str] = []
+        for block in TALKER_CONTEXT.finditer(stripped):
+            speaker: str | None = None
+            chunks: list[str] = []
+
+            def flush() -> None:
+                if speaker == "user" and chunks:
+                    utterance = "\n".join(chunks).strip()
+                    if len(utterance) >= 2 and utterance[0] == '"' and utterance[-1] == '"':
+                        utterance = utterance[1:-1].replace('\\"', '"').strip()
+                    elif utterance.startswith('"'):
+                        utterance = utterance[1:].replace('\\"', '"').strip()
+                    if utterance:
+                        turns.append(utterance)
+                chunks.clear()
+
+            for raw_line in block.group(1).splitlines():
+                if TALKER_TRUNCATED.match(raw_line):
+                    flush()
+                    speaker = None
+                    continue
+                if match := TALKER_LINE.match(raw_line):
+                    flush()
+                    speaker = match.group(1).lower()
+                    chunks.append(match.group(2))
+                elif speaker == "user":
+                    cont = raw_line.strip()
+                    if cont:
+                        chunks.append(cont)
+            flush()
+        return "\n".join(turns)
+
+    @staticmethod
     def typed(text: str) -> str:
         """The text a person typed in a user message: the envelope stripped, '' when the message was generated."""
         if match := REALTIME_INPUT.search(text):
@@ -1660,6 +1709,8 @@ class SessionHandler(FileHandler):
             text = match.group(1)
         text = ENVELOPE.sub("", text, count=1).strip()
         text = IDE_CONTEXT.sub("", text).strip()
+        if (talker := SessionHandler._talker_user_text(text)) is not None:
+            text = talker
         if not text or any(pattern.search(text) for pattern in NON_HUMAN):
             return ""
         first = text.splitlines()[0].strip()
