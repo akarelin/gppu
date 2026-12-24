@@ -291,38 +291,39 @@ def _cache_eta(tmp_path, fetched=0.0, items=None, **cache):
     (tmp_path / "cache" / "quota_eta.json").write_text(json.dumps(payload))
 
 
-@pytest.mark.parametrize("provider, item, expected", [
+@pytest.mark.parametrize("provider, spec, expected", [
     # .. burning toward 5% before reset: countdown with red / orange / dim urgency and d/h units
-    ("openai", _item(eta=108.0, window="7d"), ("⏳ 1.8h→5% (7d)", "red", True)),
-    ("openai", _item(eta=480.0, window="7d"), ("⏳ 8.0h→5% (7d)", "orange", True)),
-    ("google", _item(provider="google", bucket="gemini", eta=2592.0, window="7d", resets_in={"days": 5, "hours": 18}),
+    ("openai", {"eta": 108.0, "window": "7d"}, ("⏳ 1.8h→5% (7d)", "red", True)),
+    ("openai", {"eta": 480.0, "window": "7d"}, ("⏳ 8.0h→5% (7d)", "orange", True)),
+    ("google", {"provider": "google", "bucket": "gemini", "eta": 2592.0, "window": "7d", "resets_in": {"days": 5, "hours": 18}},
      ("⏳ 1.8d→5% (7d)", "dim", True)),
-    ("openai", _item(remaining=5.0, burn=0.0, eta=0.0, window="7d"), ("⏳ 0h→5% (7d)", "red", True)),
+    ("openai", {"remaining": 5.0, "burn": 0.0, "eta": 0.0, "window": "7d"}, ("⏳ 0h→5% (7d)", "red", True)),
     # .. floor_before_reset=False: NEVER shows impossible Xh→5% countdown; shows remaining % and time until reset
-    ("google", _item(provider="google", bucket="gemini", remaining=81.3, burn=8.5, eta=684.0, window="7d",
-                     resets_in={"days": 5, "hours": 18, "minutes": 5}, floor_before_reset=False),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 81.3, "burn": 8.5, "eta": 684.0, "window": "7d",
+                "resets_in": {"days": 5, "hours": 18, "minutes": 5}, "floor_before_reset": False},
      ("Gemini 81% 5d18h", "dim", False)),
-    ("google", _item(provider="google", bucket="gemini", remaining=82.2, burn=8.5, eta=684.0, window="5h",
-                     resets_in={"minutes": 50}, floor_before_reset=False),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 82.2, "burn": 8.5, "eta": 684.0, "window": "5h",
+                "resets_in": {"minutes": 50, "seconds": 15}, "floor_before_reset": False},
      ("Gemini 5h 82% 50m", "dim", False)),
     # .. even if stale API flag said floor_before_reset=True, eta >= time_until_reset NEVER shows Xh→5%
-    ("google", _item(provider="google", bucket="gemini", remaining=82.0, burn=8.5, eta=684.0, window="5h",
-                     resets_in={"minutes": 50}, floor_before_reset=True),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 82.0, "burn": 8.5, "eta": 684.0, "window": "5h",
+                "resets_in": {"minutes": 50, "seconds": 15}, "floor_before_reset": True},
      ("Gemini 5h 82% 50m", "dim", False)),
     # .. low remaining (<=20%) without active burn highlights orange, still no fake countdown arrow
-    ("google", _item(provider="google", bucket="gemini", remaining=18.0, burn=0.0, eta=None, window="7d",
-                     resets_in={"hours": 14, "minutes": 5}, floor_before_reset=None),
-     ("Gemini 7d 18% 14h04m", "orange", False)),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 18.0, "burn": 0.0, "eta": None, "window": "7d",
+                "resets_in": {"hours": 14, "minutes": 5, "seconds": 15}, "floor_before_reset": None},
+     ("Gemini 7d 18% 14h05m", "orange", False)),
     # .. untouched 100% bucket with no resets_at
-    ("google", _item(provider="google", bucket="gemini", remaining=100.0, burn=None, eta=None, window="5h",
-                     resets_in="", floor_before_reset=None),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 100.0, "burn": None, "eta": None, "window": "5h",
+                "resets_in": "", "floor_before_reset": None},
      ("Gemini 5h 100%", "dim", False)),
     # .. stale or already-reset items return empty
-    ("openai", _item(stale=1900.0), None),
-    ("openai", _item(resets_in="2020-01-01T00:00:00+00:00"), None),
+    ("openai", {"stale": 1900.0}, None),
+    ("openai", {"resets_in": "2020-01-01T00:00:00+00:00"}, None),
     ("openai", None, None),
 ])
-def test_quota_eta_text_and_urgency(tmp_path, provider, item, expected):
+def test_quota_eta_text_and_urgency(tmp_path, provider, spec, expected):
+    item = _item(**spec) if spec is not None else None
     _cache_eta(tmp_path, items=[item] if item else [])
     res = quota_push.quota_eta(provider)
     if expected is None:
