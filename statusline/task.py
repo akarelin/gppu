@@ -440,6 +440,13 @@ def harness_code(who: str | None = None, explicit: str | None = None) -> str:
     return harness if harness in ("cc", "cx", "agy", "hermes", "openclaw") else "cli"
 
 
+def has_existing_assignee(existing: dict[str, Any]) -> bool:
+    """True when an existing task already carries a non-empty assignee (neither blank nor `unassigned`)."""
+    assignee = str(existing.get("assignee") or "").strip()
+    atype = str(existing.get("assignee_type") or "").strip().lower()
+    return bool(assignee) and assignee.lower() != "unassigned" and atype != "unassigned"
+
+
 def keeps_named_assignee(requested: str | None, existing: dict[str, Any]) -> bool:
     """A generic assignee (`claude`, `codex`, ...) never replaces a named persistent agent already on the task."""
     named = str(existing.get("assignee") or "").strip()
@@ -477,8 +484,11 @@ def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, A
     if explicit:
         assignee, atype = explicit, explicit_type or assignee_type_of(explicit)
         harness = explicit_harness or (agent_harness if slug and explicit.strip().lower() == slug.lower() else a_harness)
+    elif explicit_type == "unassigned":
+        assignee, atype, harness = None, "unassigned", None
     elif not is_generic(a_name):
-        assignee, atype, harness = a_name, explicit_type or a_type, explicit_harness or a_harness
+        assignee, atype = a_name, explicit_type or a_type
+        harness = explicit_harness or (agent_harness if slug and a_name.lower() == slug.lower() else a_harness)
     elif slug:
         assignee, atype, harness = slug, explicit_type or "agent", explicit_harness or agent_harness or a_harness
     else:
@@ -488,12 +498,13 @@ def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, A
         "type": getattr(args, "type", "task"),
         "who": who,
         "assignee_type": atype,
-        "assignee": assignee,
         "work_state": args.state,
         "confidence": 1.0 if getattr(args, "confidence", None) is None else float(args.confidence),
     }
+    if assignee is not None:
+        body["assignee"] = assignee
     optional = {
-        "assignee_harness": harness,
+        "assignee_harness": harness if atype != "human" else None,
         "kind": validate_kind(args),
         "parent_id": getattr(args, "parent", None),
         "session_id": sid,
@@ -561,6 +572,51 @@ def cmd_session(args: argparse.Namespace) -> None:
         print(f"  {f.get('link_id')}  [{f.get('link_status')} | {f.get('action')}]  {f.get('rel_path') or f.get('file_uri')}")
 
 
+def visibility_notice(
+    created: dict[str, Any] | None,
+    work_node: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Preserve proposal/visibility fields returned by POST /pm/work and detect hidden proposals."""
+    src = created if isinstance(created, dict) else {}
+    nested = src.get("work") if isinstance(src.get("work"), dict) else {}
+    node = work_node if isinstance(work_node, dict) else {}
+    meta = (
+        node.get("meta") if isinstance(node.get("meta"), dict)
+        else nested.get("meta") if isinstance(nested.get("meta"), dict)
+        else src.get("meta") if isinstance(src.get("meta"), dict)
+        else {}
+    )
+    has_proposal_key = any(k in d for d in (src, nested) for k in ("proposal", "proposed"))
+    proposal = bool(src.get("proposal") or src.get("proposed") or nested.get("proposal") or nested.get("proposed"))
+    raw_visible = src.get("visible") if "visible" in src else nested.get("visible")
+    waits_because = str(
+        src.get("waits_because")
+        or nested.get("waits_because")
+        or meta.get("waits_because")
+        or ""
+    ).strip() or None
+    warning = str(src.get("warning") or nested.get("warning") or "").strip() or None
+
+    is_hidden = bool(proposal or raw_visible is False or warning or waits_because)
+    fields: dict[str, Any] = {}
+    if has_proposal_key or is_hidden:
+        fields["proposal"] = proposal or (raw_visible is False)
+    if raw_visible is not None or is_hidden:
+        fields["visible"] = (not is_hidden) if raw_visible is None else bool(raw_visible)
+    if waits_because is not None or "waits_because" in src or "waits_because" in nested:
+        fields["waits_because"] = waits_because
+    if warning is not None or "warning" in src or "warning" in nested:
+        fields["warning"] = warning
+    return fields, is_hidden
+
+
+def warn_if_hidden_proposal(fields: dict[str, Any], is_hidden: bool) -> None:
+    if not is_hidden:
+        return
+    detail = str(fields.get("warning") or fields.get("waits_because") or "awaiting Alex's approval").strip()
+    print(f"WARNING: task created as hidden proposal (not visible in active lists): {detail}", file=sys.stderr)
+
+
 def cmd_create(args: argparse.Namespace) -> None:
     validate_kind(args)
     sid = suid = sharn = None
@@ -580,11 +636,15 @@ def cmd_create(args: argparse.Namespace) -> None:
                 sid = suid = sharn = None
                 agent = None
     res = api_call(args.api, "POST", "/pm/work", create_payload(args, sid, agent))
+    vis_fields, is_hidden = visibility_notice(res)
+    if isinstance(res, dict) and vis_fields:
+        res = {**res, **vis_fields}
+    warn_if_hidden_proposal(vis_fields, is_hidden)
     if suid and sid:
         node = res.get("work") if isinstance(res.get("work"), dict) else res
         work_id = str(node.get("id") or res.get("id") or "").strip()
         state = str(node.get("work_state") or args.state or "active").lower()
-        current = None if is_cleared(state) else work_summary(node, work_id=work_id, title=args.title, work_state=state, kind=args.kind)
+        current = None if (is_hidden or is_cleared(state)) else work_summary(node, work_id=work_id, title=args.title, work_state=state, kind=args.kind)
         slug = str((agent or {}).get("slug") or session_entry(suid).get("agent_slug") or "").strip()
         bind_session(suid, sid, sharn, current, session_state(args.api, sid)["tasks"], agent_slug=slug or None)
     out(res)
@@ -611,18 +671,29 @@ def cmd_update(args: argparse.Namespace) -> None:
     if args.evidence is not None:
         body["evidence"] = args.evidence
 
-    generic = bool(args.assignee and args.assignee.strip() and is_generic(args.assignee))
-    existing = work(args.api, args.work_id) if generic or (args.assignee is None and args.assignee_type in ("agent", "human")) else {}
+    need_existing = (
+        bool(args.assignee and args.assignee.strip() and is_generic(args.assignee))
+        or (args.assignee is None and args.assignee_type in ("agent", "human"))
+        or (args.assignee is None and args.harness is not None and bool(args.session))
+    )
+    existing = work(args.api, args.work_id) if need_existing else {}
     if not keeps_named_assignee(args.assignee, existing):
-        named = str(existing.get("assignee") or "").strip()
+        existing_assignee = str(existing.get("assignee") or "").strip()
+        existing_atype = str(existing.get("assignee_type") or "").strip().lower()
         if args.assignee_type:
             body["assignee_type"] = args.assignee_type
-            if args.assignee is None and args.assignee_type in ("agent", "human") and named and not is_generic(named):
-                body["assignee"] = named
+            if (
+                args.assignee is None
+                and args.assignee_type in ("agent", "human")
+                and has_existing_assignee(existing)
+                and existing_atype in ("", args.assignee_type)
+            ):
+                body["assignee"] = existing_assignee
         if args.assignee is not None:
             body["assignee"] = args.assignee
         if args.harness is not None:
-            body["assignee_harness"] = args.harness
+            if not (args.session and args.assignee is None and has_existing_assignee(existing)):
+                body["assignee_harness"] = args.harness
     for key in ("blocker_reason", "outcome", "outcome_summary", "waiting_on", "confidence_reason"):
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
@@ -685,33 +756,36 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
     agent_harness = str((agent or {}).get("harness") or "").strip() or None
     who = args.who or (f"agent/{slug}" if slug else raw_who)
 
+    created: dict[str, Any] | None = None
     if args.work:
         work_id = args.work.strip()
         if args.state:
             existing = work(args.api, work_id)
-            named = str(existing.get("assignee") or "").strip()
             patch: dict[str, Any] = {"who": who, "work_state": args.state, "confidence": 1.0}
             if args.assignee is not None:
                 if not keeps_named_assignee(args.assignee, existing):
                     patch["assignee"] = args.assignee
                     if args.assignee_type or args.assignee.strip():
                         patch["assignee_type"] = args.assignee_type or assignee_type_of(args.assignee)
-                    if args.harness:
+                    if args.harness and patch.get("assignee_type") != "human":
                         patch["assignee_harness"] = args.harness
-            elif named and not is_generic(named):
-                pass  # .. a named persistent agent or human stays on the task
-            elif slug:
-                patch.update({"assignee_type": args.assignee_type or "agent", "assignee": slug})
-                if args.harness or agent_harness:
-                    patch["assignee_harness"] = args.harness or agent_harness
-            else:
+            elif existing and not has_existing_assignee(existing) and args.assignee_type != "unassigned":
                 a_type, a_name, a_harness = assignee_from_who(who)
-                patch.update({"assignee_type": args.assignee_type or a_type, "assignee": a_name})
-                if args.harness or a_harness:
-                    patch["assignee_harness"] = args.harness or a_harness
+                if not is_generic(a_name):
+                    eff_assignee, eff_atype = a_name, args.assignee_type or a_type
+                    eff_harness = args.harness or (agent_harness if slug and a_name.lower() == slug.lower() else a_harness)
+                elif slug:
+                    eff_assignee, eff_atype = slug, args.assignee_type or "agent"
+                    eff_harness = args.harness or agent_harness
+                else:
+                    eff_assignee, eff_atype = a_name, args.assignee_type or a_type
+                    eff_harness = args.harness or a_harness
+                patch.update({"assignee_type": eff_atype, "assignee": eff_assignee})
+                if eff_harness and eff_atype != "human":
+                    patch["assignee_harness"] = eff_harness
             if args.evidence:
                 patch["why"] = args.evidence
-            api_call(args.api, "PATCH", f"/pm/work/{work_id}", patch)
+            api_call(args.api, "PATCH", f"/pm/work/{quote(work_id)}", patch)
         api_call(args.api, "POST", "/pm/links", link_body(who, sid, work_id, args.evidence or f"Registered live session {suid}"))
     else:
         created = api_call(args.api, "POST", "/pm/work", create_payload(args, sid, agent))
@@ -719,16 +793,18 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
         work_id = str(node.get("id") or created.get("id") or "")
 
     node = work(args.api, work_id)
+    vis_fields, is_hidden = visibility_notice(created, node) if created is not None else ({}, False)
+    warn_if_hidden_proposal(vis_fields, is_hidden)
     state = str(node.get("work_state") or args.state or "active").lower()
-    current = None if is_cleared(state) else work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind)
+    current = None if (is_hidden or is_cleared(state)) else work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind)
     if current is not None:
         api_call(args.api, "PATCH", f"/pm/sessions/{sid}/current-work", {"work_id": current["id"], "who": who})
     tasks = session_state(args.api, sid)["tasks"]
-    if not any(t["id"] == work_id for t in tasks):
+    if not is_hidden and not any(t["id"] == work_id for t in tasks):
         tasks.append({**work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind), "link_status": "active"})
     cached = session_entry(suid)
     bind_session(suid, sid, sharn, current, tasks, cwd=args.cwd or cached.get("cwd"), agent_slug=slug or cached.get("agent_slug") or None)
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "session_id": sid,
         "session_uid": suid,
@@ -738,6 +814,9 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
         "work": node,
         "tasks": tasks,
     }
+    if vis_fields:
+        result.update(vis_fields)
+    return result
 
 
 def cmd_register(args: argparse.Namespace) -> None:

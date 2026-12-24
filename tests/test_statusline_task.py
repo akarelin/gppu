@@ -200,3 +200,166 @@ def test_create_auto_links_exact_harness_session_without_hijacking_planned_or_de
     assert (code, err) == (0, "")
     post_body = next(b for m, p, b in ld.calls if m == "POST" and p == "/pm/work")
     assert "session_id" not in post_body
+
+@pytest.mark.parametrize("existing_assignee, existing_type, existing_harness", [
+    ("studio-dispatch", "agent", "agy"),
+    ("Codex", "agent", "cx"),
+    ("Antigravity", "agent", "agy"),
+    ("openclaw", "agent", "openclaw"),
+    ("Alex", "human", None),
+])
+def test_register_preserves_every_existing_assignee_across_states_and_harness(
+    tmp_path, capsys, ld, existing_assignee, existing_type, existing_harness,
+):
+    _d26(ld)
+    ld.routes[("GET", "/agents")] = {"items": [
+        {"slug": "iot-pm", "harness": "agy", "status": "active", "enabled": True, "active_session_uid": UID, "active_session_id": SID},
+    ]}
+    ld.routes[("GET", "/pm/work/w1")] = {"work": {
+        **WORK, "assignee": existing_assignee, "assignee_type": existing_type, "assignee_harness": existing_harness,
+    }}
+
+    for extra in ([], ["--state", "in_progress", "--harness", "cc"]):
+        ld.calls.clear()
+        code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--who", "agent/claude", *extra)
+        assert (code, err) == (0, "")
+        patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+        assert "assignee" not in patch
+        assert "assignee_type" not in patch
+        assert "assignee_harness" not in patch
+
+
+def test_register_fills_unassigned_task_and_respects_explicit_assignee(tmp_path, capsys, ld):
+    _d26(ld)
+    # 1. Truly unassigned task gets default harness assignee for non-persistent session.
+    ld.routes[("GET", "/pm/work/w1")] = {"work": {**WORK, "assignee": None, "assignee_type": "unassigned", "assignee_harness": None}}
+    code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert (patch["assignee"], patch["assignee_type"], patch["assignee_harness"]) == ("Claude Code", "agent", "cc")
+
+    # 2. Persistent agent without --who fills its own slug and harness on an unassigned task.
+    ld.calls.clear()
+    (tmp_path / "state" / "agents_cache.json").unlink(missing_ok=True)
+    ld.routes[("GET", "/agents")] = {"items": [
+        {"slug": "iot-pm", "harness": "agy", "status": "active", "enabled": True, "active_session_uid": UID, "active_session_id": SID},
+    ]}
+    ld.routes[("GET", "/pm/work/w1")] = {"work": {**WORK, "assignee": "unassigned", "assignee_type": "unassigned", "assignee_harness": None}}
+    code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert (patch["assignee"], patch["assignee_type"], patch["assignee_harness"]) == ("iot-pm", "agent", "agy")
+
+    # 3. Explicit --assignee reassigns an existing task, while explicit generic --assignee still protects a named persistent agent.
+    ld.calls.clear()
+    ld.routes[("GET", "/pm/work/w1")] = {"work": {**WORK, "assignee": "Antigravity", "assignee_type": "agent", "assignee_harness": "agy"}}
+    code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--assignee", "iot-pm", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert (patch["assignee"], patch["assignee_type"]) == ("iot-pm", "agent") and "assignee_harness" not in patch
+
+    ld.calls.clear()
+    ld.routes[("GET", "/pm/work/w1")] = {"work": {**WORK, "assignee": "studio-dispatch", "assignee_type": "agent", "assignee_harness": "agy"}}
+    code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--assignee", "Claude Code", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w1")
+    assert "assignee" not in patch and "assignee_type" not in patch and "assignee_harness" not in patch
+
+
+def test_register_fails_loudly_without_patching_when_work_fetch_fails(tmp_path, capsys, ld):
+    _d26(ld)
+    ld.routes[("GET", "/pm/work/w1")] = (500, {"detail": "db error"})
+    code, _, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--work", "w1", "--who", "agent/claude")
+    assert code == 1 and "HTTP 500" in err
+    assert not [c for c in ld.calls if c[0] == "PATCH" and c[1] == "/pm/work/w1"]
+
+
+def test_switch_and_update_preserve_existing_assignees_and_harness(tmp_path, capsys, ld):
+    _d26(ld)
+    ld.routes[("GET", "/pm/work/w2")] = {"work": {**WORK, "id": "w2", "assignee": "Codex", "assignee_type": "agent", "assignee_harness": "cx"}}
+    _seed(tmp_path, {"session_id": SID, "active_work_id": "w1", "current_work": {"id": "w1"}})
+
+    code, _, err = _task(capsys, "--api", ld.url, "switch", "--session", UID, "--work", "w2", "--state", "in_progress", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    for wid in ("w1", "w2"):
+        patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == f"/pm/work/{wid}")
+        assert "assignee" not in patch and "assignee_type" not in patch and "assignee_harness" not in patch
+
+    # update --assignee-type agent preserves even a generic harness assignee (Codex) so server cannot wipe it to default.
+    ld.calls.clear()
+    code, _, err = _task(capsys, "--api", ld.url, "update", "w2", "--assignee-type", "agent", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w2")
+    assert patch["assignee_type"] == "agent" and patch["assignee"] == "Codex"
+
+    # update with --session + --harness (no --assignee) does not overwrite existing assignee_harness on the work item.
+    ld.calls.clear()
+    code, _, err = _task(capsys, "--api", ld.url, "update", "w2", "--state", "active", "--session", UID, "--harness", "cc", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w2")
+    assert "assignee" not in patch and "assignee_harness" not in patch
+
+    # Explicit update --harness (without --session) DOES set assignee_harness.
+    ld.calls.clear()
+    code, _, err = _task(capsys, "--api", ld.url, "update", "w2", "--harness", "agy", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    patch = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/w2")
+    assert patch["assignee_harness"] == "agy"
+
+
+def test_link_never_patches_work_item(tmp_path, capsys, ld):
+    _d26(ld)
+    code, _, err = _task(capsys, "--api", ld.url, "link", "--session", UID, "--work", "w1", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    assert not [c for c in ld.calls if c[0] == "PATCH" and c[1].startswith("/pm/work/")]
+
+
+def test_create_and_register_surface_hidden_proposal_visibility_and_stderr_warning(tmp_path, capsys, ld):
+    _d26(ld)
+    proposal_resp = {
+        "id": "w_prop",
+        "status": "new",
+        "proposal": True,
+        "proposed": True,
+        "visible": False,
+        "waits_because": "it is not under an active Project or Epic",
+        "warning": "PROPOSAL, NOT VISIBLE in any task list or agent queue until Alex approves it: it is not under an active Project or Epic.",
+    }
+    ld.routes[("POST", "/pm/work")] = proposal_resp
+    ld.routes[("GET", "/pm/work/w_prop")] = {"work": {
+        "id": "w_prop", "display_name": "Standalone idea", "path": "Standalone idea", "status": "new",
+        "work_state": None, "kind": "feature", "meta": {"waits_because": "it is not under an active Project or Epic"},
+    }}
+
+    # 1. register --title preserves proposal/visible/waits_because/warning, warns on stderr, and does not call /current-work.
+    code, out, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--title", "Standalone idea", "--kind", "feature", "--who", "agent/claude")
+    assert code == 0
+    res = json.loads(out)
+    assert res["proposal"] is True
+    assert res["visible"] is False
+    assert res["waits_because"] == "it is not under an active Project or Epic"
+    assert "PROPOSAL, NOT VISIBLE" in res["warning"]
+    assert res["current_work_id"] is None
+    assert "WARNING: task created as hidden proposal" in err
+    assert "not under an active Project or Epic" in err
+    assert not [c for c in ld.calls if c[0] == "PATCH" and c[1].endswith("/current-work")]
+
+    # 2. create --title preserves fields and prints warning on stderr (even when only visible=False + waits_because are returned).
+    ld.calls.clear()
+    ld.routes[("POST", "/pm/work")] = {"id": "w_prop", "visible": False, "waits_because": "confidence is below 0.8"}
+    code, out, err = _task(capsys, "--api", ld.url, "create", "--session", UID, "--title", "Low conf", "--kind", "problem", "--who", "agent/claude")
+    assert code == 0
+    res2 = json.loads(out)
+    assert res2["proposal"] is True
+    assert res2["visible"] is False
+    assert res2["waits_because"] == "confidence is below 0.8"
+    assert "WARNING: task created as hidden proposal" in err
+    assert "confidence is below 0.8" in err
+
+    # 3. Normal visible created task emits NO warning on stderr.
+    ld.calls.clear()
+    ld.routes[("POST", "/pm/work")] = {"id": "w1", "status": "active", "proposal": False, "visible": True, "warning": None}
+    code, out, err = _task(capsys, "--api", ld.url, "register", "--session", UID, "--title", "Visible task", "--kind", "feature", "--who", "agent/claude")
+    assert (code, err) == (0, "")
+    res3 = json.loads(out)
+    assert res3["proposal"] is False and res3["visible"] is True and res3["current_work_id"] == "w1"
