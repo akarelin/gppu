@@ -58,8 +58,10 @@ USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 AGY_SUBAGENT_RE = re.compile(
     r'You are running as a subagent,\s*invoked by a caller agent\s*\([^)]*?\bid:\s*"([0-9a-f-]{36})"', re.IGNORECASE)
 AGY_CWD_RE = re.compile(r"^Command Working Directory:\s*(.+)$", re.MULTILINE)
-# .. Teammate messages and slash-command echoes carry no marker in a Claude Code transcript, only these openings.
-CC_INJECTED = ("Another Claude session sent a message", "<teammate-message", "<command-name>", "<command-message>", "<local-command-")
+# .. Agent/system notices and slash-command echoes never become typed user prompts.
+CC_NOTICES = ("<task-notification>", "<teammate-message", "<cross-session-message", "<agent-message")
+CC_INJECTED = ("Another Claude session sent a message", *CC_NOTICES, "<command-name>", "<command-message>", "<local-command-")
+DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,", re.IGNORECASE)
 NON_CODING_KINDS = frozenset({"pm", "architect", "business", "intake", "ux"})
 NON_CODING_SLUGS = frozenset({"pm", "architect", "business-agent", "ld-intake", "ld-ux", "triage-agent"})
 NON_CODING_ROLES = ("project manager", "architect", "infrastructure manager", "smart home pm", "business operations", "chief of errors")
@@ -164,6 +166,72 @@ def extract_text(obj: Any) -> str:
     return ""
 
 
+def _attachment_from_uri(uri: str, *, kind: str = "image", media_type: str | None = None) -> dict[str, Any]:
+    """Compact metadata for an image/media URI: keeps paths/URLs and replaces raw data: base64 blobs with media_type + byte_len."""
+    out: dict[str, Any] = {"type": kind}
+    if m := DATA_URI_RE.match(uri):
+        out["media_type"] = media_type or m.group(1).lower()
+        out["source_type"] = "base64"
+        out["byte_len"] = (len(uri) - m.end()) * 3 // 4
+        return out
+    if media_type:
+        out["media_type"] = media_type
+    if uri:
+        out["uri"] = uri
+    return out
+
+
+def extract_attachments(obj: Any) -> list[dict[str, Any]]:
+    """Compact image/media attachment metadata from content blocks (CC/Codex) or media lists (AGY/Codex)."""
+    if not isinstance(obj, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in obj:
+        if isinstance(item, str) and item.strip():
+            out.append(_attachment_from_uri(item.strip()))
+            continue
+        if not isinstance(item, dict):
+            continue
+        raw_type = str(item.get("type") or "").strip().lower()
+        if raw_type in ("text", "input_text", "output_text", "thinking", "tool_use", "tool_result"):
+            continue
+        mime = str(item.get("media_type") or item.get("mime_type") or "").strip().lower()
+        src = item.get("source") if isinstance(item.get("source"), dict) else {}
+        if not mime and src.get("media_type"):
+            mime = str(src["media_type"]).strip().lower()
+        is_media_type = (
+            raw_type in ("image", "input_image", "output_image", "image_url", "document", "audio", "video", "file")
+            or raw_type.startswith("image_")
+            or raw_type.endswith("_image")
+        )
+        if not is_media_type and not (mime or item.get("uri") or item.get("image_url")):
+            continue
+        kind = (
+            "image" if ("image" in raw_type or mime.startswith("image/"))
+            else "audio" if (raw_type == "audio" or mime.startswith("audio/"))
+            else "video" if (raw_type == "video" or mime.startswith("video/"))
+            else (raw_type or "media")
+        )
+        raw_url = item.get("image_url")
+        if isinstance(raw_url, dict):
+            raw_url = raw_url.get("url")
+        uri = str(raw_url or item.get("uri") or item.get("url") or src.get("url") or src.get("uri") or "").strip()
+        if uri:
+            meta = _attachment_from_uri(uri, kind=kind, media_type=mime or None)
+        else:
+            meta = {"type": kind}
+            if mime:
+                meta["media_type"] = mime
+            if src.get("type"):
+                meta["source_type"] = str(src["type"])
+            if isinstance(src.get("data"), str) and src["data"]:
+                meta["byte_len"] = len(src["data"]) * 3 // 4
+        if name := str(item.get("filename") or item.get("name") or "").strip():
+            meta["name"] = name
+        out.append(meta)
+    return out
+
+
 def is_codex_preamble(text: str) -> bool:
     return text.lstrip().startswith(CODEX_INSTRUCTIONS)
 
@@ -176,8 +244,17 @@ def codex_uid(session_id: str, rec: dict, line_no: int) -> str:
 def cc_queued(rec: dict) -> dict:
     """A prompt a person typed while the session worked is stored as an attachment; returned as the user record it is."""
     att = rec.get("attachment")
-    if rec.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" and (att.get("origin") or {}).get("kind") == "human":
-        return {**rec, "type": "user", "origin": att["origin"], "message": {"role": "user", "content": att.get("prompt")}}
+    origin = att.get("origin") if isinstance(att, dict) else None
+    if (
+        rec.get("type") == "attachment"
+        and isinstance(att, dict)
+        and att.get("type") == "queued_command"
+        and isinstance(origin, dict)
+        and origin.get("kind") == "human"
+    ):
+        prompt = att.get("prompt")
+        if not extract_text(prompt).lstrip().startswith(CC_NOTICES):
+            return {**rec, "type": "user", "origin": origin, "message": {"role": "user", "content": prompt}}
     return rec
 
 
@@ -193,7 +270,13 @@ def cc_turn(rec: dict) -> dict:
     origin = rec.get("origin")
     origin_kind = origin.get("kind") if isinstance(origin, dict) else None
     text = extract_text(content).lstrip()
-    if rec.get("isMeta") or rec.get("isCompactSummary") or origin_kind not in (None, "human") or (origin_kind is None and text.startswith(CC_INJECTED)):
+    if (
+        rec.get("isMeta")
+        or rec.get("isCompactSummary")
+        or origin_kind not in (None, "human")
+        or text.startswith(CC_NOTICES)
+        or (origin_kind is None and text.startswith(CC_INJECTED))
+    ):
         return {"role": "system"}
     # .. A prompt sent by a script (`claude -p`) is a user turn nobody typed.
     return {"role": "user"} if rec.get("promptSource") == "sdk" else {"role": "user", "turn": "prompt"}
@@ -300,8 +383,12 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
 
     turns: list[tuple[dict, int, int]] = []
 
-    def add(turn: dict, text: str, ts: Any, end: int, line_no: int, uid: str) -> None:
-        turns.append(({**turn, "content": text[:12000], "ts": ts, "line_no": line_no, "uid": uid}, end, line_no))
+    def add(turn: dict, text: str, ts: Any, end: int, line_no: int, uid: str,
+            attachments: list[dict[str, Any]] | None = None) -> None:
+        item: dict[str, Any] = {**turn, "content": text[:12000], "ts": ts, "line_no": line_no, "uid": uid}
+        if attachments:
+            item["attachments"] = attachments
+        turns.append((item, end, line_no))
 
     for rec, end, line_no in records:
         ts = rec.get("timestamp") or rec.get("ts") or rec.get("created_at")
@@ -313,8 +400,9 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                 text = extract_text(rec.get("content") or rec.get("parts") or rec.get("message") or "")
                 m = USER_REQ_RE.search(text)
                 text = m.group(1).strip() if m else re.sub(r"</?USER_REQUEST>", "", text, flags=re.IGNORECASE).strip()
-                if text:
-                    add({"role": "user"}, text, ts, end, line_no, uid)
+                attachments = extract_attachments(rec.get("media") or rec.get("attachments") or rec.get("parts"))
+                if text or attachments:
+                    add({"role": "user"}, text, ts, end, line_no, uid, attachments)
             elif rtype == "PLANNER_RESPONSE":
                 if text := extract_text(rec.get("content") or rec.get("response") or rec.get("parts") or rec.get("text") or ""):
                     add({"role": "assistant"}, text, ts, end, line_no, uid)
@@ -322,22 +410,27 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
             rec = cc_queued(rec)
             if str(rec.get("type") or "").lower() in ("user", "assistant"):
                 msg = rec.get("message") or {}
-                if text := extract_text(msg.get("content") if isinstance(msg, dict) else msg):
-                    add(cc_turn(rec), text, ts, end, line_no, str(rec.get("uuid") or f"cc:{line_no}"))
+                content = msg.get("content") if isinstance(msg, dict) else msg
+                text = extract_text(content)
+                attachments = extract_attachments(content)
+                if text or attachments:
+                    add(cc_turn(rec), text, ts, end, line_no, str(rec.get("uuid") or f"cc:{line_no}"), attachments)
         elif harness == "cx":
             rtype = str(rec.get("type") or "").lower()
             payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
             if rtype == "response_item" and payload.get("type") in (None, "message"):
                 role = str(payload.get("role") or "").lower()
                 text = extract_text(payload.get("content"))
-                if role in ("user", "assistant") and text and not (role == "user" and is_codex_preamble(text)):
-                    add({"role": role}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
+                attachments = extract_attachments(payload.get("content"))
+                if role in ("user", "assistant") and (text or attachments) and not (role == "user" and is_codex_preamble(text)):
+                    add({"role": role}, text, ts, end, line_no, codex_uid(session_id, rec, line_no), attachments)
             elif rtype == "event_msg":
                 ptype = str(payload.get("type") or "").lower()
-                if ptype == "user_message" and not has_user and payload.get("message"):
-                    text = extract_text(payload["message"])
-                    if text and not is_codex_preamble(text):
-                        add({"role": "user"}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
+                if ptype == "user_message" and not has_user and (payload.get("message") or payload.get("images") or payload.get("local_images")):
+                    text = extract_text(payload.get("message"))
+                    attachments = extract_attachments(payload.get("images") or payload.get("local_images"))
+                    if (text or attachments) and not is_codex_preamble(text):
+                        add({"role": "user"}, text, ts, end, line_no, codex_uid(session_id, rec, line_no), attachments)
                 elif ptype == "agent_message" and not has_asst and payload.get("message"):
                     if text := extract_text(payload["message"]):
                         add({"role": "assistant"}, text, ts, end, line_no, codex_uid(session_id, rec, line_no))
@@ -346,8 +439,9 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                     itype = str(item.get("type") or "").lower()
                     item_id = str(item.get("id") or "")
                     text = extract_text(item.get("content") or item.get("text"))
-                    if itype == "usermessage" and not has_user and text and not is_codex_preamble(text):
-                        add({"role": "user"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no))
+                    attachments = extract_attachments(item.get("content"))
+                    if itype == "usermessage" and not has_user and (text or attachments) and not is_codex_preamble(text):
+                        add({"role": "user"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no), attachments)
                     elif itype == "agentmessage" and text and not (
                         (item_id and item_id in asst_ids)
                         or (has_asst and item_id.startswith("msg_"))

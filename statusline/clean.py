@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from statusline.hook import AGY_SUBAGENT_RE, USER_REQ_RE, cc_queued, cc_turn, extract_text, is_codex_preamble
+from statusline.hook import AGY_SUBAGENT_RE, USER_REQ_RE, cc_queued, cc_turn, extract_attachments, extract_text, is_codex_preamble
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 CODEX_REQUEST = re.compile(r"\A.*?^##\s*My request for Codex:[^\S\n]*$", re.S | re.M)
@@ -82,23 +82,31 @@ def scan(harness: str, path: Path) -> tuple[str, str]:
                 sidechain |= rec.get("isSidechain") is True
                 rec = cc_queued(rec)
                 if rec.get("type") == "user" and cc_turn(rec).get("turn") == "prompt":
-                    text = extract_text((rec.get("message") or {}).get("content"))
+                    content = (rec.get("message") or {}).get("content")
+                    text = extract_text(content)
                     if text.startswith(CONTINUED):
                         return "protect", "compacted continuation"
                     if typed(text):
                         return "human", text
+                    if extract_attachments(content):
+                        return "human", "[Image]"
             elif harness == "cx":
                 payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
                 source = payload.get("source")
                 if rtype == "session_meta" and (payload.get("thread_source") == "subagent" or (isinstance(source, dict) and "subagent" in source)):
                     return "protect", "subagent run"
                 text = ""
+                attachments: list[dict[str, Any]] = []
                 if rtype == "response_item" and payload.get("type") in (None, "message") and payload.get("role") == "user":
                     text = extract_text(payload.get("content"))
+                    attachments = extract_attachments(payload.get("content"))
                 elif rtype == "event_msg" and payload.get("type") == "user_message":
                     text = extract_text(payload.get("message"))
+                    attachments = extract_attachments(payload.get("images") or payload.get("local_images"))
                 if text and typed(text):
                     return "human", text
+                if attachments and not is_codex_preamble(text):
+                    return "human", "[Image]"
             elif harness == "agy":
                 text = extract_text(rec.get("content") or "") if rtype.upper() == "SYSTEM_MESSAGE" else ""
                 if AGY_SUBAGENT_RE.search(text):
@@ -108,6 +116,8 @@ def scan(harness: str, path: Path) -> tuple[str, str]:
                 text = extract_text(rec.get("content") or rec.get("parts") or rec.get("message") or "") if rtype.upper() == "USER_INPUT" else ""
                 if text and typed(text):
                     return "human", text
+                if rtype.upper() == "USER_INPUT" and extract_attachments(rec.get("media") or rec.get("attachments") or rec.get("parts")):
+                    return "human", "[Image]"
     if sidechain and not mainline:
         return "protect", "sidechain transcript"
     return "empty", "no prompt a person typed" if lines else "no lines"
