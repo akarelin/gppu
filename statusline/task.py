@@ -996,10 +996,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--why")
     s.set_defaults(func=cmd_link)
 
-    s = sub.add_parser("handoff", help="Keep task active, assign to Alex with waiting_on, and pin to My Queue")
-    s.add_argument("work_id", help="Task UUID to hand off")
-    s.add_argument("--to", default="Alex", help="Human assignee name (default: Alex)")
-    s.add_argument("--waiting-on", required=True, help="Exact action or review needed")
+    s = sub.add_parser(
+        "handoff",
+        help="Hand an Alex-requested task to Alex ONLY for genuine human decisions/approvals (NEVER internal agent work, self-inflicted fixes, deploy coordination, or gratuitous validation)",
+    )
+    s.add_argument("work_id", help="Alex-requested Task UUID needing a genuine human decision/action")
+    s.add_argument("--to", default="Alex", help="Human assignee name (default: Alex; NEVER assign internal agent work to Alex)")
+    s.add_argument("--waiting-on", required=True, help="Exact human decision, approval, or physical step required from Alex (not routine validation)")
     s.add_argument("--summary", required=True, help="Summary of what the agent built and handed off")
     s.add_argument("--parent", help="Optional Epic/Project UUID")
     s.add_argument("--session", help="Session UUID or conversation UID to refresh My Queue sort")

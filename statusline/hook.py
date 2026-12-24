@@ -921,7 +921,10 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
                 parts.append(f"  (+{len(open_assigned) - MAX_ASSIGNED_SHOWN} more — query `GET /ld/v1/pm/work?assignee={slug}&status=active&limit=100` for the full live list)")
         else:
             parts.append(f"No open active tasks currently assigned to `{slug}` in d26; query `GET /ld/v1/pm/work?assignee={slug}&status=active` to verify live.")
-        parts += [f"Manage tasks via `{cli}` (`create`, `update`, `register`, `handoff`, `file`) or `/ld/v1/pm/work`. {footer}", "</ld-task-context>"]
+        parts += [
+            f"Manage tasks via `{cli}` (`create`, `update`, `register`, `file`; use `handoff` ONLY for genuine human decisions on Alex-requested tasks — NEVER assign internal work, self-inflicted fixes, deploy coordination, or gratuitous validation to Alex) or `/ld/v1/pm/work`. {footer}",
+            "</ld-task-context>",
+        ]
         return "\n".join(parts)
 
     open_linked = [t for t in tasks if _is_open_task(t)]
