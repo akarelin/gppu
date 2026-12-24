@@ -59,7 +59,11 @@ def ld():
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
-    for key in ("LD_API", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_HOME"):
+    for key in ("LD_API", "LD_AGENT_WHO", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SESSION_ID",
+                "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_HOME", "OPENCLAW_SESSION_ID", "OPENCLAW_AGENT",
+                "HERMES_SESSION_ID", "HERMES_AGENT"):
+        monkeypatch.delenv(key, raising=False)
+    for key in [k for k in os.environ if k.startswith(("ANTIGRAVITY_", "AGY_"))]:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "cache"))

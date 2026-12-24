@@ -128,7 +128,7 @@ _LIMIT_7D = """
 """
 
 _QUOTA_ETA = """
-{% if quota -%}
+{% if quota and (quota.hits_floor or not (quota.window_label == '7d' and rate_limits.seven_day.used_percentage is number)) -%}
   {{ quota.text | c({'red': 'DR', 'orange': 'BO', 'dim': 'GRAY3'}[quota.urgency]) }}
 {%- endif %}
 """
@@ -179,7 +179,7 @@ _OV_SCORE = """
 """
 
 _LD_TASK = """
-{% if ld and ld.agent_slug -%}{{ ('🤖 ' ~ ld.agent_slug) | c('BP') -}}{% if ld.epic %}{{ ' ' }}{% else %}{{ (' | ' ~ (ld.agent_state or '○ idle')) | c('GRAY3') -}}{% endif -%}{% endif -%}
+{% if ld and ld.agent_slug -%}{{ ('🤖 ' ~ ld.agent_slug) | c('BP') -}}{% if ld.epic %}{{ ' ' }}{% endif -%}{% endif -%}
 {% if ld and ld.epic -%}
   {% set icon = ld.kind_icon or '🎯' -%}
   {{ (icon ~ ' ' ~ ld.epic) | c('BG') -}}

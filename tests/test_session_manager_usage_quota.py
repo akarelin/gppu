@@ -147,6 +147,45 @@ def test_floor_eta_projects_when_floor_pct_remains_and_is_zero_once_there():
         m.list_quotas(FakeConnection(), floor_pct=100)
 
 
+def test_quota_burn_filters_by_host_and_collapses_cache_dips_monotonically():
+    reset = NOW + timedelta(hours=3)
+    # .. cross-host 4-tuple history: host-b jitter never distorts host-a's burn slope
+    mixed = [
+        (NOW - timedelta(minutes=30), 10.0, reset, "host-a"),
+        (NOW - timedelta(minutes=29), 11.5, reset, "host-b"),
+        (NOW - timedelta(minutes=15), 14.0, reset, "host-a"),
+        (NOW - timedelta(minutes=10), 12.2, reset, "host-b"),
+        (NOW, 16.0, reset, "host-a"),
+    ]
+    burn_a = m.quota_burn(mixed, used_pct=16.0, resets_at=reset, captured_at=NOW, now=NOW, host="host-a")
+    assert burn_a["burn_rate_pct_per_hr"] == 12.0  # .. (16 - 10) / 0.5h
+
+    # .. same-host sawtooth dips (e.g. stale cached terminal reading lower %) never invert or distort burn
+    sawtooth = [
+        (NOW - timedelta(minutes=30), 20.0, reset),
+        (NOW - timedelta(minutes=20), 12.0, reset),
+        (NOW - timedelta(minutes=10), 20.0, reset),
+        (NOW, 14.0, reset),
+    ]
+    flat = m.quota_burn(sawtooth, used_pct=14.0, resets_at=reset, captured_at=NOW, now=NOW)
+    assert flat["burn_rate_pct_per_hr"] == 0.0 and flat["eta_floor_minutes"] is None
+
+
+def test_current_quotas_prefers_higher_used_pct_within_same_window_among_fresh_hosts():
+    reset = NOW + timedelta(hours=2)
+    trix = {**_quota("trix", A, 2, resets=timedelta(hours=2), window="5h"), "used_pct": 18.68, "remaining_pct": 81.32}
+    five = {**_quota("five", A, 1, resets=timedelta(hours=2), window="5h"), "used_pct": 18.08, "remaining_pct": 81.92}
+    for rows in ([trix, five], [five, trix]):
+        kept, excluded = m.current_quotas(rows, NOW)
+        assert excluded == {} and len(kept) == 1
+        assert kept[0]["host"] == "trix" and kept[0]["used_pct"] == 18.68
+
+    # .. once five catches up to the same used_pct later, fresher captured_at wins
+    five_caught_up = {**five, "used_pct": 18.68, "remaining_pct": 81.32}
+    kept, _ = m.current_quotas([trix, five_caught_up], NOW)
+    assert kept[0]["host"] == "five"
+
+
 def test_quotas_inherit_records_and_use_a_guarded_primary_key():
     con = FakeConnection()
     m.ensure_quotas_schema(con)
@@ -209,6 +248,7 @@ def test_quotas_of_two_accounts_keep_their_own_rows_history_and_dedupe():
     sql = con.calls[0][0]
     assert "DISTINCT ON (data->>'provider', data->>'bucket', data->>'window_label', coalesce(data->>'account', ''), data->>'host')" in " ".join(sql.split())
     assert "coalesce(q.data->>'account', '') = coalesce(l.data->>'account', '')" in sql
+    assert "q.data->>'host' IS NOT DISTINCT FROM l.data->>'host'" in sql
     assert "q.ts >= l.ts - make_interval" in sql and "l.ts AS captured_at" in sql
     assert "l.data->'raw_json' AS raw_json" in sql
     for pct in ("used_pct", "remaining_pct"):

@@ -11,7 +11,7 @@ import threading
 from typing import Any
 
 from statusline.cache import cached
-from statusline.ld_task import AGENT_IDLE, ld_task_stats
+from statusline.ld_task import ld_task_stats
 from statusline.ov import ov_stats
 from statusline.quota_push import quota_eta
 from statusline.stats import git_info
@@ -186,7 +186,7 @@ def _fmt_ov(ov: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def _fmt_quota_eta(quota: dict[str, str]) -> str:
+def _fmt_quota_eta(quota: dict[str, Any]) -> str:
     color = {"red": "196;1", "orange": "214", "dim": "244"}
     return f"\x1b[38;5;{color[quota['urgency']]}m{quota['text']}\x1b[0m" if quota else ""
 
@@ -242,8 +242,11 @@ def _fmt_ld_row(ld: dict[str, Any], conv_title: str, budget: int) -> str:
 
     if not ld or (not ld.get("epic") and not ld.get("title")):
         if agent_seg:
-            state = ld.get("agent_state") or AGENT_IDLE
-            return _SEP.join([agent_seg, f"\x1b[38;5;{'82' if state.endswith('active') else '244'}m{state}\x1b[0m"])
+            segs = [agent_seg]
+            if conv_title:
+                rem = max(12, budget - _visible_len(agent_seg) - sep_w - 3)
+                segs.append(f"\x1b[38;5;244m💬 {_truncate(conv_title, rem)}\x1b[0m")
+            return _SEP.join(segs)
         segs = ["\x1b[38;5;214m🔗 LD unbound\x1b[0m"]
         if conv_title:
             rem = max(12, budget - _visible_len(segs[0]) - sep_w - 3)

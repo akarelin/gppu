@@ -1123,11 +1123,12 @@ def _epoch(val: Any) -> float | None:
 
 
 def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, resets_at: Any, captured_at: Any,
-               now: datetime, floor_pct: float = FLOOR_PCT) -> dict[str, Any]:
-    """Burn rate of one quota from its snapshots `[(captured_at, used_pct, resets_at), ...]`: the slope from the earliest
-    snapshot of the same window within BURN_MAX_MINUTES before the latest, once they span BURN_MIN_MINUTES; the
-    exhaustion that slope projects, and when `floor_pct` remains (already reached: the latest snapshot, 0 minutes);
-    seconds since the latest snapshot."""
+               now: datetime, floor_pct: float = FLOOR_PCT, host: str | None = None) -> dict[str, Any]:
+    """Burn rate of one quota from its snapshots `[(captured_at, used_pct, resets_at[, host]), ...]`: the monotonic slope
+    from the earliest snapshot of the same window within BURN_MAX_MINUTES before the latest, once they span
+    BURN_MIN_MINUTES (filtered to `host` when history rows carry one, and deduplicated via a non-decreasing running max
+    so polling jitter or stale cached reads never invert or skew the slope); the exhaustion that slope projects, and
+    when `floor_pct` remains (already reached: the latest snapshot, 0 minutes); seconds since the latest snapshot."""
     latest_t = _epoch(captured_at)
     reset_t = _epoch(resets_at)
     out: dict[str, Any] = {"burn_rate_pct_per_hr": None, "projected_exhaustion_at": None, "exhausts_before_reset": None,
@@ -1137,8 +1138,11 @@ def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, rese
     if used_pct is not None and 100.0 - float(used_pct) <= floor_pct:
         out["projected_floor_at"] = datetime.fromtimestamp(latest_t, UTC).isoformat() if latest_t else None
         out["eta_floor_minutes"], out["floor_before_reset"] = 0.0, True
-    same = []
-    for t_raw, used, r_raw in history:
+    same: list[tuple[float, float]] = []
+    for row in history:
+        if host is not None and len(row) >= 4 and row[3] != host:
+            continue
+        t_raw, used, r_raw = row[0], row[1], row[2]
         t, r = _epoch(t_raw), _epoch(r_raw)
         if t is None or used is None or latest_t is None or not 0 <= latest_t - t <= BURN_MAX_MINUTES * 60:
             continue
@@ -1147,18 +1151,30 @@ def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, rese
         same.append((t, float(used)))
     if used_pct is None or not same:
         return out
-    t0, used0 = min(same)
+    same.sort(key=lambda p: p[0])
+    # .. within a fixed window, true quota usage is non-decreasing; collapse backwards cache dips monotonically
+    mono: list[tuple[float, float]] = []
+    peak = -1.0
+    for t, u in same:
+        if u > peak:
+            peak = u
+        if mono and mono[-1][0] == t:
+            mono[-1] = (t, peak)
+        else:
+            mono.append((t, peak))
+    t0, used0 = mono[0]
+    used_now = max(float(used_pct), peak)
     hours = (latest_t - t0) / 3600
     if hours * 60 < BURN_MIN_MINUTES:
         return out
-    rate = (float(used_pct) - used0) / hours
+    rate = (used_now - used0) / hours
     out["burn_rate_pct_per_hr"] = round(rate, 3)
     if rate > 0:
-        exhaust = latest_t + max(0.0, 100.0 - float(used_pct)) / rate * 3600
+        exhaust = latest_t + max(0.0, 100.0 - used_now) / rate * 3600
         out["projected_exhaustion_at"] = datetime.fromtimestamp(exhaust, UTC).isoformat()
         out["exhausts_before_reset"] = exhaust < reset_t if reset_t else True
         if out["eta_floor_minutes"] is None:
-            floor = latest_t + (100.0 - floor_pct - float(used_pct)) / rate * 3600
+            floor = latest_t + (100.0 - floor_pct - used_now) / rate * 3600
             out["projected_floor_at"] = datetime.fromtimestamp(floor, UTC).isoformat()
             out["eta_floor_minutes"] = round((floor - latest_t) / 60, 1)
             out["floor_before_reset"] = floor < reset_t if reset_t else True
@@ -1168,7 +1184,8 @@ def quota_burn(history: Sequence[Sequence[Any]], *, used_pct: float | None, rese
 def current_quotas(rows: Sequence[Mapping[str, Any]], now: datetime) -> tuple[list[Mapping[str, Any]], dict[str, int]]:
     """Of the latest snapshots per `(host, provider, bucket, window_label, account)`, the latest per quota over all hosts
     that still stands, and how many were left out for each reason. A left-out snapshot still testifies to which account
-    its host uses."""
+    its host uses. Among fresh hosts reporting the same reset window, higher `used_pct` wins so a host with an older
+    local cache never rolls the quota backwards."""
     def fresh(row: Mapping[str, Any]) -> bool:
         return (now - row["captured_at"]).total_seconds() <= QUOTA_FRESH_SECONDS
 
@@ -1197,7 +1214,18 @@ def current_quotas(rows: Sequence[Mapping[str, Any]], now: datetime) -> tuple[li
             excluded[why] = excluded.get(why, 0) + 1
             continue
         key = (r["provider"], r["bucket"], r["window_label"], r.get("account"))
-        if key not in current or r["captured_at"] > current[key]["captured_at"]:
+        prev = current.get(key)
+        if prev is None:
+            current[key] = r
+            continue
+        r_reset, p_reset = _epoch(r.get("resets_at")), _epoch(prev.get("resets_at"))
+        same_window = r_reset is not None and p_reset is not None and abs(r_reset - p_reset) <= SAME_RESET_SECONDS
+        if same_window:
+            r_rank = (fresh(r), round(float(r.get("used_pct") or 0.0), 2), r["captured_at"])
+            p_rank = (fresh(prev), round(float(prev.get("used_pct") or 0.0), 2), prev["captured_at"])
+            if r_rank > p_rank:
+                current[key] = r
+        elif r["captured_at"] > prev["captured_at"]:
             current[key] = r
     return list(current.values()), excluded
 
@@ -1229,12 +1257,13 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
                coalesce(h.history, '[]'::json) AS history
         FROM latest l
         LEFT JOIN LATERAL (
-            SELECT json_agg(json_build_array(q.ts, (q.data->>'used_pct')::double precision, q.data->>'resets_at')
+            SELECT json_agg(json_build_array(q.ts, (q.data->>'used_pct')::double precision, q.data->>'resets_at', q.data->>'host')
                             ORDER BY q.ts) AS history
             FROM ONLY sessions.quotas q
             WHERE q.data->>'provider' = l.data->>'provider' AND q.data->>'bucket' = l.data->>'bucket'
               AND q.data->>'window_label' = l.data->>'window_label'
               AND coalesce(q.data->>'account', '') = coalesce(l.data->>'account', '')
+              AND q.data->>'host' IS NOT DISTINCT FROM l.data->>'host'
               AND q.ts >= l.ts - make_interval(mins => %s)
         ) h ON true
         ORDER BY l.data->>'provider', l.data->>'bucket', l.data->>'window_label', coalesce(l.data->>'account', '')
@@ -1253,7 +1282,7 @@ def list_quotas(con: Any, *, now: datetime | None = None, floor_pct: float = FLO
         item["resets_at"] = _iso_or_none(r.get("resets_at"))
         item["captured_at"] = _iso_or_none(r.get("captured_at"))
         item.update(quota_burn(history, used_pct=r.get("used_pct"), resets_at=r.get("resets_at"),
-                               captured_at=r.get("captured_at"), now=now, floor_pct=floor_pct))
+                               captured_at=r.get("captured_at"), now=now, floor_pct=floor_pct, host=r.get("host")))
         items.append(item)
         if item["remaining_pct"] is None:
             continue

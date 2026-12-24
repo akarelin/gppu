@@ -414,8 +414,8 @@ def main(argv=None):
     if line2:
         print(f"{LINE2_INDENT}{line2}")
     if data.get("rate_limits"):
-        from statusline.quota_push import extract_claude_rate_limits, push_due
-        push_due("anthropic", extract_claude_rate_limits, data)
+        from statusline.quota_push import push_claude_rate_limits
+        push_claude_rate_limits(data)
 
 
 if __name__ == "__main__":

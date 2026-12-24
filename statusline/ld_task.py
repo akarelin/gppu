@@ -14,7 +14,6 @@ from statusline.cache import cached
 from statusline.templates import KIND_ICONS
 
 LD_TTL = 15.0
-AGENT_IDLE = "○ idle"
 LD_WORK_TTL = 30.0
 LD_API_CACHE_TTL = 300.0
 PROBE_TIMEOUT = 0.6
@@ -537,41 +536,12 @@ def _detail_invalidates_selected(selected: dict[str, Any], detail: dict[str, Any
     return False
 
 
-def _agent_state(slug: str, entry: Any) -> str:
-    """What a persistent agent without a current task shows: its active tasks, else idle with its planned ones.
-
-    Counted from the hook's `assigned_tasks` while fresh, else from d26; never one of the tasks named as the current one."""
-    if (isinstance(entry, dict) and isinstance(entry.get("assigned_tasks"), list) and entry.get("agent_slug") == slug
-            and time.time() - _parse_ts(entry.get("assigned_tasks_checked_at") or entry.get("last_checked_at")) <= LD_WORK_TTL):
-        states = [str(t.get("work_state") or "").lower() for t in entry["assigned_tasks"] if _is_open_task(t)]
-    else:
-        def _load() -> list[str] | None:
-            from urllib.parse import urlencode
-            try:
-                res = _api_get(f"{_api_base()}/pm/work?" + urlencode({"assignee": slug, "status": "active", "limit": 200}))
-                return [str(w.get("work_state") or "").lower() for w in res["items"]
-                        if w.get("type") not in ("epic", "project") and _is_open_task(w)]
-            except Exception as exc:  # .. declared recovery: the row says the count is unknown, not that there is no work
-                print(f"statusline: tasks of {slug}: {type(exc).__name__}: {exc}", file=sys.stderr)
-                return None
-
-        states = cached(f"ld_agent_states:{slug}", LD_WORK_TTL, _load)
-        if states is None:
-            return "○ no task bound"
-    active = sum(s in ("active", "in_progress") for s in states)
-    queued = states.count("planned")
-    return f"{active} active" if active else f"{AGENT_IDLE} ({queued} queued)" if queued else AGENT_IDLE
-
-
 def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False) -> dict[str, Any]:
-    """The session's explicit current Linked Data task and its persistent agent; `agent_state` for an agent without one."""
+    """The session's explicit current Linked Data task and its persistent agent."""
     if not session_id:
         return {}
     entry = (_read_state().get("sessions") or {}).get(session_id)
-    out = _session_task(session_id, entry, ttl, hydrate)
-    if out.get("agent_slug") and not out.get("epic") and not out.get("title"):
-        out = {**out, "agent_state": _agent_state(out["agent_slug"], entry)}
-    return out
+    return _session_task(session_id, entry, ttl, hydrate)
 
 
 def _session_task(session_id: str, entry: Any, ttl: float, hydrate: bool) -> dict[str, Any]:

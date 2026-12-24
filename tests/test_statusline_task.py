@@ -146,3 +146,57 @@ def test_unknown_session_is_registered_under_its_transcripts_harness_never_a_mad
     log.touch()
     assert task.ensure_session(ld.url, UID, who="agent/agy") == (SID, UID, "cx")  # .. started from another harness
     assert [b["harness"] for m, _, b in ld.calls if m == "POST"] == ["cx"]
+
+
+def test_detect_session_only_returns_single_unambiguous_harness_env(monkeypatch):
+    assert task.detect_session() is None
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", UID)
+    assert task.detect_session() == UID
+
+    # .. nested harness (Claude Code inside Antigravity): never mislink to parent conversation
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert task.detect_session() is None
+
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    assert task.detect_session() is None  # .. Claude Code without CLAUDE_SESSION_ID never guesses
+
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "cc-exact")
+    assert task.detect_session() == "cc-exact"
+
+    monkeypatch.delenv("CLAUDECODE")
+    monkeypatch.delenv("CLAUDE_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", "cx-exact")
+    assert task.detect_session() == "cx-exact"
+
+
+def test_create_auto_links_exact_harness_session_without_hijacking_planned_or_delegated(tmp_path, capsys, monkeypatch, ld):
+    _d26(ld)
+    ld.routes[("POST", "/pm/work")] = {"work": {**WORK, "id": "w-new", "display_name": "Created task", "path": "Alpha > Created task"}}
+    ld.routes[("GET", f"/pm/sessions/{UID}/files")] = {"session": {"id": SID, "uid": UID, "harness": "agy"}}
+    ld.routes[("GET", f"/pm/sessions/{SID}/files")] = {"work_items": [
+        {"work_id": "w-new", "work_title": "Created task", "work_path": "Alpha > Created task", "work_state": "active",
+         "work_kind": "breakfix", "link_status": "active"},
+    ]}
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", UID)
+
+    # 1. Active task with no explicit cross-assignee -> auto-links current Antigravity session and updates task_state.json
+    code, _, err = _task(capsys, "--api", ld.url, "create", "--title", "Created task", "--kind", "breakfix")
+    assert (code, err) == (0, "")
+    post_body = next(b for m, p, b in ld.calls if m == "POST" and p == "/pm/work")
+    assert post_body["session_id"] == SID
+    assert _entry(tmp_path)["active_work_id"] == "w-new"
+
+    # 2. Planned backlog task -> does NOT auto-link or overwrite current_work
+    ld.calls.clear()
+    code, _, err = _task(capsys, "--api", ld.url, "create", "--title", "Later", "--kind", "feature", "--state", "planned")
+    assert (code, err) == (0, "")
+    post_body = next(b for m, p, b in ld.calls if m == "POST" and p == "/pm/work")
+    assert "session_id" not in post_body
+
+    # 3. Active task explicitly assigned to another named actor -> does NOT hijack current session
+    ld.calls.clear()
+    code, _, err = _task(capsys, "--api", ld.url, "create", "--title", "For other", "--kind", "chore", "--assignee", "other-agent")
+    assert (code, err) == (0, "")
+    post_body = next(b for m, p, b in ld.calls if m == "POST" and p == "/pm/work")
+    assert "session_id" not in post_body

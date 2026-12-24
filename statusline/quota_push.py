@@ -1,7 +1,7 @@
 """Quota snapshots of Claude Code, Codex and Antigravity to `POST {api}/sessions/manager/quotas`, and the hours left to
 the 5% floor read back from it (`quota_eta`).
 
-At most one push a minute per `(provider, bucket, host, account)`, gated by `quota_push.json` in the status line cache;
+At most one push a minute per `(provider, bucket, window_label, host, account)`, gated by `quota_push.json` in the status line cache;
 a failed push or probe is written to that file (`last_error`) and to stderr, never to stdout, and returns False. Stdlib
 only, and urllib is imported only when a push is due: the status line and hooks call this on every render.
 
@@ -24,10 +24,15 @@ from statusline.cache import _cache_dir
 
 AGY_DAEMON = Path.home() / ".gemini" / "antigravity-cli" / "daemon"
 AGY_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+AGY_QUOTA_SUMMARY = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 ETA_TTL = 60  # .. seconds between refreshes of `quota_eta.json`
 FRESH_SECONDS = 1800  # .. an older snapshot says nothing about now
+FRESH_CC_SESSION_SECONDS = 120  # .. a Claude Code terminal idle longer than this carries cached rate_limits
+CC_USAGE_RETENTION_SECONDS = 7 * 86400
 FLOOR_PCT = 5
-AGY_FAMILIES = ("claude", "gpt")  # .. any other Antigravity model is a Gemini one
+AGY_WINDOW_LABELS = {"weekly": "7d", "7d": "7d", "5h": "5h"}
+ETA_ITEM_FIELDS = ("provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct", "resets_at",
+                   "account", "burn_rate_pct_per_hr", "eta_floor_minutes", "floor_before_reset", "stale_seconds")
 FIELDS = ("provider", "harness", "bucket", "window_label", "used_pct", "remaining_pct", "resets_at", "host", "account",
           "captured_at", "raw_json")
 
@@ -64,8 +69,10 @@ def extract_claude_rate_limits(data: dict[str, Any], host: str | None = None) ->
     """`rate_limits.five_hour` and `seven_day` of Claude Code's status line input, with the session's cost in `raw_json`."""
     limits = data.get("rate_limits") or {}
     cost = (data.get("cost") or {}).get("total_cost_usd")
+    sid = str(data.get("session_id") or "").strip() or None
+    extra = {"total_cost_usd": cost, **({"session_id": sid} if sid else {})}
     return [snapshot("anthropic", "cc", bucket, label, w["used_percentage"], w.get("resets_at"), host=host,
-                     raw={**w, "total_cost_usd": cost})
+                     raw={**w, **extra})
             for bucket, label in (("five_hour", "5h"), ("seven_day", "7d"))
             if isinstance(w := limits.get(bucket), dict) and w.get("used_percentage") is not None]
 
@@ -102,52 +109,87 @@ def _post(url: str, body: Any, timeout: float, headers: dict[str, str] | None = 
     return json.loads(raw) if raw.strip() else {}
 
 
-def _agy_window(reset_time: Any) -> str:
-    """`5d` while the quota's reset is more than a day away, else `5h`; a quota without a parseable resetTime is an error."""
-    if not reset_time:
-        raise ValueError("Antigravity quota without resetTime")
-    reset = datetime.fromisoformat(str(reset_time))
-    reset = reset if reset.tzinfo else reset.replace(tzinfo=timezone.utc)
-    return "5d" if (reset - datetime.now(timezone.utc)).total_seconds() > 86400 else "5h"
+def _agy_bucket_family(bucket_id: str, group_name: str) -> str:
+    """Canonical bucket name (`gemini`, `claude`, `gpt`, else explicit prefix) from `RetrieveUserQuotaSummary`."""
+    bid = bucket_id.strip().lower()
+    prefix = bid.split("-", 1)[0] if bid else ""
+    group = group_name.strip().lower()
+    if prefix == "gemini" or "gemini" in group:
+        return "gemini"
+    if prefix in ("3p", "claude") or "claude" in group:
+        return "claude"
+    if prefix == "gpt" or "gpt" in group:
+        return "gpt"
+    if prefix:
+        return prefix
+    raise ValueError(f"Antigravity quota bucket without bucketId or group: {bucket_id!r} / {group_name!r}")
+
+
+def _agy_window_label(window: Any, bucket_id: str) -> str:
+    """Explicit window label (`7d` for `weekly`, `5h` for `5h`) from `RetrieveUserQuotaSummary`, never guessed from resetTime."""
+    raw = str(window or "").strip().lower()
+    if not raw:
+        raise ValueError(f"Antigravity quota bucket {bucket_id!r} without window")
+    return AGY_WINDOW_LABELS.get(raw, raw)
 
 
 def discover_agy_quotas(timeout: float = 2.0, host: str | None = None) -> list[dict[str, Any]]:
-    """Antigravity's quota per model family (the most used model of each) from the local hub's `GetUserStatus`, found by
-    its daemon file (port, CSRF token); the newest file whose hub answers wins. No daemon file: no snapshots. The window
-    label comes from each family's resetTime (`_agy_window`), the account from the hub's user email."""
+    """Antigravity's explicit quota buckets (`5h` and `7d`/weekly for Gemini and 3p/Claude) from the local hub's
+    `RetrieveUserQuotaSummary`, enriched with account/tier/plan from `GetUserStatus`. Found by daemon file (port, CSRF
+    token); the newest file whose hub answers wins. No daemon file: no snapshots."""
     files = sorted(AGY_DAEMON.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if AGY_DAEMON.is_dir() else []
     error: Exception | None = None
     for f in files:
         d = json.loads(f.read_text(encoding="utf-8"))
         if not d.get("httpPort"):
             continue
+        base = f"http://127.0.0.1:{d['httpPort']}"
+        headers = {"X-Codeium-Csrf-Token": str(d.get("csrfToken") or ""), "Connect-Protocol-Version": "1"}
         try:
-            status = _post(f"http://127.0.0.1:{d['httpPort']}{AGY_STATUS}", {}, timeout,
-                           {"X-Codeium-Csrf-Token": str(d.get("csrfToken") or ""), "Connect-Protocol-Version": "1"})
+            summary = _post(f"{base}{AGY_QUOTA_SUMMARY}", {}, timeout, headers)
+            status = _post(f"{base}{AGY_STATUS}", {}, timeout, headers)
         except OSError as exc:  # .. a hub that exited left its file: the next one
             error = exc
             continue
         user = status.get("userStatus") or {}
         plan = user.get("planStatus") or {}
-        families: dict[str, dict[str, Any]] = {}
-        for cfg in (user.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []:
-            quota = cfg.get("quotaInfo") or {}
-            if not quota:
+        tier = user.get("userTier") or {}
+        raw_plan = {
+            "user_tier": tier.get("name"),
+            "plan_name": (plan.get("planInfo") or {}).get("planName"),
+            "available_prompt_credits": plan.get("availablePromptCredits"),
+            "available_flow_credits": plan.get("availableFlowCredits"),
+        }
+        body = summary.get("response") if isinstance(summary.get("response"), dict) else summary
+        groups = body.get("groups") or []
+        snaps: list[dict[str, Any]] = []
+        for grp in groups:
+            if not isinstance(grp, dict):
                 continue
-            label = str(cfg.get("label") or "")
-            rem = float(quota.get("remainingFraction") or 0.0)  # .. JSON of an exhausted quota omits the zero fraction
-            fam = families.setdefault(next((f for f in AGY_FAMILIES if f in label.lower()), "gemini"),
-                                      {"rem": rem, "resets": quota.get("resetTime"), "models": []})
-            if rem < fam["rem"]:
-                fam["rem"], fam["resets"] = rem, quota.get("resetTime")
-            fam["models"].append(label)
-        raw_plan = {"plan_name": (plan.get("planInfo") or {}).get("planName"),
-                    "available_prompt_credits": plan.get("availablePromptCredits"),
-                    "available_flow_credits": plan.get("availableFlowCredits")}
-        return [snapshot("google", "agy", family, _agy_window(v["resets"]), (1.0 - v["rem"]) * 100.0, v["resets"],
-                         host=host, account=user.get("email") or None,
-                         raw={**raw_plan, "remaining_fraction": v["rem"], "models": v["models"]})
-                for family, v in sorted(families.items())]
+            group_name = str(grp.get("displayName") or "")
+            for b in grp.get("buckets") or []:
+                if not isinstance(b, dict):
+                    continue
+                bucket_id = str(b.get("bucketId") or "")
+                family = _agy_bucket_family(bucket_id, group_name)
+                window_label = _agy_window_label(b.get("window"), bucket_id)
+                rem = float(b.get("remainingFraction") or 0.0)  # .. protobuf JSON omits a zero fraction
+                resets = b.get("resetTime") or None  # .. untouched 100% buckets (e.g. 3p-5h) omit resetTime
+                snaps.append(snapshot(
+                    "google", "agy", family, window_label, (1.0 - rem) * 100.0, resets,
+                    host=host, account=user.get("email") or None,
+                    raw={
+                        **raw_plan,
+                        "bucket_id": bucket_id,
+                        "group": group_name,
+                        "window": b.get("window"),
+                        "description": b.get("description"),
+                        "remaining_fraction": rem,
+                    },
+                ))
+        if not snaps:
+            raise ValueError("Antigravity RetrieveUserQuotaSummary returned no quota buckets")
+        return sorted(snaps, key=lambda s: (s["bucket"], s["window_label"]))
     if error:
         raise error
     return []
@@ -183,8 +225,8 @@ def _finish(path: Path, state: dict[str, Any], error: str | None) -> bool:
 
 def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, state_path: Any = None, timeout: float = 0.4,
                 min_interval_sec: float = 60) -> bool:
-    """The snapshots whose `(provider, bucket, host, account)` was not pushed in the last `min_interval_sec`, to the API;
-    True when sent. The attempt is stamped either way, so an unreachable API costs one timeout a minute."""
+    """The snapshots whose `(provider, bucket, window_label, host, account)` was not pushed in the last `min_interval_sec`,
+    to the API; True when sent. The attempt is stamped either way, so an unreachable API costs one timeout a minute."""
     if not snapshots:
         return False
     path = _state_path(state_path)
@@ -194,7 +236,7 @@ def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, sta
     for s in snapshots:
         s = {k: s.get(k) for k in FIELDS}
         s["host"] = s["host"] or _host()
-        key = f"{s['provider']}|{s['bucket']}|{s['host']}|{s['account'] or ''}"
+        key = f"{s['provider']}|{s['bucket']}|{s['window_label']}|{s['host']}|{s['account'] or ''}"
         if now - float(state.get(key) or 0) >= min_interval_sec:
             state[key] = now
             fresh.append(s)
@@ -206,6 +248,65 @@ def push_quotas(snapshots: list[dict[str, Any]], api_url: str | None = None, sta
     except Exception as exc:  # .. declared recovery: the status line and hooks go on; the error is kept and printed
         error = f"{type(exc).__name__}: {exc}"
     return _finish(path, state, error)
+
+
+def _claude_usage_fingerprint(data: dict[str, Any]) -> list[float | int | None] | None:
+    """Session API-activity counters from Claude Code stdin; None when stdin carries no cost/token fields."""
+    cost = data.get("cost") if isinstance(data.get("cost"), dict) else {}
+    ctx = data.get("context_window") if isinstance(data.get("context_window"), dict) else {}
+    vals = [cost.get("total_cost_usd"), cost.get("total_api_duration_ms"),
+            ctx.get("total_input_tokens"), ctx.get("total_output_tokens")]
+    return vals if any(v is not None for v in vals) else None
+
+
+def push_claude_rate_limits(data: dict[str, Any], api_url: str | None = None, state_path: Any = None,
+                            min_interval_sec: float = 60) -> bool:
+    """Push Claude Code `rate_limits` only when the session has active API usage/cost growth.
+
+    Idle terminals keep re-rendering stale cached `rate_limits` from hours earlier; skipping unchanged or zero-usage
+    sessions before `push_due` prevents stale percentages from poisoning `sessions.quotas` without blocking active
+    siblings on the same host."""
+    if not data.get("rate_limits"):
+        return False
+    sid = str(data.get("session_id") or "").strip()
+    fp = _claude_usage_fingerprint(data)
+    path = _state_path(state_path)
+    now = time.time()
+    if sid and fp is not None:
+        state = _load(path)
+        ukey = f"cc_usage|{sid}"
+        prev = state.get(ukey)
+        prev_fp = prev.get("fp") if isinstance(prev, dict) else None
+        if prev_fp == fp:
+            return False
+        if prev_fp is None:
+            zero_usage = all(v in (None, 0, 0.0) for v in fp)
+            stale_transcript = False
+            tpath = str(data.get("transcript_path") or "").strip()
+            if not zero_usage and tpath:
+                try:
+                    tp = Path(tpath)
+                    if tp.is_file() and now - tp.stat().st_mtime > FRESH_CC_SESSION_SECONDS:
+                        stale_transcript = True
+                except OSError:
+                    pass
+            if zero_usage or stale_transcript:
+                state = {k: v for k, v in state.items()
+                         if not (k.startswith("cc_usage|") and isinstance(v, dict)
+                                 and now - float(v.get("at") or 0) > CC_USAGE_RETENTION_SECONDS)}
+                state[ukey] = {"fp": fp, "at": now}
+                _save(path, state)
+                return False
+    pushed = push_due("anthropic", extract_claude_rate_limits, data, api_url=api_url, state_path=state_path,
+                      min_interval_sec=min_interval_sec)
+    if pushed and sid and fp is not None:
+        state = _load(path)
+        state = {k: v for k, v in state.items()
+                 if not (k.startswith("cc_usage|") and isinstance(v, dict)
+                         and now - float(v.get("at") or 0) > CC_USAGE_RETENTION_SECONDS)}
+        state[f"cc_usage|{sid}"] = {"fp": fp, "at": now}
+        _save(path, state)
+    return pushed
 
 
 def push_due(provider: str, extract: Callable[..., list[dict[str, Any]]], *args: Any, api_url: str | None = None,
@@ -261,15 +362,16 @@ def refresh_due(api_url: str | None = None) -> dict[str, Any]:
     path = _eta_path()
     cache = _load(path)
     now = time.time()
-    if now - float(cache.get("attempted_at") or 0) >= ETA_TTL:
+    if now - float(cache.get("attempted_at") or 0) >= ETA_TTL or "items" not in cache:
         cache["attempted_at"] = now
+        cache.setdefault("items", [])
         _save(path, cache)
         _spawn(["quotas", *(["--api", api_url] if api_url else [])])
     return cache
 
 
 def refresh(api_url: str | None = None) -> bool:
-    """Antigravity's quotas pushed when due, then the fleet's `providers` and `accounts` fetched into `quota_eta.json`."""
+    """Antigravity's quotas pushed when due, then the fleet's `items`, `providers` and `accounts` fetched into `quota_eta.json`."""
     push_due("google", discover_agy_quotas, api_url=api_url)
     path = _eta_path()
     cache = _load(path)
@@ -277,7 +379,8 @@ def refresh(api_url: str | None = None) -> bool:
     try:
         from statusline.ld_task import _api_get
         data = _api_get(f"{_api(api_url)}/sessions/manager/quotas?floor_pct={FLOOR_PCT}", timeout=10)
-        cache.update(fetched_at=time.time(), providers=data["providers"], accounts=data["accounts"])
+        items = [{k: it.get(k) for k in ETA_ITEM_FIELDS} for it in data.get("items") or [] if isinstance(it, dict)]
+        cache.update(fetched_at=time.time(), items=items, providers=data["providers"], accounts=data["accounts"])
     except Exception as exc:  # .. declared recovery: the error is kept beside the last answer, which ages out by itself
         error = f"{type(exc).__name__}: {exc}"
     return _finish(path, cache, error)
@@ -293,32 +396,115 @@ def main(argv: list[str]) -> None:
 
 def _local_account(provider: str) -> str:
     """The account of `provider` this host pushed last: the one signed in here."""
-    mine = [(float(ts), key.split("|", 3)[3]) for key, ts in _load(_state_path(None)).items()
-            if key.startswith(f"{provider}|") and key.split("|", 3)[2] == _host()]
+    host = _host()
+    mine: list[tuple[float, str]] = []
+    for key, ts in _load(_state_path(None)).items():
+        if not isinstance(ts, (int, float)):
+            continue
+        parts = key.split("|")
+        if len(parts) in (4, 5) and parts[0] == provider and parts[-2] == host:
+            mine.append((float(ts), parts[-1]))
     return max(mine)[1] if mine else ""
 
 
-def quota_eta(provider: str) -> dict[str, str]:
-    """`{text, urgency}` (`⏳ 1.8h→5% (5d)`; red, orange or dim) of the tightest quota of this host's own account, or of
-    the provider when no local account is known. `{}` without a fresh snapshot, and while nothing burns above the floor.
-    A quota whose window resets before it reaches the floor stays dim."""
+def _fmt_reset(seconds: float) -> str:
+    """Human-readable time until reset: `50m`, `3h20m`, `5d18h`."""
+    if seconds <= 0:
+        return "0m"
+    if seconds < 3600:
+        return f"{max(1, round(seconds / 60))}m"
+    if seconds < 86400:
+        h, m = divmod(int(seconds // 60), 60)
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    d, h = divmod(int(seconds // 3600), 24)
+    return f"{d}d{h}h" if h else f"{d}d"
+
+
+def _fmt_eta(seconds: float) -> str:
+    """Countdown duration until the 5% floor: `1.8h` under 24h, `1.8d` at 24h+."""
+    hours = seconds / 3600.0
+    if hours >= 24.0:
+        return f"{hours / 24.0:.1f}d"
+    return f"{hours:.1f}h"
+
+
+def quota_eta(provider: str) -> dict[str, Any]:
+    """`{text, urgency, window_label, hits_floor}` of the tightest quota of this host's own account (or the provider when
+    no local account is known). For `google`, considers `gemini` buckets only (`5h` and `7d`), never `claude` (`3p`).
+
+    Shows `⏳ <dur>→5% (<window>)` ONLY when the bucket is at <=5% or genuinely burning to 5% before reset (with elapsed
+    cache age subtracted). Otherwise shows clear remaining % and time until reset (e.g. `Gemini 81% 5d18h` or
+    `Gemini 5h 60% 2h15m`), never an impossible `Xh→5%` countdown."""
     cache = refresh_due()
-    account = _local_account(provider)
-    head = (cache.get("accounts") or {}).get(f"{provider}:{account}") if account else (cache.get("providers") or {}).get(provider)
-    if not head:
+    fetched_at = cache.get("fetched_at")
+    if not fetched_at:
         return {}
     now = time.time()
-    if head["stale_seconds"] + now - cache["fetched_at"] > FRESH_SECONDS:
+    elapsed = max(0.0, now - float(fetched_at))
+    account = _local_account(provider)
+    raw_items = cache.get("items") or []
+    evaluated: list[dict[str, Any]] = []
+    for it in raw_items:
+        if not isinstance(it, dict) or it.get("provider") != provider:
+            continue
+        if account and (it.get("account") or "") != account:
+            continue
+        if provider == "google" and it.get("bucket") != "gemini":
+            continue
+        rem = it.get("remaining_pct")
+        if rem is None:
+            continue
+        rem = float(rem)
+        age = float(it.get("stale_seconds") or 0.0) + elapsed
+        if age > FRESH_SECONDS:
+            continue
+        resets_at = it.get("resets_at")
+        reset_ts = datetime.fromisoformat(resets_at).timestamp() if resets_at else None
+        if reset_ts is not None and reset_ts <= now:
+            continue
+        time_left = (reset_ts - now) if reset_ts is not None else None
+        at_floor = rem <= FLOOR_PCT
+        hits_floor = False
+        eta_sec: float | None = None
+        if at_floor:
+            hits_floor = True
+            eta_sec = 0.0
+        elif it.get("floor_before_reset") is True and (it.get("burn_rate_pct_per_hr") or 0) > 0 and it.get("eta_floor_minutes") is not None:
+            adj = max(0.0, float(it["eta_floor_minutes"]) * 60.0 - age)
+            if time_left is None or adj < time_left:
+                hits_floor = True
+                eta_sec = adj
+        evaluated.append({
+            "window_label": str(it.get("window_label") or ""),
+            "rem": rem,
+            "time_left": time_left,
+            "at_floor": at_floor,
+            "hits_floor": hits_floor,
+            "eta_sec": eta_sec,
+        })
+    if not evaluated:
         return {}
-    if head["resets_at"] and datetime.fromisoformat(head["resets_at"]).timestamp() <= now:
-        return {}
-    if head["min_remaining_pct"] <= FLOOR_PCT:
-        hours, urgency = "0", "red"
-    elif head["burn_rate_pct_per_hr"] and head["eta_floor_minutes"] is not None:
-        eta = head["eta_floor_minutes"] / 60
-        hours = f"{eta:.1f}"
-        urgency = "dim" if eta > 8 or head.get("floor_before_reset") is False else "orange" if eta > 2 else "red"
+    chosen = min(
+        evaluated,
+        key=lambda c: (0, c["eta_sec"], c["rem"]) if c["hits_floor"] else (1, c["rem"], -(c["time_left"] or 0.0)),
+    )
+    window = chosen["window_label"]
+    if chosen["hits_floor"]:
+        eta_sec = float(chosen["eta_sec"] or 0.0)
+        dur = "0h" if (chosen["at_floor"] or eta_sec <= 0.0) else _fmt_eta(eta_sec)
+        eta_hours = eta_sec / 3600.0
+        urgency = "red" if (chosen["at_floor"] or eta_hours <= 2.0) else "orange" if eta_hours <= 8.0 else "dim"
+        text = f"⏳ {dur}→{FLOOR_PCT}% ({window})"
     else:
-        return {}
-    return {"text": f"⏳ {hours}h→{FLOOR_PCT}% ({head['window_label']})", "urgency": urgency}
+        rem_int = max(0, min(100, round(chosen["rem"])))
+        reset_part = f" {_fmt_reset(chosen['time_left'])}" if chosen["time_left"] is not None else ""
+        if provider == "google":
+            if window in ("7d", "5d") and chosen["time_left"] is not None and chosen["time_left"] >= 86400:
+                text = f"Gemini {rem_int}%{reset_part}"
+            else:
+                text = f"Gemini {window} {rem_int}%{reset_part}"
+        else:
+            text = f"{window} {rem_int}%{reset_part}"
+        urgency = "orange" if chosen["rem"] <= 20.0 else "dim"
+    return {"text": text, "urgency": urgency, "window_label": window, "hits_floor": chosen["hits_floor"]}
 # endregion

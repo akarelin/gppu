@@ -393,11 +393,19 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         },
     )
 
-    # 1. Persistent agent between tasks displays its identity and its queue (no LD unbound, no leaked delegated task).
+    # 1. Persistent agent without a bound task displays its identity (and conv title if present), never idle/queued/unbound.
     idle_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-idle", "terminal_width": 140})).splitlines()[1]
-    assert idle_row2 == "🤖 coordinator | ○ idle (1 queued)"
-    assert "worker-dev" not in idle_row2
-    assert "LD unbound" not in idle_row2
+    assert idle_row2 == "🤖 coordinator"
+    assert "idle" not in idle_row2 and "queued" not in idle_row2
+    assert "worker-dev" not in idle_row2 and "LD unbound" not in idle_row2
+
+    titled_row2 = _plain(agy.format_agy_line({
+        "session_id": "s-agent-idle",
+        "conversation_title": "Triage weekly quota bugs",
+        "terminal_width": 140,
+    })).splitlines()[1]
+    assert titled_row2 == "🤖 coordinator | 💬 Triage weekly quota bugs"
+    assert "idle" not in titled_row2 and "queued" not in titled_row2 and "unbound" not in titled_row2
 
     # 2. Persistent agent on its own task displays 🤖 planner-pm once without duplicating assignee.
     own_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-own", "terminal_width": 160})).splitlines()[1]
@@ -438,5 +446,6 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         codex.render_codex({"thread": {"id": "s-agent-idle", "model": {"display_name": "gpt-test"}}}),
         ensure_ascii=False,
     )
-    assert "🤖 coordinator" in cx_idle and "○ idle (1 queued)" in cx_idle
+    assert "🤖 coordinator" in cx_idle
+    assert "idle" not in cx_idle and "queued" not in cx_idle
     assert "Delegated" not in cx_idle

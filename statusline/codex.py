@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any
 
-from statusline.ld_task import AGENT_IDLE, ld_task_stats
+from statusline.ld_task import ld_task_stats
 from statusline.quota_push import quota_eta
 from statusline.templates import DEFAULT_KIND_ICON
 
@@ -93,10 +93,6 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
         children.append(
             {"type": "text", "props": {"color": "magenta", "weight": "bold"}, "children": [f"🤖 {agent_slug}"]}
         )
-        if not ld.get("epic"):
-            children.append(
-                {"type": "text", "props": {"color": "status-metadata"}, "children": [ld.get("agent_state") or AGENT_IDLE]}
-            )
     if ld and ld.get("epic"):
         icon = ld.get("kind_icon") or DEFAULT_KIND_ICON
         ld_children: list[Any] = [
@@ -135,8 +131,9 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
         children.append({"type": "text", "props": {"color": limit_color}, "children": [limit_text]})
 
     if quota := quota_eta("openai"):
-        eta_color = {"red": "red", "orange": "yellow", "dim": "status-metadata"}[quota["urgency"]]
-        children.append({"type": "text", "props": {"color": eta_color}, "children": [quota["text"]]})
+        if quota.get("hits_floor") or not (limit_text and quota.get("window_label") == "7d"):
+            eta_color = {"red": "red", "orange": "yellow", "dim": "status-metadata"}[quota["urgency"]]
+            children.append({"type": "text", "props": {"color": eta_color}, "children": [quota["text"]]})
 
     hostname = socket.gethostname()
     if hostname:

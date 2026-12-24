@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -19,15 +20,17 @@ from statusline import agy, codex, hook, ld_task, quota_push, status_line
 
 @pytest.fixture
 def api():
-    """A local stand-in answering every POST with `answer` (an object, or `(status, object)`), recording the calls."""
+    """A local stand-in answering every POST with `answer` (an object, `(status, object)`, or callable `(path, body)`)."""
     calls: list[tuple[str, dict, dict]] = []
     state = SimpleNamespace(answer={"ok": True})
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            calls.append((self.path, json.loads(raw) if raw.strip() else {}, dict(self.headers)))
-            status, obj = state.answer if isinstance(state.answer, tuple) else (200, state.answer)
+            body = json.loads(raw) if raw.strip() else {}
+            calls.append((self.path, body, dict(self.headers)))
+            ans = state.answer(self.path, body) if callable(state.answer) else state.answer
+            status, obj = ans if isinstance(ans, tuple) else (200, ans)
             data = json.dumps(obj).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
@@ -88,51 +91,125 @@ def _in(**delta) -> str:
     return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def test_agy_quotas_group_models_by_family_from_the_live_hub(tmp_path, monkeypatch, api):
-    gemini_reset, orchestrator_reset, claude_reset = _in(days=5, minutes=2), _in(days=5), _in(hours=3)
-    api.state.answer = {"userStatus": {
+def test_agy_quotas_read_retrieve_user_quota_summary_for_all_windows(tmp_path, api):
+    gem_wk, gem_5h, cl_wk = _in(days=5, hours=18), _in(minutes=50), _in(days=1, hours=20)
+    summary_payload = {"response": {"groups": [
+        {"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.813, "resetTime": gem_wk,
+             "description": "5 days, 18 hours"},
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.822, "resetTime": gem_5h},
+        ]},
+        {"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.245, "resetTime": cl_wk},
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1},  # .. untouched 100% bucket omits resetTime
+        ]},
+    ]}}
+    status_payload = {"userStatus": {
         "email": "someone@example.invalid",
-        "planStatus": {"planInfo": {"planName": "Ultra"}, "availablePromptCredits": 500},
-        "cascadeModelConfigData": {"clientModelConfigs": [
-            {"label": "Gemini Neon (High)", "quotaInfo": {"remainingFraction": 0.4, "resetTime": gemini_reset}},
-            {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": orchestrator_reset}},
-            {"label": "Claude Opus 5.5 (High)", "quotaInfo": {"resetTime": claude_reset}},
-            {"label": "No quota model"},
-        ]}}}
+        "userTier": {"name": "Google AI Ultra"},
+        "planStatus": {"planInfo": {"planName": "Pro"}, "availablePromptCredits": 500, "availableFlowCredits": 100},
+    }}
+    api.state.answer = lambda path, _body: summary_payload if path == quota_push.AGY_QUOTA_SUMMARY else status_payload
     daemon = tmp_path / "agy-daemon"
     daemon.mkdir()
     (daemon / "ls_dead.json").write_text(json.dumps({"httpPort": 1, "csrfToken": "old"}))
     time.sleep(0.01)
     (daemon / "ls_live.json").write_text(json.dumps({"httpPort": api.port, "csrfToken": "tok"}))
     snaps = quota_push.discover_agy_quotas(timeout=2)
-    assert [(s["bucket"], round(s["used_pct"], 2), s["resets_at"], s["window_label"], s["account"]) for s in snaps] == [
-        ("claude", 100.0, claude_reset, "5h", "someone@example.invalid"),
-        ("gemini", 75.0, orchestrator_reset, "5d", "someone@example.invalid")]
-    assert snaps[1]["raw_json"]["plan_name"] == "Ultra" and snaps[1]["raw_json"]["models"] == ["Gemini Neon (High)", "Orchestrator (Neon)"]
-    path, body, headers = api.calls[0]
-    assert path == quota_push.AGY_STATUS and body == {} and headers["X-Codeium-Csrf-Token"] == "tok"
+    assert [(s["bucket"], s["window_label"], round(s["remaining_pct"], 1), s["resets_at"], s["account"]) for s in snaps] == [
+        ("claude", "5h", 100.0, None, "someone@example.invalid"),
+        ("claude", "7d", 24.5, cl_wk, "someone@example.invalid"),
+        ("gemini", "5h", 82.2, gem_5h, "someone@example.invalid"),
+        ("gemini", "7d", 81.3, gem_wk, "someone@example.invalid"),
+    ]
+    assert snaps[3]["raw_json"]["user_tier"] == "Google AI Ultra"
+    assert snaps[3]["raw_json"]["plan_name"] == "Pro"
+    assert snaps[3]["raw_json"]["bucket_id"] == "gemini-weekly"
+    assert [p for p, _, _ in api.calls] == [quota_push.AGY_QUOTA_SUMMARY, quota_push.AGY_STATUS]
+    assert all(b == {} and h["X-Codeium-Csrf-Token"] == "tok" and h["Connect-Protocol-Version"] == "1" for _, b, h in api.calls)
     (daemon / "ls_live.json").unlink()
     with pytest.raises(OSError):
         quota_push.discover_agy_quotas(timeout=0.3)  # .. only a dead hub's file left: the failure, not an empty answer
 
 
-def test_agy_window_is_5d_beyond_a_day_to_reset_else_5h_and_needs_a_reset_time(tmp_path, api):
-    assert quota_push._agy_window(_in(hours=24, minutes=1)) == "5d"
-    assert quota_push._agy_window(_in(hours=23, minutes=59)) == "5h"
-    assert quota_push._agy_window(_in(minutes=-5)) == "5h"
-    assert quota_push._agy_window((datetime.now(timezone.utc) + timedelta(days=2)).replace(tzinfo=None).isoformat()) == "5d"
-    for missing in (None, ""):
-        with pytest.raises(ValueError, match="without resetTime"):
-            quota_push._agy_window(missing)
-    with pytest.raises(ValueError):
-        quota_push._agy_window("next week")
-    api.state.answer = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-        {"label": "Gemini Neon (High)", "quotaInfo": {"remainingFraction": 0.5}}]}}}
+def test_agy_explicit_window_never_guesses_from_reset_time_and_rejects_missing_window(tmp_path, api):
+    # .. weekly bucket resetting in 4 hours STILL keeps window_label='7d', and omitted remainingFraction is 0% left
+    soon = _in(hours=4)
+    summary_payload = {"response": {"groups": [
+        {"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "resetTime": soon},
+        ]},
+    ]}}
+    api.state.answer = lambda path, _b: summary_payload if path == quota_push.AGY_QUOTA_SUMMARY else {"userStatus": {}}
     daemon = tmp_path / "agy-daemon"
     daemon.mkdir()
     (daemon / "ls.json").write_text(json.dumps({"httpPort": api.port, "csrfToken": "tok"}))
-    with pytest.raises(ValueError, match="without resetTime"):
-        quota_push.discover_agy_quotas(timeout=2)  # .. no guessed window label
+    snaps = quota_push.discover_agy_quotas(timeout=2)
+    assert [(s["bucket"], s["window_label"], s["used_pct"], s["remaining_pct"]) for s in snaps] == [("gemini", "7d", 100.0, 0.0)]
+
+    # .. missing window field raises ValueError instead of guessing
+    bad = {"response": {"groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0.5}]}]}}
+    api.state.answer = lambda path, _b: bad if path == quota_push.AGY_QUOTA_SUMMARY else {"userStatus": {}}
+    with pytest.raises(ValueError, match="without window"):
+        quota_push.discover_agy_quotas(timeout=2)
+
+    # .. empty summary raises ValueError instead of silently succeeding
+    api.state.answer = lambda path, _b: {"response": {"groups": []}} if path == quota_push.AGY_QUOTA_SUMMARY else {"userStatus": {}}
+    with pytest.raises(ValueError, match="no quota buckets"):
+        quota_push.discover_agy_quotas(timeout=2)
+
+
+def test_push_quotas_sends_both_5h_and_7d_for_same_bucket_without_self_gating(api):
+    snaps = [
+        quota_push.snapshot("google", "agy", "gemini", "7d", 18.7, _in(days=5), host="box", account="a@example.invalid"),
+        quota_push.snapshot("google", "agy", "gemini", "5h", 17.8, _in(minutes=50), host="box", account="a@example.invalid"),
+        quota_push.snapshot("google", "agy", "claude", "7d", 75.5, _in(days=1), host="box", account="a@example.invalid"),
+        quota_push.snapshot("google", "agy", "claude", "5h", 0.0, None, host="box", account="a@example.invalid"),
+    ]
+    assert quota_push.push_quotas(snaps, api_url=api.url) is True
+    assert [(s["bucket"], s["window_label"]) for s in _quota_posts(api)] == [
+        ("gemini", "7d"), ("gemini", "5h"), ("claude", "7d"), ("claude", "5h"),
+    ]
+    assert quota_push.push_quotas(snaps, api_url=api.url) is False
+
+
+def test_idle_claude_terminals_do_not_push_stale_rate_limits_or_block_active_siblings(tmp_path, api):
+    idle_log = tmp_path / "idle.jsonl"
+    idle_log.write_text("{}\n")
+    old_mtime = time.time() - 600
+    os.utime(idle_log, (old_mtime, old_mtime))
+
+    # .. 1. Unseen terminal with old transcript mtime (>120s) is idle: skipped without stamping host probe gate
+    idle_stale = {"session_id": "cc-old-idle", "transcript_path": str(idle_log),
+                  "cost": {"total_cost_usd": 1.29, "total_api_duration_ms": 5000},
+                  "rate_limits": {"seven_day": {"used_percentage": 1.0}}}
+    assert quota_push.push_claude_rate_limits(idle_stale, api_url=api.url) is False
+    assert _quota_posts(api) == []
+
+    # .. 2. Zero-usage newly opened terminal: skipped without blocking active siblings
+    zero_cc = {"session_id": "cc-zero", "cost": {"total_cost_usd": 0, "total_api_duration_ms": 0},
+               "rate_limits": {"seven_day": {"used_percentage": 3.0}}}
+    assert quota_push.push_claude_rate_limits(zero_cc, api_url=api.url) is False
+    assert _quota_posts(api) == []
+
+    # .. 3. Active sibling pushes immediately because idle terminals never touched the host probe timer
+    active_log = tmp_path / "active.jsonl"
+    active_log.write_text("{}\n")
+    active = {"session_id": "cc-active", "transcript_path": str(active_log),
+              "cost": {"total_cost_usd": 10.5, "total_api_duration_ms": 12000},
+              "rate_limits": {"five_hour": {"used_percentage": 42.0}, "seven_day": {"used_percentage": 49.0}}}
+    assert quota_push.push_claude_rate_limits(active, api_url=api.url, min_interval_sec=0) is True
+    assert [(s["bucket"], s["used_pct"]) for s in _quota_posts(api)] == [("five_hour", 42.0), ("seven_day", 49.0)]
+
+    # .. 4. Same active session redrawing while idle (unchanged cost/usage): skipped even with min_interval_sec=0
+    assert quota_push.push_claude_rate_limits(active, api_url=api.url, min_interval_sec=0) is False
+    assert len(_quota_posts(api)) == 2
+
+    # .. 5. Next real API turn increments cost -> pushes again
+    next_turn = {**active, "cost": {"total_cost_usd": 12.0, "total_api_duration_ms": 15000},
+                 "rate_limits": {"five_hour": {"used_percentage": 48.0}, "seven_day": {"used_percentage": 50.0}}}
+    assert quota_push.push_claude_rate_limits(next_turn, api_url=api.url, min_interval_sec=0) is True
+    assert len(_quota_posts(api)) == 4
 # endregion
 
 
@@ -199,47 +276,103 @@ def test_status_line_and_codex_push_their_rate_limits(tmp_path, monkeypatch, cap
 
 
 # region - hours to the floor
-def _head(remaining=60.0, burn=20.0, eta=108.0, window="5d", stale=30.0, **more):
-    return {"min_remaining_pct": remaining, "burn_rate_pct_per_hr": burn, "eta_floor_minutes": eta, "window_label": window,
-            "stale_seconds": stale, "resets_at": _in(days=3), "floor_before_reset": True, **more}
+def _item(provider="openai", bucket="primary_limit", remaining=60.0, burn=20.0, eta=108.0, window="7d", stale=0.0,
+          resets_in=None, account=None, floor_before_reset=True, **more):
+    resets = _in(**resets_in) if isinstance(resets_in, dict) else (_in(days=3) if resets_in is None else resets_in)
+    return {"provider": provider, "bucket": bucket, "remaining_pct": remaining, "burn_rate_pct_per_hr": burn,
+            "eta_floor_minutes": eta, "window_label": window, "stale_seconds": stale, "resets_at": resets,
+            "account": account, "floor_before_reset": floor_before_reset, **more}
 
 
-def _cache_eta(tmp_path, fetched=0.0, **cache):
+def _cache_eta(tmp_path, fetched=0.0, items=None, **cache):
     now = time.time()
     (tmp_path / "cache").mkdir(exist_ok=True)
-    (tmp_path / "cache" / "quota_eta.json").write_text(json.dumps({"attempted_at": now, "fetched_at": now - fetched, **cache}))
+    payload = {"attempted_at": now, "fetched_at": now - fetched, "items": items or [], **cache}
+    (tmp_path / "cache" / "quota_eta.json").write_text(json.dumps(payload))
 
 
-@pytest.mark.parametrize("head, expected", [
-    (_head(), ("⏳ 1.8h→5% (5d)", "red")),
-    (_head(eta=480.0), ("⏳ 8.0h→5% (5d)", "orange")),
-    (_head(eta=1002.0, window="5h"), ("⏳ 16.7h→5% (5h)", "dim")),
-    (_head(floor_before_reset=False), ("⏳ 1.8h→5% (5d)", "dim")),  # .. the window resets first
-    (_head(remaining=5.0, burn=0.0, eta=0.0), ("⏳ 0h→5% (5d)", "red")),
-    (_head(burn=0.0, eta=None), None),
-    (_head(burn=None, eta=None), None),
-    (_head(stale=1900.0), None),
-    (_head(resets_at="2020-01-01T00:00:00+00:00"), None),
-    (None, None),
+@pytest.mark.parametrize("provider, item, expected", [
+    # .. burning toward 5% before reset: countdown with red / orange / dim urgency and d/h units
+    ("openai", _item(eta=108.0, window="7d"), ("⏳ 1.8h→5% (7d)", "red", True)),
+    ("openai", _item(eta=480.0, window="7d"), ("⏳ 8.0h→5% (7d)", "orange", True)),
+    ("google", _item(provider="google", bucket="gemini", eta=2592.0, window="7d", resets_in={"days": 5, "hours": 18}),
+     ("⏳ 1.8d→5% (7d)", "dim", True)),
+    ("openai", _item(remaining=5.0, burn=0.0, eta=0.0, window="7d"), ("⏳ 0h→5% (7d)", "red", True)),
+    # .. floor_before_reset=False: NEVER shows impossible Xh→5% countdown; shows remaining % and time until reset
+    ("google", _item(provider="google", bucket="gemini", remaining=81.3, burn=8.5, eta=684.0, window="7d",
+                     resets_in={"days": 5, "hours": 18, "minutes": 5}, floor_before_reset=False),
+     ("Gemini 81% 5d18h", "dim", False)),
+    ("google", _item(provider="google", bucket="gemini", remaining=82.2, burn=8.5, eta=684.0, window="5h",
+                     resets_in={"minutes": 50}, floor_before_reset=False),
+     ("Gemini 5h 82% 50m", "dim", False)),
+    # .. even if stale API flag said floor_before_reset=True, eta >= time_until_reset NEVER shows Xh→5%
+    ("google", _item(provider="google", bucket="gemini", remaining=82.0, burn=8.5, eta=684.0, window="5h",
+                     resets_in={"minutes": 50}, floor_before_reset=True),
+     ("Gemini 5h 82% 50m", "dim", False)),
+    # .. low remaining (<=20%) without active burn highlights orange, still no fake countdown arrow
+    ("google", _item(provider="google", bucket="gemini", remaining=18.0, burn=0.0, eta=None, window="7d",
+                     resets_in={"hours": 14, "minutes": 5}, floor_before_reset=None),
+     ("Gemini 7d 18% 14h04m", "orange", False)),
+    # .. untouched 100% bucket with no resets_at
+    ("google", _item(provider="google", bucket="gemini", remaining=100.0, burn=None, eta=None, window="5h",
+                     resets_in="", floor_before_reset=None),
+     ("Gemini 5h 100%", "dim", False)),
+    # .. stale or already-reset items return empty
+    ("openai", _item(stale=1900.0), None),
+    ("openai", _item(resets_in="2020-01-01T00:00:00+00:00"), None),
+    ("openai", None, None),
 ])
-def test_quota_eta_text_and_urgency(tmp_path, head, expected):
-    _cache_eta(tmp_path, providers={"openai": head} if head else {}, accounts={})
-    assert quota_push.quota_eta("openai") == (dict(zip(("text", "urgency"), expected)) if expected else {})
+def test_quota_eta_text_and_urgency(tmp_path, provider, item, expected):
+    _cache_eta(tmp_path, items=[item] if item else [])
+    res = quota_push.quota_eta(provider)
+    if expected is None:
+        assert res == {}
+    else:
+        text, urgency, hits_floor = expected
+        assert (res["text"], res["urgency"], res["hits_floor"]) == (text, urgency, hits_floor)
+        if not hits_floor:
+            assert "→5%" not in res["text"] and "⏳" not in res["text"]
+
+
+def test_quota_eta_subtracts_elapsed_cache_age_and_ignores_claude_for_google(tmp_path, monkeypatch):
+    monkeypatch.setattr(quota_push, "_host", lambda: "box")
+    # .. 3p-weekly (claude) at 24.5% left MUST NOT affect google statusline; tightest gemini bucket wins
+    items = [
+        _item(provider="google", bucket="claude", window="7d", remaining=24.5, burn=10.0, eta=117.0,
+              account="user@example.invalid", resets_in={"days": 1, "hours": 20}, floor_before_reset=True),
+        _item(provider="google", bucket="gemini", window="7d", remaining=81.3, burn=0.5, eta=None,
+              account="user@example.invalid", resets_in={"days": 5, "hours": 18, "minutes": 5}, floor_before_reset=False),
+        _item(provider="google", bucket="gemini", window="5h", remaining=82.2, burn=8.5, eta=684.0,
+              account="user@example.invalid", resets_in={"minutes": 50}, floor_before_reset=False),
+    ]
+    _cache_eta(tmp_path, items=items)
+    res = quota_push.quota_eta("google")
+    assert res["text"] == "Gemini 81% 5d18h" and res["hits_floor"] is False
+
+    # .. elapsed cache age (fetched=600s + stale=300s = 15m) is subtracted from eta_floor_minutes (135m -> 120m = 2.0h)
+    burning = _item(provider="google", bucket="gemini", window="7d", remaining=40.0, burn=15.0, eta=135.0,
+                    stale=300.0, account="user@example.invalid", resets_in={"days": 4}, floor_before_reset=True)
+    _cache_eta(tmp_path, fetched=600.0, items=[burning])
+    res2 = quota_push.quota_eta("google")
+    assert res2["text"] == "⏳ 2.0h→5% (7d)" and res2["urgency"] == "red" and res2["hits_floor"] is True
 
 
 def test_quota_eta_is_of_the_account_signed_in_here(tmp_path, monkeypatch):
     monkeypatch.setattr(quota_push, "_host", lambda: "box")
-    other, mine = _head(remaining=3.0, eta=0.0), _head(eta=600.0)
-    _cache_eta(tmp_path, providers={"google": other},
-               accounts={"google:retired@example.invalid": other, "google:user@example.invalid": mine})
-    assert quota_push.quota_eta("google")["text"] == "⏳ 0h→5% (5d)"  # .. no local account known
-    state = {"probe|google|box": 9e9, "last_error": None, "google|gemini|box|retired@example.invalid": 100.0,
-             "google|gemini|box|user@example.invalid": 200.0, "google|gemini|elsewhere|third@example.invalid": 300.0}
+    other = _item(provider="google", bucket="gemini", remaining=3.0, eta=0.0, account="retired@example.invalid")
+    mine = _item(provider="google", bucket="gemini", eta=600.0, account="user@example.invalid")
+    _cache_eta(tmp_path, items=[other, mine])
+    assert quota_push.quota_eta("google")["text"] == "⏳ 0h→5% (7d)"  # .. no local account known
+    state = {"probe|google|box": 9e9, "last_error": None,
+             "google|gemini|box|retired@example.invalid": 100.0,  # .. legacy 4-part key still parsed
+             "google|gemini|7d|box|user@example.invalid": 200.0,  # .. new 5-part key wins
+             "google|gemini|7d|elsewhere|third@example.invalid": 300.0}
     (tmp_path / "cache" / "quota_push.json").write_text(json.dumps(state))
-    assert quota_push.quota_eta("google") == {"text": "⏳ 10.0h→5% (5d)", "urgency": "dim"}
-    _cache_eta(tmp_path, providers={"google": other}, accounts={"google:retired@example.invalid": other})
+    assert quota_push.quota_eta("google")["text"] == "⏳ 10.0h→5% (7d)"
+    assert quota_push.quota_eta("google")["urgency"] == "dim"
+    _cache_eta(tmp_path, items=[other])
     assert quota_push.quota_eta("google") == {}  # .. never another account's number
-    _cache_eta(tmp_path, fetched=1800, providers={}, accounts={"google:user@example.invalid": mine})
+    _cache_eta(tmp_path, fetched=1801, items=[mine])
     assert quota_push.quota_eta("google") == {}  # .. a refresh that keeps failing lets the number age out
 
 
@@ -250,10 +383,11 @@ def test_a_render_starts_one_background_refresh_a_minute_and_reads_what_it_wrote
 
     probes = []
     monkeypatch.setattr(quota_push, "push_due", lambda *a, **k: probes.append(a[0]))
-    answer = {"providers": {"google": _head()}, "accounts": {}}
+    gem = _item(provider="google", bucket="gemini", eta=108.0, window="7d")
+    answer = {"items": [gem], "providers": {"google": gem}, "accounts": {}}
     monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout: answer if url.endswith("/quotas?floor_pct=5") else pytest.fail(url))
     quota_push.main(["--api", "http://api.example.invalid"])
-    assert probes == ["google"] and quota_push.quota_eta("google")["text"] == "⏳ 1.8h→5% (5d)"
+    assert probes == ["google"] and quota_push.quota_eta("google")["text"] == "⏳ 1.8h→5% (7d)"
 
     def down(url, timeout):
         raise OSError("down")
@@ -262,25 +396,53 @@ def test_a_render_starts_one_background_refresh_a_minute_and_reads_what_it_wrote
     with pytest.raises(SystemExit):
         quota_push.main(["--api", "http://api.example.invalid"])
     state = json.loads((tmp_path / "cache" / "quota_eta.json").read_text())
-    assert "down" in state["last_error"]["error"] and state["providers"] and "down" in capsys.readouterr().err
+    assert "down" in state["last_error"]["error"] and state["items"] and "down" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("width", [100, 140])
 def test_quota_eta_shows_in_all_three_status_lines(tmp_path, monkeypatch, capsys, width):
     monkeypatch.setenv("OPENVIKING_HOME", str(tmp_path / "ov"))
-    _cache_eta(tmp_path, accounts={}, providers={p: _head() for p in ("google", "anthropic", "openai")})
+    items = [
+        _item(provider="google", bucket="gemini", eta=108.0, window="7d"),
+        _item(provider="anthropic", bucket="seven_day", eta=108.0, window="7d"),
+        _item(provider="openai", bucket="secondary_limit", eta=108.0, window="7d"),
+    ]
+    _cache_eta(tmp_path, items=items)
     monkeypatch.setattr(agy, "_get_git", lambda _cwd: {"branch": "a-rather-long-branch-name", "remote": "example/repository", "dirty": True})
     monkeypatch.setattr(agy, "_get_ov", lambda _sid: {"health": "ok", "latency_ms": 5})
     row1 = agy.format_agy_line({"session_id": "s", "terminal_width": width, "cwd": "/work/some/deep/folder/project",
                                 "context_window": {"total_input_tokens": 90000, "total_output_tokens": 9000}}).splitlines()[0]
-    assert "\x1b[38;5;196;1m⏳ 1.8h→5% (5d)" in row1 and agy._visible_len(row1) <= width
+    assert "\x1b[38;5;196;1m⏳ 1.8h→5% (7d)" in row1 and agy._visible_len(row1) <= width
     tree = codex.render_codex({"thread": {"id": "cx"}})
-    assert {"type": "text", "props": {"color": "red"}, "children": ["⏳ 1.8h→5% (5d)"]} in tree["children"]
+    assert {"type": "text", "props": {"color": "red"}, "children": ["⏳ 1.8h→5% (7d)"]} in tree["children"]
     monkeypatch.setattr(status_line, "StatusLine", lambda: None)
     monkeypatch.setattr(status_line.sys, "stdin", io.StringIO(json.dumps({"session_id": "cc", "model": {"display_name": "Opus"},
                                                                           "workspace": {"current_dir": str(tmp_path)}})))
     status_line.main([])
-    assert "⏳ 1.8h→5% (5d)" in capsys.readouterr().out.splitlines()[0]
+    assert "⏳ 1.8h→5% (7d)" in capsys.readouterr().out.splitlines()[0]
+
+
+def test_cc_and_codex_do_not_duplicate_safe_7d_when_weekly_widget_already_rendered(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OPENVIKING_HOME", str(tmp_path / "ov"))
+    items = [
+        _item(provider="anthropic", bucket="seven_day", remaining=51.0, burn=0.0, eta=None, window="7d",
+              resets_in={"days": 5}, floor_before_reset=False),
+        _item(provider="openai", bucket="secondary_limit", remaining=80.0, burn=0.0, eta=None, window="7d",
+              resets_in={"days": 3}, floor_before_reset=False),
+    ]
+    _cache_eta(tmp_path, items=items)
+    monkeypatch.setattr(status_line, "StatusLine", lambda: None)
+    payload = {"session_id": "cc", "model": {"display_name": "Opus"}, "workspace": {"current_dir": str(tmp_path)},
+               "rate_limits": {"seven_day": {"used_percentage": 49, "resets_at": time.time() + 5 * 86400}}}
+    monkeypatch.setattr(status_line.sys, "stdin", io.StringIO(json.dumps(payload)))
+    status_line.main([])
+    cc_line1 = capsys.readouterr().out.splitlines()[0]
+    assert "📅 51%" in cc_line1 and "7d 51%" not in cc_line1
+
+    cx_tree = codex.render_codex({"thread": {"id": "cx"}, "account": {"rate_limits": [
+        {"limit_id": "codex", "secondary_limit": {"used_percent": 20, "resets_at": time.time() + 3 * 86400}}]}})
+    cx_text = json.dumps(cx_tree, ensure_ascii=False)
+    assert "📅 80%" in cx_text and "7d 80%" not in cx_text
 # endregion
 
 

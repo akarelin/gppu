@@ -378,6 +378,24 @@ def ensure_session(api: str, ref: str, *, harness: str | None = None, cwd: str |
 
 
 # region - who is acting
+def detect_session() -> str | None:
+    """The running harness's exact session/conversation UID from its process environment, only when exactly one harness
+    environment is active; never guessed from shared disk state or inherited across nested harnesses."""
+    env = os.environ
+    present: list[str | None] = []
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT") or env.get("CLAUDE_SESSION_ID"):
+        present.append(str(env.get("CLAUDE_SESSION_ID") or "").strip() or None)
+    if env.get("CODEX_THREAD_ID") or env.get("CODEX_SANDBOX"):
+        present.append(str(env.get("CODEX_THREAD_ID") or "").strip() or None)
+    if any(k.startswith(("ANTIGRAVITY_", "AGY_")) for k in env):
+        present.append(str(env.get("ANTIGRAVITY_CONVERSATION_ID") or env.get("AGY_CONVERSATION_ID") or "").strip() or None)
+    if env.get("OPENCLAW_SESSION_ID"):
+        present.append(str(env.get("OPENCLAW_SESSION_ID") or "").strip() or None)
+    if env.get("HERMES_SESSION_ID"):
+        present.append(str(env.get("HERMES_SESSION_ID") or "").strip() or None)
+    return present[0] if len(present) == 1 else None
+
+
 def detect_who() -> str:
     env = os.environ
     if str(env.get("LD_AGENT_WHO") or "").strip():
@@ -547,9 +565,20 @@ def cmd_create(args: argparse.Namespace) -> None:
     validate_kind(args)
     sid = suid = sharn = None
     agent = None
-    if args.session:
-        sid, suid, sharn = ensure_session(args.api, args.session, harness=args.harness, who=args.who)
+    session_ref = args.session
+    auto_linked = False
+    if not session_ref and str(args.state or "active").lower() in ("active", "in_progress"):
+        session_ref = detect_session()
+        auto_linked = bool(session_ref)
+    if session_ref:
+        sid, suid, sharn = ensure_session(args.api, session_ref, harness=args.harness, who=args.who)
         agent = find_agent(agents(args.api), suid, sid)
+        if auto_linked and args.assignee and not is_generic(args.assignee):
+            slug = str((agent or {}).get("slug") or "").strip().lower()
+            if not slug or args.assignee.strip().lower() != slug:
+                # .. creating an active task assigned to someone else: never hijack this session's current work
+                sid = suid = sharn = None
+                agent = None
     res = api_call(args.api, "POST", "/pm/work", create_payload(args, sid, agent))
     if suid and sid:
         node = res.get("work") if isinstance(res.get("work"), dict) else res

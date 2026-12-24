@@ -232,8 +232,8 @@ def test_explicit_current_work_is_shown_and_none_stays_none(tmp_path, monkeypatc
         },
     })
 
-    assert ld_task.ld_task_stats("s-agent-idle", hydrate=True) == {"agent_slug": "coordinator", "agent_state": "1 active"}
-    assert ld_task.ld_task_stats("s-agent-idle", hydrate=False) == {"agent_slug": "coordinator", "agent_state": "1 active"}
+    assert ld_task.ld_task_stats("s-agent-idle", hydrate=True) == {"agent_slug": "coordinator"}
+    assert ld_task.ld_task_stats("s-agent-idle", hydrate=False) == {"agent_slug": "coordinator"}
 
     explicit = ld_task.ld_task_stats("s-agent-explicit", hydrate=True)
     assert explicit["agent_slug"] == "planner-pm"
@@ -247,8 +247,7 @@ def test_explicit_current_work_is_shown_and_none_stays_none(tmp_path, monkeypatc
     assert explicit_compact["epic"] == "Platform"
     assert explicit_compact["assignee"] == "worker-dev"
     assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": explicit_compact})).startswith("🤖 planner-pm 🧹 Platform → worker-dev")
-    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": {"agent_slug": "coordinator"}})) == "🤖 coordinator | ○ idle"
-    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": {"agent_slug": "coordinator", "agent_state": "2 active"}})) == "🤖 coordinator | 2 active"
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": {"agent_slug": "coordinator"}})) == "🤖 coordinator"
 
     assert ld_task.ld_task_stats("s-closed-pin", hydrate=True) == {}
     assert ld_task.ld_task_stats("s-no-current", hydrate=True) == {}
@@ -420,7 +419,7 @@ def test_api_cold_cache_reads_explicit_current_work_or_fails_open(tmp_path, monk
     assert ld_task.ld_task_stats("s-remote") == {}
 
 
-@pytest.mark.parametrize("agent, expected", [("", {}), ("coordinator", {"agent_slug": "coordinator", "agent_state": "○ idle (1 queued)"})])
+@pytest.mark.parametrize("agent, expected", [("", {}), ("coordinator", {"agent_slug": "coordinator"})])
 @pytest.mark.parametrize("hydrate", [True, False])
 def test_api_without_current_work_shows_no_linked_task(tmp_path, monkeypatch, agent, expected, hydrate):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
@@ -430,9 +429,6 @@ def test_api_without_current_work_shows_no_linked_task(tmp_path, monkeypatch, ag
 
     def fake_get(url, timeout=0.6):
         calls.append(url)
-        if "/pm/work?" in url:
-            return {"items": [{"id": "w1", "type": "task", "work_state": "planned"}, {"id": "w2", "type": "task", "work_state": "completed"},
-                              {"id": "p1", "type": "project", "work_state": "active"}]}
         return {
             "agent_slug": agent,
             "current_work_id": None,
@@ -445,8 +441,7 @@ def test_api_without_current_work_shows_no_linked_task(tmp_path, monkeypatch, ag
 
     monkeypatch.setattr(ld_task, "_api_get", fake_get)
     assert ld_task.ld_task_stats("s-idle", hydrate=hydrate) == expected
-    assert calls == ["https://ld.example.test/ld/v1/pm/sessions/s-idle/files",
-                     *(["https://ld.example.test/ld/v1/pm/work?assignee=coordinator&status=active&limit=200"] if agent else [])]
+    assert calls == ["https://ld.example.test/ld/v1/pm/sessions/s-idle/files"]
 
 
 def test_live_fetch_asks_session_id_and_falls_back_to_known_sid_only_on_404(tmp_path, monkeypatch):
@@ -539,7 +534,7 @@ def test_persistent_agent_between_tasks_shows_neither_linked_tasks_nor_the_backl
         },
     })
 
-    assert ld_task.ld_task_stats("s-agent", hydrate=True) == {"agent_slug": "coordinator", "agent_state": "1 active"}
+    assert ld_task.ld_task_stats("s-agent", hydrate=True) == {"agent_slug": "coordinator"}
 
 
 def test_agent_slug_comes_from_local_agents_cache_when_task_state_lacks_it(tmp_path, monkeypatch):
@@ -561,12 +556,11 @@ def test_agent_slug_comes_from_local_agents_cache_when_task_state_lacks_it(tmp_p
     })
     monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
-    monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout=0.6: {"items": []} if "/pm/work?assignee=coordinator" in url
-                        else pytest.fail(f"no network: {url}"))
+    monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout=0.6: pytest.fail(f"no network: {url}"))
 
     assert ld_task._cached_agent_slug("s-agent", "2001-agent") == "coordinator"
     assert ld_task._cached_agent_slug("s-agent") == ""
-    assert ld_task.ld_task_stats("s-agent") == {"agent_slug": "coordinator", "agent_state": "○ idle"}
+    assert ld_task.ld_task_stats("s-agent") == {"agent_slug": "coordinator"}
     (tmp_path / "agents_cache.json").unlink()
     assert ld_task._cached_agent_slug("s-agent", "2001-agent") == ""
 
@@ -591,21 +585,23 @@ def test_fresh_local_current_work_survives_an_empty_live_refresh_for_15_seconds(
     assert ld_task.ld_task_stats("s-old") == {}
 
 
-def test_agent_without_a_task_shows_its_queue_or_that_it_is_unknown(tmp_path, monkeypatch, capsys):
+def test_active_persistent_agent_never_reports_idle_or_queued_count(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("LD_API", "https://ld.example.test/ld/v1")
-    fresh = lambda *states: {"agent_slug": "coordinator", "assigned_tasks_checked_at": time.time(),
-                             "assigned_tasks": [{"id": f"w{i}", "work_state": s} for i, s in enumerate(states)]}
     monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout=0.6: pytest.fail(f"no network: {url}"))
-    assert ld_task._agent_state("coordinator", fresh("active", "in_progress", "planned", "completed")) == "2 active"
-    assert ld_task._agent_state("coordinator", fresh("planned", "planned", "blocked")) == "○ idle (2 queued)"
-    assert ld_task._agent_state("coordinator", fresh()) == "○ idle"
-
-    def offline(url, timeout=0.6):
-        raise urllib.error.URLError("offline")
-
-    monkeypatch.setattr(ld_task, "_api_get", offline)
-    stale = {**fresh("active"), "assigned_tasks_checked_at": time.time() - 3600}
-    assert ld_task._agent_state("coordinator", stale) == "○ no task bound"  # .. an unreachable d26 is not an idle agent
-    assert "offline" in capsys.readouterr().err
+    _write_state(tmp_path, {
+        "s-active-agent": {
+            "last_checked_at": time.time(),
+            "agent_slug": "coordinator",
+            "assigned_tasks": [{"id": f"w{i}", "work_state": "planned", "kind": "idea"} for i in range(28)],
+            "active_work_id": None,
+            "current_work": None,
+        },
+    })
+    info = ld_task.ld_task_stats("s-active-agent", hydrate=True)
+    assert info == {"agent_slug": "coordinator"}
+    assert "agent_state" not in info
+    rendered = _plain(_render_template(TEMPLATES["ld_task"], {"ld": info}))
+    assert rendered == "🤖 coordinator"
+    assert "idle" not in rendered and "queued" not in rendered
