@@ -277,3 +277,41 @@ def test_persistent_agent_context_names_the_current_session_task():
     assert "Current session task: Alpha > Fix UI (id=w1)" in text
     assert f"Current session task: none — run `{hook.task_cli()} register|switch --session {UID} --work <task-id>`" in \
         hook.context_text(**common)
+
+
+def test_compact_orchestrator_context_stays_under_1kb_even_with_many_assigned_tasks():
+    items = [
+        {"slug": "ld-pm", "role": "Linked Data Project Manager", "domain": "Linked Data", "kind": "pm", "harness": "agy",
+         "description": "Very long description " * 20},
+        {"slug": "ld-dev", "role": "Linked Data Developer", "domain": "Linked Data", "kind": "dev", "harness": "agy"},
+        {"slug": "infra-pm", "role": "Infrastructure Manager", "domain": "Infrastructure", "kind": "pm", "harness": "agy"},
+        {"slug": "infra-ops", "role": "Infra Ops", "domain": "Infrastructure", "kind": "ops", "harness": "agy"},
+        {"slug": "iot-pm", "role": "IoT PM", "domain": "IoT", "kind": "pm", "harness": "agy"},
+        {"slug": "iot-dev", "role": "IoT Dev", "domain": "IoT", "kind": "dev", "harness": "agy"},
+        {"slug": "architect", "role": "System Architect", "domain": "Platform", "kind": "architect", "harness": "agy"},
+    ]
+    many_tasks = [
+        {"id": f"00030101-a2a9-8000-0000-{i:012d}", "title": f"Task {i}",
+         "path": f"Infrastructure > Hosts > Harness > Long task description number {i}", "work_state": "active"}
+        for i in range(25)
+    ]
+    for slug in ("ld-pm", "architect", "iot-pm", "infra-pm"):
+        agent = next(a for a in items if a["slug"] == slug)
+        text = hook.context_text(
+            session_uid=UID, session_id=SID, harness="agy", tasks=[], cat={}, topic_switch=False,
+            agent=agent, items=items, assigned=many_tasks, current=None,
+        )
+        assert len(text.encode("utf-8")) < 1024, f"{slug} context too large: {len(text.encode('utf-8'))} bytes"
+        assert f'slug="{slug}"' in text
+        assert f'prompt_path="~/.gemini/config/agents/{slug}.md"' in text
+        assert "HARD BOUNDARY:" in text
+        assert "Long task description number 0" not in text
+
+        bound_text = hook.context_text(
+            session_uid=UID, session_id=SID, harness="agy", tasks=[], cat={}, topic_switch=False,
+            agent=agent, items=items, assigned=many_tasks,
+            current={"id": "00030101-a2a9-8a83-9adf-42a92602bfd1", "title": "Rollover fix",
+                     "path": "Infrastructure > Hosts > Harness > Rollover fix"},
+        )
+        assert len(bound_text.encode("utf-8")) < 1024
+        assert "Current task: Infrastructure > Hosts > Harness > Rollover fix" in bound_text

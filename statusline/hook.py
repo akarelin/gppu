@@ -64,6 +64,7 @@ CC_INJECTED = ("Another Claude session sent a message", *CC_NOTICES, "<command-n
 DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,", re.IGNORECASE)
 NON_CODING_KINDS = frozenset({"pm", "architect", "business", "intake", "ux"})
 NON_CODING_SLUGS = frozenset({"pm", "architect", "business-agent", "ld-intake", "ld-ux", "triage-agent"})
+COMPACT_ORCHESTRATOR_SLUGS = frozenset({"ld-pm", "architect", "iot-pm", "infra-pm"})
 NON_CODING_ROLES = ("project manager", "architect", "infrastructure manager", "smart home pm", "business operations", "chief of errors")
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 CX_TOTAL_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -768,6 +769,28 @@ def delegates(agent: dict[str, Any], items: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(named or same_domain))
 
 
+def compact_identity_block(agent: dict[str, Any], items: list[dict[str, Any]]) -> str:
+    """Compact (<1 KB total context) identity header for persistent voice/orchestrator agents."""
+    slug = str(agent.get("slug") or "")
+    role = str(agent.get("role") or agent.get("kind") or "persistent agent")
+    domain = str(agent.get("domain") or "Platform")
+    harness = str(agent.get("harness") or "agy").lower()
+    prompt_path = (
+        f"~/.gemini/config/agents/{slug}.md"
+        if harness in ("agy", "antigravity", "")
+        else (str(agent.get("prompt_path") or "") or f"~/.gemini/config/agents/{slug}.md")
+    )
+    names = delegates(agent, items)
+    to = ", ".join(f"`{d}`" for d in names) if names else "your domain dev/ops subagent"
+    lines = [
+        f'<ld-agent-identity slug="{slug}" role="{role}" domain="{domain}" prompt_path="{prompt_path}">',
+        f"Persistent orchestrator `{slug}` ({role} | {domain}). Read `{prompt_path}` immediately after compaction; never reconstruct rules or tasks from summaries.",
+        f"HARD BOUNDARY: Never edit code or deploy inline; delegate execution to {to} via `send_message`/d26. Own full `{domain}` domain.",
+        "</ld-agent-identity>",
+    ]
+    return "\n".join(lines)
+
+
 def identity_block(agent: dict[str, Any], items: list[dict[str, Any]]) -> str:
     slug = str(agent.get("slug") or "")
     role = str(agent.get("role") or agent.get("kind") or "persistent agent")
@@ -824,6 +847,19 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
     if agent:
         slug = agent["slug"]
         open_assigned = [t for t in assigned if _is_open_task(t)]
+        if str(slug).lower() in COMPACT_ORCHESTRATOR_SLUGS:
+            parts = [
+                f'{tag} state="{"bound" if current else "agent"}" agent="{slug}">',
+                compact_identity_block(agent, items),
+            ]
+            if current:
+                parts.append(f"Current task: {current.get('path') or current.get('title')} (id={current.get('id')})")
+            parts.append(
+                f"Tasks: query `GET /ld/v1/pm/work?assignee={slug}&status=active` or `{cli}`. "
+                f"Keep raw UUIDs out of visible chat."
+            )
+            parts.append("</ld-task-context>")
+            return "\n".join(parts)
         parts = [f'{tag} state="{"bound" if open_assigned else "agent"}" agent="{slug}">', identity_block(agent, items)]
         if current:
             parts.append(f"Current session task: {current.get('path') or current.get('title')} (id={current.get('id')})")
