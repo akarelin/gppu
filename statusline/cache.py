@@ -50,14 +50,25 @@ def _cache_get(key: str) -> Any:
 
 def _cache_set(key: str, value: Any, ttl: float = 86400) -> None:
     target = _entry_path(key)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         exp = (time.time() + ttl) if ttl else None
         payload = json.dumps({"exp": exp, "v": value}, ensure_ascii=False)
-        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, target)
+        for attempt in range(3):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
     except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return
 
 

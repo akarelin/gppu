@@ -347,3 +347,56 @@ def test_session_start_exports_claude_session_id_and_sorts_open_tasks_by_recency
 
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert ctx.index("w-newest") < ctx.index("w-mid") < ctx.index("w-old")
+
+
+def test_agy_subagent_sender_detects_parent_and_streams_usage_on_tool_only_turns(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    caller_uid = "610ee30b-b300-4d4b-8677-fb5e8f27eae3"
+    transcript = tmp_path / ".gemini" / "antigravity-cli" / "brain" / UID / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    lines = [
+        {"step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-25T01:35:42Z",
+         "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T01:35:41Z sender={caller_uid} content=Audit sessions\n</SYSTEM_MESSAGE>"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-25T01:35:44Z",
+         "model": "gemini-pro-orchestrator-neon", "input_tokens": 12000, "cache_read_tokens": 4000, "output_tokens": 500,
+         "tool_calls": [{"name": "run_command"}]},
+    ]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    payload = {"hookEventName": "Stop", "conversationId": f"agy:{UID}", "transcriptPath": str(transcript), "cwd": "/home/alex/CRAP"}
+
+    code, out, err = _run(monkeypatch, capsys, payload, "--api", ld.url)
+    assert (code, out, err) == (0, {}, "")
+    ingests = [b for m, p, b in ld.calls if p == "/sessions/live-ingest"]
+    assert len(ingests) == 1
+    body = ingests[0]
+    assert body["session_uid"] == UID
+    assert body["subagent"] is True
+    assert body["parent_uid"] == caller_uid
+    assert body["messages"] == []
+    assert body["ended_at"] == "2026-12-25T01:35:44Z"
+    assert body["usage"]["input_tokens"] == 12000
+    assert body["usage"]["cache_read_tokens"] == 4000
+    assert body["usage"]["output_tokens"] == 500
+
+    # A repeat Stop with no new transcript lines does not emit a redundant live-ingest POST.
+    ld.calls.clear()
+    code2, out2, err2 = _run(monkeypatch, capsys, payload, "--api", ld.url)
+    assert (code2, out2, err2) == (0, {}, "")
+    assert [b for m, p, b in ld.calls if p == "/sessions/live-ingest"] == []
+
+
+def test_agy_preinvocation_retries_context_after_transient_turn0_failure(tmp_path, monkeypatch, capsys, ld):
+    _d26(ld)
+    ld.routes[("GET", "/agents")] = (502, {"detail": "restarting"})
+    first = {"hookEventName": "PreInvocation", "conversationId": UID, "invocationNum": 0, "transcriptPath": ""}
+    code, out, err = _run(monkeypatch, capsys, first, "--api", ld.url)
+    assert code == 1 and "context: HTTP 502" in err and out == {}
+
+    # API recovers before invocationNum=1: hook retries context injection once, then skips invocationNum=2.
+    ld.routes[("GET", "/agents")] = {"items": []}
+    code1, out1, err1 = _run(monkeypatch, capsys, {**first, "invocationNum": 1}, "--api", ld.url)
+    assert (code1, err1) == (0, "")
+    assert "<ld-task-context" in out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    code2, out2, err2 = _run(monkeypatch, capsys, {**first, "invocationNum": 2}, "--api", ld.url)
+    assert (code2, out2, err2) == (0, {}, "")

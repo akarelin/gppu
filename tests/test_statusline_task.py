@@ -363,3 +363,27 @@ def test_create_and_register_surface_hidden_proposal_visibility_and_stderr_warni
     assert (code, err) == (0, "")
     res3 = json.loads(out)
     assert res3["proposal"] is False and res3["visible"] is True and res3["current_work_id"] == "w1"
+
+
+def test_harness_prefixed_session_uid_is_normalized_everywhere(tmp_path, capsys, monkeypatch, ld):
+    _d26(ld)
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    prefixed = f"agy:{UID}"
+
+    code, out, err = _task(capsys, "--api", ld.url, "register", "--session", prefixed, "--work", "w1", "--who", "agent/agy")
+    assert (code, err) == (0, "")
+    res = json.loads(out)
+    assert res["session_id"] == SID
+    assert res["session_uid"] == UID
+    assert not [c for c in ld.calls if c[1] == "/sessions/live-ingest"]
+    sessions = json.loads((tmp_path / "state" / "task_state.json").read_text(encoding="utf-8"))["sessions"]
+    assert UID in sessions and prefixed not in sessions
+    assert ld_task.ld_task_stats(prefixed) == {"epic": "Alpha", "kind": "problem", "kind_icon": "🐛", "extra": 0}
+
+    # Unknown prefixed session infers harness from prefix and strips prefix before ingest_stub.
+    new_uid = "99999999-2222-4333-8444-555555555555"
+    ld.routes[("POST", "/sessions/live-ingest")] = {"session_id": "20010101-0000-8000-8000-000000000099"}
+    sid_new, suid_new, sharn_new = task.ensure_session(ld.url, f"agy:{new_uid}")
+    assert (sid_new, suid_new, sharn_new) == ("20010101-0000-8000-8000-000000000099", new_uid, "agy")
+    posted = [b for m, p, b in ld.calls if p == "/sessions/live-ingest"]
+    assert posted[-1]["session_uid"] == new_uid and posted[-1]["harness"] == "agy"

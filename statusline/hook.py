@@ -35,8 +35,8 @@ from statusline.ld_task import (
 )
 from statusline.quota_push import extract_codex_rate_limits, push_due, refresh_due
 from statusline.task import (
-    _strings, agents, api_call, canonical_session, find_agent, ingest_stub, load_json, session_entry, session_state, update_session,
-    work_summary, write_json,
+    _strings, agents, api_call, canonical_session, find_agent, ingest_stub, load_json, normalize_session_ref, session_entry,
+    session_state, update_session, work_summary, write_json,
 )
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreInvocation", "PostInvocation", "PreCompact", "PostToolUse", "Stop",
@@ -58,6 +58,7 @@ CODEX_INSTRUCTIONS = "# AGENTS.md instructions"
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 AGY_SUBAGENT_RE = re.compile(
     r'You are running as a subagent,\s*invoked by a caller agent\s*\([^)]*?\bid:\s*"([0-9a-f-]{36})"', re.IGNORECASE)
+AGY_SENDER_RE = re.compile(r"\bsender=([0-9a-f-]{36})(?![/\w-])", re.IGNORECASE)
 AGY_CWD_RE = re.compile(r"^Command Working Directory:\s*(.+)$", re.MULTILINE)
 # .. Agent/system notices and slash-command echoes never become typed user prompts.
 CC_NOTICES = ("<task-notification>", "<teammate-message", "<cross-session-message", "<agent-message")
@@ -97,20 +98,22 @@ def infer_cc_or_cx(transcript: str) -> str:
 def parse_input(hook: dict[str, Any]) -> dict[str, Any]:
     """`agy`, `harness`, `event`, `uid`, `cwd`, `transcript` of a hook payload (Antigravity's camelCase or the snake_case of the others)."""
     if "conversationId" in hook or "hookEventName" in hook or "transcriptPath" in hook:
+        uid, _ = normalize_session_ref(str(hook.get("conversationId") or "").strip(), "agy")
         return {
             "agy": True,
             "harness": "agy",
             "event": str(hook.get("hookEventName") or "").strip(),
-            "uid": str(hook.get("conversationId") or "").strip(),
+            "uid": uid,
             "cwd": str(hook.get("cwd") or (hook.get("workspacePaths") or [""])[0] or "").strip() or None,
             "transcript": str(hook.get("transcriptPath") or "").strip(),
         }
     transcript = str(hook.get("transcript_path") or "").strip()
+    uid, _ = normalize_session_ref(str(hook.get("session_id") or "").strip())
     return {
         "agy": False,
         "harness": infer_cc_or_cx(transcript),
         "event": str(hook.get("hook_event_name") or "").strip(),
-        "uid": str(hook.get("session_id") or "").strip(),
+        "uid": uid,
         "cwd": str(hook.get("cwd") or "").strip() or None,
         "transcript": transcript,
     }
@@ -312,7 +315,7 @@ def merge_usage(total: dict[str, Any], more: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, int]], *, cx_has_resp_user: bool = False,
-                cx_has_resp_asst: bool = False, usage_cursor: dict | None = None) -> tuple[list[tuple[dict, int, int]], dict]:
+                cx_has_resp_asst: bool = False, agy_seen_user: bool = False, usage_cursor: dict | None = None) -> tuple[list[tuple[dict, int, int]], dict]:
     """`(turns, hints)` of `(record, end_byte, line_no)` records, without duplicating Codex envelopes.
 
     `hints["usage"]` holds the records' tokens; `usage_cursor` carries what the next records need from these: the Codex
@@ -321,6 +324,7 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
     `hints["rate_limits"]` is the last Codex `rate_limits` seen."""
     cwd = title = last_ts = parent_uid = rate_limits = None
     subagent = False
+    seen_user = agy_seen_user
     has_user, has_asst = cx_has_resp_user, cx_has_resp_asst
     asst_ids: set[str] = set()
     asst_texts: set[str] = set()
@@ -331,10 +335,20 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
         if isinstance(ts, str) and ts.strip():
             last_ts = ts.strip()
         rtype = str(rec.get("type") or "")
-        if harness == "agy" and rtype.upper() == "SYSTEM_MESSAGE":
+        if harness == "agy" and rtype.upper() == "USER_INPUT":
+            seen_user = True
+        elif harness == "agy" and rtype.upper() == "SYSTEM_MESSAGE":
             text = extract_text(rec.get("content") or "")
             if m := AGY_SUBAGENT_RE.search(text):
-                subagent, parent_uid = True, m.group(1).lower()
+                cand = m.group(1).lower()
+                if cand != session_id.lower():
+                    subagent, parent_uid = True, cand
+            elif (m := AGY_SENDER_RE.search(text)) and (
+                "<original_task>" in text or (not seen_user and "[Message]" in text)
+            ):
+                cand = m.group(1).lower()
+                if cand != session_id.lower():
+                    subagent, parent_uid = True, cand
             if (m := AGY_CWD_RE.search(text)) and m.group(1).strip():
                 cwd = m.group(1).strip()
         elif harness == "agy" and rtype.upper() == "PLANNER_RESPONSE":
@@ -451,8 +465,8 @@ def parse_turns(harness: str, session_id: str, records: list[tuple[dict, int, in
                     ):
                         add({"role": "assistant"}, text, ts, end, line_no, item_id or codex_uid(session_id, rec, line_no))
     return turns, {"cwd": cwd, "title": title, "last_ts": last_ts, "subagent": subagent, "parent_uid": parent_uid,
-                   "cx_has_resp_user": has_user, "cx_has_resp_asst": has_asst, "usage": usage, "rate_limits": rate_limits,
-                   "usage_cursor": cursor}
+                   "cx_has_resp_user": has_user, "cx_has_resp_asst": has_asst, "agy_seen_user": seen_user,
+                   "usage": usage, "rate_limits": rate_limits, "usage_cursor": cursor}
 # endregion
 
 
@@ -527,12 +541,15 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
             if isinstance(rec, dict):
                 records.append((rec, at, line_no))
 
+    session_id, _ = normalize_session_ref(session_id, harness)
     prev_cursor = {} if restarted else prev.get("usage_cursor") or {}
     turns, hints = parse_turns(harness, session_id, records,
                                cx_has_resp_user=not restarted and bool(prev.get("cx_has_resp_user")),
-                               cx_has_resp_asst=not restarted and bool(prev.get("cx_has_resp_asst")), usage_cursor=prev_cursor)
-    # .. usage is the session's total so far, so a replay or a retried part never adds twice; lines without a turn add
-    # .. to it in state.json and it goes with the next turn sent
+                               cx_has_resp_asst=not restarted and bool(prev.get("cx_has_resp_asst")),
+                               agy_seen_user=not restarted and bool(prev.get("agy_seen_user")),
+                               usage_cursor=prev_cursor)
+    # .. usage is the session's total so far, so a replay or a retried part never adds twice; tool-only steps without
+    # .. text turns still push usage/subagent/parent updates so subagent token totals and parentage stay live in d26
     prev_usage = {} if restarted else prev.get("usage") or {}
     usage = merge_usage(prev_usage, hints["usage"])
     tally = {k: v for k, v in (("usage", usage), ("rate_limits", hints["rate_limits"])) if v}
@@ -549,6 +566,11 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
 
     committed_bytes, committed_lines = at, line_no
     began = time.monotonic()
+    meta_changed = bool(
+        hints["usage"]
+        or (subagent and not prev.get("subagent"))
+        or (parent_uid and parent_uid != prev.get("parent_uid"))
+    )
     if turns:
         for idx in range(0, len(turns), CHUNK):
             if idx and deadline and time.monotonic() - began > deadline:
@@ -560,15 +582,17 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
                       **(tally if last else {})},
                      timeout=API_TIMEOUT)
             committed_bytes, committed_lines = (at, line_no) if last else (chunk[-1][1], chunk[-1][2])
-    elif ended or (hints["title"] and hints["title"] != prev.get("title")):
+    elif ended or (hints["title"] and hints["title"] != prev.get("title")) or meta_changed:
         body = {**base, "status": "completed" if ended else "active", "messages": [], **tally}
-        if ended and last_ts:
+        if last_ts and (ended or last_ts != prev.get("last_ts")):
             body["ended_at"] = last_ts
         api_call(api, "POST", "/sessions/live-ingest", body, timeout=API_TIMEOUT)
 
     cursor = hints["usage_cursor"]
     if committed_bytes < at:  # .. the deadline left lines for the next event: their tokens are counted then
-        sent = parse_turns(harness, session_id, [r for r in records if r[1] <= committed_bytes], usage_cursor=prev_cursor)[1]
+        sent = parse_turns(harness, session_id, [r for r in records if r[1] <= committed_bytes],
+                           agy_seen_user=not restarted and bool(prev.get("agy_seen_user")),
+                           usage_cursor=prev_cursor)[1]
         usage, cursor = merge_usage(prev_usage, sent["usage"]), sent["usage_cursor"]
 
     # .. Re-read right before writing so concurrent hooks of other sessions are kept.
@@ -576,6 +600,7 @@ def send(api: str, harness: str, session_id: str, transcript: Path, ended: bool,
     state[key] = {"bytes": committed_bytes, "lines": committed_lines, "cwd": cwd, "title": title, "last_ts": last_ts,
                   "subagent": subagent, "parent_uid": parent_uid,
                   "cx_has_resp_user": hints["cx_has_resp_user"], "cx_has_resp_asst": hints["cx_has_resp_asst"],
+                  "agy_seen_user": hints["agy_seen_user"],
                   "usage": usage, "usage_cursor": cursor}
     write_json(state_path, state)
     if hints["rate_limits"]:
@@ -974,9 +999,11 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
     """The session's entry in `task_state.json` synced with d26, and the `<ld-task-context>` text to inject."""
     event, uid = p["event"], p["uid"]
     export_claude_session_id(p["harness"], event, uid)
-    if event not in CONTEXT_EVENTS or not uid or (p["agy"] and event == "PreInvocation" and hook.get("invocationNum") not in (None, 0)):
+    if event not in CONTEXT_EVENTS or not uid:
         return None
     entry = session_entry(uid)
+    if p["agy"] and event == "PreInvocation" and hook.get("invocationNum") not in (None, 0) and entry.get("context_injected_at"):
+        return None
     items = agents(api, timeout=CONTEXT_TIMEOUT)
     sid = str(entry.get("session_id") or "")
     agent = find_agent(items, uid, sid)
@@ -1020,6 +1047,7 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
         "assigned_tasks": assigned,
         "assigned_tasks_checked_at": assigned_checked,
         "last_checked_at": max(last_checked, assigned_checked),
+        "context_injected_at": now,
     })
     return context_text(session_uid=uid, session_id=sid or None, harness=p["harness"], tasks=tasks, cat=cat,
                         topic_switch=topic_switch, agent=agent, items=items, assigned=assigned, current=current)

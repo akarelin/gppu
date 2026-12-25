@@ -76,3 +76,14 @@ def test_a_rewritten_smaller_file_is_read_from_the_start(tmp_path):
     path.write_bytes((line).encode())
     _, counts, *_ = _read_session(str(path))
     assert counts["user"] == 1
+
+
+def test_cache_set_cleans_up_temp_file_on_replace_permission_error(tmp_path, monkeypatch):
+    from statusline import cache as cache_mod
+
+    monkeypatch.setenv("STATUSLINE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_mod.os, "replace", lambda _src, _dst: (_ for _ in ()).throw(PermissionError("locked")))
+    monkeypatch.setattr(cache_mod.time, "sleep", lambda _s: None)
+
+    cache_mod._cache_set("k-locked", {"ok": True}, ttl=60)
+    assert list(tmp_path.glob("*.tmp")) == []

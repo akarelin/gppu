@@ -26,6 +26,10 @@ from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base
 TIMEOUT = 30.0
 AGENTS_TTL = 300.0
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+SESSION_PREFIX_RE = re.compile(
+    r"^(agy|antigravity|cc|claude|claude-code|cx|codex|hermes|openclaw):(\S{8,})$",
+    re.I,
+)
 GENERIC_ASSIGNEES = frozenset({
     "", "unassigned", "agent", "cli", "agy", "antigravity", "cc", "claude", "claude code", "claude-code", "cx", "codex",
     "hermes", "openclaw",
@@ -64,19 +68,32 @@ def load_json(path: Path) -> dict[str, Any]:
     return data
 
 
+def normalize_session_ref(ref: str, harness: str | None = None) -> tuple[str, str | None]:
+    """Strip a leading harness prefix (`agy:<uid>`, `cc:<uid>`, `cx:<uid>`) so prefixed refs never spawn duplicate sessions."""
+    raw = str(ref or "").strip()
+    if m := SESSION_PREFIX_RE.match(raw):
+        prefix, inner = m.group(1).lower(), m.group(2).strip()
+        inferred = HARNESS_DEFAULTS.get(prefix, (prefix, prefix))[1]
+        return inner, harness or inferred
+    return raw, harness
+
+
 def write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.stem}.{os.getpid()}.{time.monotonic_ns()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    for attempt in range(5):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:  # .. Windows: a reader holds the file open for a moment
-            if attempt == 4:
-                tmp.unlink()
-                raise
-            time.sleep(0.02 * (attempt + 1))
+    try:
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:  # .. Windows: a reader holds the file open for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def now_iso() -> str:
@@ -84,16 +101,19 @@ def now_iso() -> str:
 
 
 def session_entry(session_uid: str) -> dict[str, Any]:
-    entry = (load_json(_state_file()).get("sessions") or {}).get(session_uid)
+    uid, _ = normalize_session_ref(session_uid)
+    sessions = load_json(_state_file()).get("sessions") or {}
+    entry = sessions.get(uid) or sessions.get(session_uid)
     return dict(entry) if isinstance(entry, dict) else {}
 
 
 def update_session(session_uid: str, patch: dict[str, Any]) -> dict[str, Any]:
+    uid, _ = normalize_session_ref(session_uid)
     path = _state_file()
     state = load_json(path)
     sessions = state.setdefault("sessions", {})
-    entry = {**(sessions.get(session_uid) or {}), **patch, "updated_at": now_iso()}
-    sessions[session_uid] = entry
+    entry = {**(sessions.get(uid) or {}), **patch, "updated_at": now_iso()}
+    sessions[uid] = entry
     write_json(path, state)
     return entry
 
@@ -301,7 +321,7 @@ def find_agent(items: list[dict[str, Any]], *refs: str | None) -> dict[str, Any]
 
 def canonical_session(api: str, ref: str) -> dict[str, Any] | None:
     """The one session `ref` (a harness UID or a d26 id) names, as the hook, the status line and d26 all resolve it."""
-    raw = ref.strip()
+    raw, _ = normalize_session_ref(ref)
     if not raw:
         return None
     try:
@@ -366,11 +386,11 @@ def ingest_stub(api: str, harness: str, session_uid: str, cwd: str | None = None
 
 def ensure_session(api: str, ref: str, *, harness: str | None = None, cwd: str | None = None, who: str | None = None) -> tuple[str, str, str]:
     """`(session_id, session_uid, harness)`, registering an active stub when d26 does not have the session yet."""
-    raw = ref.strip()
+    raw, inferred_harness = normalize_session_ref(ref, harness)
     sess = canonical_session(api, raw)
     if sess:
-        return str(sess["id"]), str(sess.get("uid") or raw), str(sess.get("harness") or harness_code(who, harness))
-    eff_harness = transcript_harness(raw) or harness_code(who, harness)
+        return str(sess["id"]), str(sess.get("uid") or raw), str(sess.get("harness") or harness_code(who, inferred_harness))
+    eff_harness = transcript_harness(raw) or harness_code(who, inferred_harness)
     if eff_harness == "cli":  # .. a made-up harness makes a second row beside the one the real harness registers
         raise LdError(f"Session {raw} is not in d26 and its harness is unknown: pass --harness (agy, cc, cx, hermes, openclaw)")
     return ingest_stub(api, eff_harness, raw, cwd), raw, eff_harness
@@ -844,10 +864,10 @@ def cmd_switch(args: argparse.Namespace) -> None:
 
 
 def cmd_ignore(args: argparse.Namespace) -> None:
-    uid = args.session.strip()
+    uid, inferred_harness = normalize_session_ref(args.session, args.harness)
     now = time.time()
     state = update_session(uid, {
-        "harness": session_entry(uid).get("harness") or harness_code(args.who, args.harness),
+        "harness": session_entry(uid).get("harness") or harness_code(args.who, inferred_harness),
         "ignored": True,
         "ignore_reason": args.reason,
         "active_work_id": None,

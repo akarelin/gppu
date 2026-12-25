@@ -40,9 +40,14 @@ _WORK_STATE_RANK = {
 }
 _CONFIG_API_KEYS = (
     "ld_api",
+    "management/harness/statusline_hook/api",
     "management/harness/task_hook/api",
     "management/harness/session_export/api",
     "gppufs/api",
+)
+_SESSION_PREFIX_RE = re.compile(
+    r"^(?:agy|antigravity|cc|claude|claude-code|cx|codex|hermes|openclaw):(\S{8,})$",
+    re.I,
 )
 
 
@@ -540,8 +545,12 @@ def ld_task_stats(session_id: str, ttl: float = LD_TTL, *, hydrate: bool = False
     """The session's explicit current Linked Data task and its persistent agent."""
     if not session_id:
         return {}
-    entry = (_read_state().get("sessions") or {}).get(session_id)
-    return _session_task(session_id, entry, ttl, hydrate)
+    raw = str(session_id).strip()
+    m = _SESSION_PREFIX_RE.match(raw)
+    norm_id = m.group(1) if m else raw
+    sessions = _read_state().get("sessions") or {}
+    entry = sessions.get(norm_id) or sessions.get(raw)
+    return _session_task(norm_id, entry, ttl, hydrate)
 
 
 def _session_task(session_id: str, entry: Any, ttl: float, hydrate: bool) -> dict[str, Any]:

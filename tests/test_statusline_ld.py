@@ -605,3 +605,13 @@ def test_active_persistent_agent_never_reports_idle_or_queued_count(tmp_path, mo
     rendered = _plain(_render_template(TEMPLATES["ld_task"], {"ld": info}))
     assert rendered == "🤖 coordinator"
     assert "idle" not in rendered and "queued" not in rendered
+
+
+def test_api_base_reads_statusline_hook_config_key(monkeypatch):
+    monkeypatch.delenv("LD_API", raising=False)
+    monkeypatch.setattr(
+        ld_task,
+        "glob",
+        lambda key: "https://api.karel.in/ld/v1/" if key == "management/harness/statusline_hook/api" else None,
+    )
+    assert ld_task._api_base() == "https://api.karel.in/ld/v1"
