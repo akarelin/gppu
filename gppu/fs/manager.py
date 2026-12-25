@@ -4,7 +4,7 @@ Mirrors `gppu.sessions.manager` so FileIndexer uses the exact same shared TUI / 
 - `d26` API mounts `register_fileindexer_routes(app, connect, prefix="/api/fs/indexer")` (or runs standalone
   via `build_fileindexer_app(dsn)`), serving locations, index statistics, hierarchy children, and details over
   Postgres `d26.fs.*` (`fs.locations`, `fs.files`, `fs.instances`, `fs.links`).
-- FileIndexer TUI (`RAN/Systems/ld/fileindexer/tui.py`) reads the shared index through `D26FileIndexerClient`
+- FileIndexer TUI (`CRAP/ld/file_indexer/tui.py`) reads the shared index through `D26FileIndexerClient`
   while local disk indexing stays local via `gppufs`.
 
 All DB helpers accept any DB-API 2.0 connection (`psycopg` or `psycopg2`) and never commit internally.
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import threading
 import time
@@ -251,6 +252,9 @@ def _sync_provider_for(target_uri: str | None, link_kind: str | None) -> str:
     return str(link_kind or "Cloud")
 
 
+sync_provider_for = _sync_provider_for
+
+
 def location_category(row: Mapping[str, Any]) -> str:
     """Classify a top-level Location into `'workstation'`, `'server'`, or `'cloud'`."""
     uri = str(row.get("uri") or row.get("canonical") or (row.get("meta") or {}).get("uri") or "").strip()
@@ -374,6 +378,48 @@ def _special_kind_for(row: Mapping[str, Any], synced: Mapping[str, Any] | None =
     if synced and synced.get("provider"):
         return kind or "local_folder"
     return kind or rtype or "location"
+
+
+special_kind_for = _special_kind_for
+
+
+def build_catalog_group_entries(
+    group_stats: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build canonical Catalog root group entries (`group:workstations`, `group:servers`, `group:clouds`).
+
+    Shared between `fileindexer_children(view='catalog')` and local `FileIndexerDatabase.children(view='catalog')`.
+    """
+    entries: list[dict[str, Any]] = []
+    for cat_key, group_id, group_title in CATALOG_GROUPS:
+        st = group_stats.get(cat_key) or {}
+        member_count = int(st.get("member_count") or 0)
+        total_files = int(st.get("files") or 0)
+        total_folders = int(st.get("folders") or 0)
+        total_bytes = int(st.get("bytes") or 0)
+        span_val = st.get("span")
+        entries.append({
+            "id": group_id,
+            "uid": group_id,
+            "type": "group",
+            "group_id": cat_key,
+            "name": group_title,
+            "kind": group_title.casefold(),
+            "location_category": cat_key,
+            "member_count": member_count,
+            "has_child_locations": bool(member_count),
+            "indexable": False,
+            "span": span_val,
+            "summary": {
+                "location_id": group_id,
+                "file_count": total_files,
+                "folder_count": total_folders,
+                "total_size": total_bytes,
+                "is_indexed": bool(total_files > 0 or total_folders > 0),
+                "is_processing": False,
+            },
+        })
+    return entries
 
 
 def list_fs_locations(con: Any) -> dict[str, Any]:
@@ -526,11 +572,41 @@ def _is_readonly_conn(con: Any) -> bool:
     return False
 
 
+def _dt_utc_sort_key(val: Any) -> datetime | None:
+    dt = _parse_iso(val)
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _min_ts(cur: Any, cand: Any) -> Any:
+    cand_k = _dt_utc_sort_key(cand)
+    if cand_k is None:
+        return cur
+    cur_k = _dt_utc_sort_key(cur)
+    if cur_k is None or cand_k < cur_k:
+        return cand
+    return cur
+
+
+def _max_ts(cur: Any, cand: Any) -> Any:
+    cand_k = _dt_utc_sort_key(cand)
+    if cand_k is None:
+        return cur
+    cur_k = _dt_utc_sort_key(cur)
+    if cur_k is None or cand_k > cur_k:
+        return cand
+    return cur
+
+
 def _serialize_rollup_payload(rollup: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a computed `fs.files` rollup into a JSON-safe snapshot dict."""
     agg_rows: list[dict[str, Any]] = []
+    has_enriched_rows = False
     for r in rollup.get("agg_rows") or ():
-        agg_rows.append({
+        entry: dict[str, Any] = {
             "root_host": str(r.get("root_host") or ""),
             "location_uri": str(r.get("location_uri") or ""),
             "s1_share": str(r.get("s1_share") or ""),
@@ -538,9 +614,28 @@ def _serialize_rollup_payload(rollup: Mapping[str, Any]) -> dict[str, Any]:
             "files": int(r.get("files") or 0),
             "bytes": int(r.get("bytes") or 0),
             "last_updated": _iso_or_none(r.get("last_updated")),
-        })
+        }
+        if "vis_files" in r or "vis_folders" in r:
+            has_enriched_rows = True
+            entry["vis_folders"] = int(r.get("vis_folders") or 0)
+            entry["vis_files"] = int(r.get("vis_files") or 0)
+            entry["vis_bytes"] = int(r.get("vis_bytes") or 0)
+            entry["vis_sessions"] = int(r.get("vis_sessions") or 0)
+            entry["first_modified"] = _iso_or_none(r.get("first_modified"))
+            entry["last_modified"] = _iso_or_none(r.get("last_modified"))
+            raw_tc = r.get("type_counts")
+            if isinstance(raw_tc, Mapping):
+                entry["type_counts"] = {
+                    str(k): int(v)
+                    for k, v in raw_tc.items()
+                    if k and int(v or 0) > 0
+                }
+            else:
+                entry["type_counts"] = {}
+        agg_rows.append(entry)
     st = rollup.get("stats") or {}
-    return {
+    enriched = bool(rollup.get("enriched")) or has_enriched_rows
+    out: dict[str, Any] = {
         "agg_rows": agg_rows,
         "stats": {
             "folders": int(st.get("folders") or 0),
@@ -553,6 +648,9 @@ def _serialize_rollup_payload(rollup: Mapping[str, Any]) -> dict[str, Any]:
             "last_seen": _iso_or_none(st.get("last_seen")),
         },
     }
+    if enriched:
+        out["enriched"] = True
+    return out
 
 
 def _deserialize_rollup_payload(raw: Any) -> dict[str, Any] | None:
@@ -664,7 +762,7 @@ def _save_persisted_fs_rollup(
 
 
 def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
-    """Single-pass Parallel HashAggregate rollup across `ONLY fs.files` feeding both stats and progress."""
+    """Single-pass Parallel HashAggregate rollup across `ONLY fs.files` feeding stats, progress, and location tree."""
     raw_rows = _exec_rows_with_pg_settings(
         con,
         """
@@ -675,10 +773,14 @@ def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
                         THEN split_part(substring(uri FROM 19), '/', 1)
                         ELSE '' END AS s1_share,
                    (uri <> '') AS has_uri,
+                   CASE WHEN type = 'photo' AND lower(coalesce(kind, '')) = 'lrc_video' THEN 'video'
+                        ELSE coalesce(type, 'file') END AS disp_type,
                    (type <> ALL(%s::text[]) AND NOT coalesce((data->>'is_folder')::boolean, false)) AS is_file,
                    CASE WHEN (data->>'size') ~ '^[0-9]+$'
                         THEN (data->>'size')::bigint ELSE 0 END AS sz,
-                   ((coalesce(flags, 0) & 2) = 0 AND (status = 'new' OR (coalesce(flags, 0) & 8) = 0)) AS is_vis,
+                   ((coalesce(flags, 0) & 2) = 0
+                    AND (status = 'new' OR (coalesce(flags, 0) & 8) = 0)
+                    AND NOT coalesce((data->>'manual_ignore')::boolean, false)) AS is_vis,
                    type,
                    lower(span) AS span_lo,
                    coalesce(upper(span), lower(span)) AS span_hi,
@@ -686,13 +788,13 @@ def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
             FROM (
                 SELECT coalesce(meta->>'uri', '') AS uri,
                        coalesce(meta->>'location_uri', '') AS loc_uri,
-                       type, status, flags, data, span, updated
+                       type, kind, status, flags, data, span, updated
                 FROM ONLY fs.files
                 WHERE status IS DISTINCT FROM 'rejected'
                   AND (coalesce(flags, 0) & %s) = 0
             ) s
         )
-        SELECT root_host, location_uri, s1_share, has_uri,
+        SELECT root_host, location_uri, s1_share, has_uri, disp_type,
                count(*)::bigint AS nodes,
                count(*) FILTER (WHERE is_file)::bigint AS files,
                coalesce(sum(sz) FILTER (WHERE is_file), 0)::bigint AS bytes,
@@ -706,13 +808,13 @@ def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
                max(span_hi) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_hi", "type") + """) AS last_modified,
                max(updated) FILTER (WHERE is_vis) AS vis_last_seen
         FROM base
-        GROUP BY 1, 2, 3, 4
+        GROUP BY 1, 2, 3, 4, 5
         """,
         (list(FOLDER_TYPES), INACTIVE_MASK),
         _FS_ROLLUP_PG_SETTINGS,
     )
 
-    agg_rows: list[dict[str, Any]] = []
+    agg_by_bucket: dict[tuple[str, str, str], dict[str, Any]] = {}
     vis_folders = 0
     vis_files = 0
     vis_bytes = 0
@@ -723,33 +825,66 @@ def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
     vis_last_seen: Any = None
 
     for r in raw_rows:
-        if r.get("has_uri", True):
-            agg_rows.append({
-                "root_host": r.get("root_host") or "",
-                "location_uri": r.get("location_uri") or "",
-                "s1_share": r.get("s1_share") or "",
-                "nodes": int(r.get("nodes") or 0),
-                "files": int(r.get("files") or 0),
-                "bytes": int(r.get("bytes") or 0),
-                "last_updated": r.get("last_updated"),
-            })
-        vis_folders += int(r.get("vis_folders") or 0)
-        vis_files += int(r.get("vis_files") or 0)
-        vis_bytes += int(r.get("vis_bytes") or 0)
-        vis_notes += int(r.get("vis_notes") or 0)
-        vis_sessions += int(r.get("vis_sessions") or 0)
+        vf = int(r.get("vis_folders") or 0)
+        vfi = int(r.get("vis_files") or 0)
+        vb = int(r.get("vis_bytes") or 0)
+        vn = int(r.get("vis_notes") or 0)
+        vs = int(r.get("vis_sessions") or 0)
         fm = r.get("first_modified")
-        if fm is not None and (first_modified is None or fm < first_modified):
-            first_modified = fm
         lm = r.get("last_modified")
-        if lm is not None and (last_modified is None or lm > last_modified):
-            last_modified = lm
         ls = r.get("vis_last_seen")
-        if ls is not None and (vis_last_seen is None or ls > vis_last_seen):
-            vis_last_seen = ls
+        disp_type = str(r.get("disp_type") or "")
+
+        if r.get("has_uri", True):
+            rh = str(r.get("root_host") or "")
+            lu = str(r.get("location_uri") or "")
+            sh = str(r.get("s1_share") or "")
+            bkey = (rh, lu, sh)
+            cur = agg_by_bucket.get(bkey)
+            if cur is None:
+                cur = {
+                    "root_host": rh,
+                    "location_uri": lu,
+                    "s1_share": sh,
+                    "nodes": 0,
+                    "files": 0,
+                    "bytes": 0,
+                    "last_updated": None,
+                    "vis_folders": 0,
+                    "vis_files": 0,
+                    "vis_bytes": 0,
+                    "vis_sessions": 0,
+                    "first_modified": None,
+                    "last_modified": None,
+                    "type_counts": {},
+                }
+                agg_by_bucket[bkey] = cur
+            cur["nodes"] += int(r.get("nodes") or 0)
+            cur["files"] += int(r.get("files") or 0)
+            cur["bytes"] += int(r.get("bytes") or 0)
+            cur["last_updated"] = _max_ts(cur["last_updated"], r.get("last_updated"))
+            cur["vis_folders"] += vf
+            cur["vis_files"] += vfi
+            cur["vis_bytes"] += vb
+            cur["vis_sessions"] += vs
+            cur["first_modified"] = _min_ts(cur["first_modified"], fm)
+            cur["last_modified"] = _max_ts(cur["last_modified"], lm)
+            vis_cnt = vf + vfi
+            if disp_type and vis_cnt > 0:
+                cur["type_counts"][disp_type] = int(cur["type_counts"].get(disp_type, 0)) + vis_cnt
+
+        vis_folders += vf
+        vis_files += vfi
+        vis_bytes += vb
+        vis_notes += vn
+        vis_sessions += vs
+        first_modified = _min_ts(first_modified, fm)
+        last_modified = _max_ts(last_modified, lm)
+        vis_last_seen = _max_ts(vis_last_seen, ls)
 
     return {
-        "agg_rows": agg_rows,
+        "enriched": True,
+        "agg_rows": list(agg_by_bucket.values()),
         "stats": {
             "folders": vis_folders,
             "files": vis_files,
@@ -1099,17 +1234,183 @@ def _owner_location_id(
     return ""
 
 
+def _has_direct_children_ids(con: Any, loc_ids: Sequence[str]) -> set[str]:
+    """Return the subset of Location UUIDs that have at least one direct visible child row in `ONLY fs.files`."""
+    ids = sorted({str(lid) for lid in loc_ids if _is_uuid(lid)})
+    if not ids:
+        return set()
+    rows = _exec_rows(
+        con,
+        f"""
+        SELECT t.id::text AS loc_id
+        FROM unnest(%s::uuid[]) AS t(id)
+        WHERE EXISTS (
+            SELECT 1
+            FROM ONLY fs.files f
+            WHERE f.parent_id = t.id
+              AND {_visible_file_sql("f")}
+              AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
+            LIMIT 1
+        )
+        """,
+        (ids,),
+    )
+    return {str(r["loc_id"]) for r in rows}
+
+
+def _subtree_location_aggs_from_rollup(
+    con: Any,
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    target_loc_ids: Sequence[str],
+    synced_map: Mapping[str, Mapping[str, Any]],
+    rollup: Mapping[str, Any],
+    *,
+    include_types: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Compute per-location subtree totals (and optional `type_counts`) from the cached `fs.files` rollup."""
+    desc_by_target: dict[str, set[str]] = {
+        tid: _descendant_location_ids(loc_by_id, tid)
+        for tid in target_loc_ids
+        if tid in loc_by_id
+    }
+    if not desc_by_target:
+        return {}
+
+    by_uri: dict[str, str] = {
+        str(r.get("uri") or "").rstrip("/").casefold(): lid
+        for lid, r in loc_by_id.items()
+        if r.get("uri")
+    }
+    loc_uris_sorted = sorted(by_uri.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+    per_loc: dict[str, dict[str, Any]] = {}
+    for row in rollup.get("agg_rows") or ():
+        lu = str(row.get("location_uri") or "").rstrip("/").casefold()
+        rh = str(row.get("root_host") or "").rstrip("/").casefold()
+        sh = str(row.get("s1_share") or "")
+        lid: str | None = None
+        if lu:
+            lid = by_uri.get(lu)
+            if lid is None:
+                for cand_u, cand_id in loc_uris_sorted:
+                    if lu.startswith(cand_u + "/"):
+                        lid = cand_id
+                        break
+        if lid is None and sh:
+            lid = by_uri.get(f"smb://s1.karel.in/{sh}".casefold())
+        if lid is None and rh:
+            lid = by_uri.get(rh)
+        if lid is None:
+            continue
+
+        cur = per_loc.get(lid)
+        if cur is None:
+            cur = {
+                "folders": 0,
+                "files": 0,
+                "bytes": 0,
+                "sessions": 0,
+                "span_start": None,
+                "span_end": None,
+                "type_counts": {},
+            }
+            per_loc[lid] = cur
+        cur["folders"] += int(row.get("vis_folders") or 0)
+        cur["files"] += int(row.get("vis_files") or 0)
+        cur["bytes"] += int(row.get("vis_bytes") or 0)
+        cur["sessions"] += int(row.get("vis_sessions") or 0)
+        cur["span_start"] = _min_ts(cur["span_start"], row.get("first_modified"))
+        cur["span_end"] = _max_ts(cur["span_end"], row.get("last_modified"))
+        if include_types:
+            tc = row.get("type_counts")
+            if isinstance(tc, Mapping):
+                dst_tc = cur["type_counts"]
+                for k, v in tc.items():
+                    cnt = int(v or 0)
+                    if k and cnt > 0:
+                        dst_tc[str(k)] = int(dst_tc.get(str(k), 0)) + cnt
+
+    direct_check_ids: set[str] = set(desc_by_target.keys())
+    for tid in desc_by_target:
+        own_sync = synced_map.get(tid)
+        own_sync_id = str(own_sync["id"]) if own_sync and own_sync.get("id") else None
+        if own_sync_id and own_sync_id in loc_by_id:
+            direct_check_ids.add(own_sync_id)
+    has_direct_set = _has_direct_children_ids(con, sorted(direct_check_ids))
+
+    rolled: dict[str, dict[str, Any]] = {}
+    for tid, dset in desc_by_target.items():
+        counted_ids: set[str] = set()
+        for lid in dset:
+            sinfo = synced_map.get(lid)
+            sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+            if sid and sid in loc_by_id:
+                remote_desc = _descendant_location_ids(loc_by_id, sid)
+                r_files = sum(per_loc.get(rid, {}).get("files", 0) for rid in remote_desc)
+                r_bytes = sum(per_loc.get(rid, {}).get("bytes", 0) for rid in remote_desc)
+                r_folders = sum(per_loc.get(rid, {}).get("folders", 0) for rid in remote_desc)
+                loc_own = per_loc.get(lid, {})
+                l_files = int(loc_own.get("files", 0))
+                l_bytes = int(loc_own.get("bytes", 0))
+                l_folders = int(loc_own.get("folders", 0))
+                if (r_files > 0 or r_folders > 0) and (r_files, r_bytes, r_folders) >= (l_files, l_bytes, l_folders):
+                    counted_ids.update(remote_desc)
+                    continue
+            counted_ids.add(lid)
+        parts = [per_loc[cid] for cid in counted_ids if cid in per_loc]
+        own_sync = synced_map.get(tid)
+        own_sync_id = str(own_sync["id"]) if own_sync and own_sync.get("id") else None
+        span_start: Any = None
+        span_end: Any = None
+        for p in parts:
+            span_start = _min_ts(span_start, p.get("span_start"))
+            span_end = _max_ts(span_end, p.get("span_end"))
+        entry_agg: dict[str, Any] = {
+            "has_direct_children": bool(tid in has_direct_set or (own_sync_id and own_sync_id in has_direct_set)),
+            "folders": sum(p["folders"] for p in parts),
+            "files": sum(p["files"] for p in parts),
+            "bytes": sum(p["bytes"] for p in parts),
+            "sessions": sum(p["sessions"] for p in parts),
+            "span_start": span_start,
+            "span_end": span_end,
+        }
+        if include_types:
+            merged_tc: dict[str, int] = {}
+            for p in parts:
+                for k, v in (p.get("type_counts") or {}).items():
+                    merged_tc[k] = merged_tc.get(k, 0) + int(v or 0)
+            entry_agg["type_counts"] = merged_tc
+        rolled[tid] = entry_agg
+    return rolled
+
+
 def _subtree_location_aggs(
     con: Any,
     loc_by_id: Mapping[str, Mapping[str, Any]],
     target_loc_ids: Sequence[str],
     synced_by_from: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    include_types: bool = False,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate folders, files, bytes, sessions, span, and direct-child presence across each location's full subtree,
     following `synced_to` links to canonical remote targets without double-counting."""
     if not target_loc_ids:
         return {}
     synced_map = synced_by_from or {}
+    if _pg_cache_key(con) is not None:
+        rollup = _get_fs_files_rollup(con, refresh=False, refresh_connect=refresh_connect)
+        if not rollup.get("enriched"):
+            rollup = _get_fs_files_rollup(con, refresh=True, refresh_connect=refresh_connect)
+        if rollup.get("enriched"):
+            return _subtree_location_aggs_from_rollup(
+                con,
+                loc_by_id,
+                target_loc_ids,
+                synced_map,
+                rollup,
+                include_types=include_types,
+            )
     desc_by_target: dict[str, set[str]] = {
         tid: _descendant_location_ids(loc_by_id, tid)
         for tid in target_loc_ids
@@ -1324,11 +1625,13 @@ def _location_entry_dict(
     file_count = int((agg or {}).get("files") or data.get("files") or 0)
     folder_count = int((agg or {}).get("folders") or data.get("folders") or 0)
     total_size = int((agg or {}).get("bytes") or data.get("bytes") or data.get("quota_used") or 0)
-    has_direct = bool((agg or {}).get("has_direct_children")) if agg and "has_direct_children" in agg else bool(
-        agg and (agg.get("files", 0) > 0 or agg.get("folders", 0) > 0)
+    special_kind = _special_kind_for(row, synced)
+    has_direct = False if special_kind == "host" else (
+        bool((agg or {}).get("has_direct_children")) if agg and "has_direct_children" in agg else bool(
+            agg and (agg.get("files", 0) > 0 or agg.get("folders", 0) > 0)
+        )
     )
     is_indexed = bool(has_direct or file_count > 0 or folder_count > 0)
-    special_kind = _special_kind_for(row, synced)
     sync_payload: dict[str, Any] | None = dict(synced) if synced else None
     if sync_payload is None and special_kind == "google_drive":
         sync_payload = {
@@ -1909,6 +2212,7 @@ def fileindexer_children(
     view: str = "host",
     host: str | None = None,
     limit: int = 500,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return direct children under the root (`view='host'|'catalog'`), a Location, or a Folder in `d26.fs.*`."""
     host_name = _local_host(host)
@@ -1929,7 +2233,14 @@ def fileindexer_children(
                 None,
             )
             if matched_loc is not None:
-                return fileindexer_children(con, location=matched_loc, view=view, host=host, limit=limit)
+                return fileindexer_children(
+                    con,
+                    location=matched_loc,
+                    view=view,
+                    host=host,
+                    limit=limit,
+                    refresh_connect=refresh_connect,
+                )
 
         try:
             frow = _resolve_folder_row(con, folder)
@@ -2052,7 +2363,13 @@ def fileindexer_children(
         cat_key, _group_label = CATALOG_GROUP_BY_ID[location]
         tops = children_of.get(None, [])
         members = [r for r in tops if location_category(r) == cat_key]
-        mem_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in members], synced_map)
+        mem_aggs = _subtree_location_aggs(
+            con,
+            loc_by_id,
+            [str(r["id"]) for r in members],
+            synced_map,
+            refresh_connect=refresh_connect,
+        )
         return [
             _location_entry_dict(
                 r,
@@ -2074,7 +2391,13 @@ def fileindexer_children(
             if cid not in seen_child_ids and cid in loc_by_id:
                 child_locs.append(loc_by_id[cid])
                 seen_child_ids.add(cid)
-        loc_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in child_locs], synced_map)
+        loc_aggs = _subtree_location_aggs(
+            con,
+            loc_by_id,
+            [str(r["id"]) for r in child_locs],
+            synced_map,
+            refresh_connect=refresh_connect,
+        )
         entries = [
             _location_entry_dict(
                 r,
@@ -2213,7 +2536,13 @@ def fileindexer_children(
         host_uri = f"file://{host_name}"
         host_ids = {str(r["id"]) for r in tops if str(r.get("uri") or "").rstrip("/").casefold() == host_uri}
         selected = [r for hid in host_ids for r in children_of.get(hid, [])] or tops
-        sel_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in selected], synced_map)
+        sel_aggs = _subtree_location_aggs(
+            con,
+            loc_by_id,
+            [str(r["id"]) for r in selected],
+            synced_map,
+            refresh_connect=refresh_connect,
+        )
         return [
             _location_entry_dict(
                 r,
@@ -2225,13 +2554,19 @@ def fileindexer_children(
             for r in selected
         ]
 
-    top_aggs = _subtree_location_aggs(con, loc_by_id, [str(r["id"]) for r in tops], synced_map)
+    top_aggs = _subtree_location_aggs(
+        con,
+        loc_by_id,
+        [str(r["id"]) for r in tops],
+        synced_map,
+        refresh_connect=refresh_connect,
+    )
     grouped: dict[str, list[dict[str, Any]]] = {"workstation": [], "server": [], "cloud": []}
     for r in tops:
         grouped[location_category(r)].append(r)
 
-    group_entries: list[dict[str, Any]] = []
-    for cat_key, group_id, group_title in CATALOG_GROUPS:
+    group_stats: dict[str, dict[str, Any]] = {}
+    for cat_key, _group_id, _group_title in CATALOG_GROUPS:
         members = grouped[cat_key]
         sibling_non_cat_descs: set[str] = set()
         for r in members:
@@ -2247,37 +2582,28 @@ def fileindexer_children(
                 and all(cid in sibling_non_cat_descs for cid in cat_children[str(r["id"])])
             )
         ]
-        total_files = sum(int(a.get("files") or 0) for a in m_aggs)
-        total_folders = sum(int(a.get("folders") or 0) for a in m_aggs)
-        total_bytes = sum(int(a.get("bytes") or 0) for a in m_aggs)
-        starts = [a["span_start"] for a in m_aggs if a.get("span_start") is not None]
-        ends = [a["span_end"] for a in m_aggs if a.get("span_end") is not None]
-        span_obj = _serialize_span(min(starts) if starts else None, max(ends) if ends else None, is_photo=True)
-        group_entries.append({
-            "id": group_id,
-            "uid": group_id,
-            "type": "group",
-            "group_id": cat_key,
-            "name": group_title,
-            "kind": group_title.casefold(),
-            "location_category": cat_key,
+        span_start: Any = None
+        span_end: Any = None
+        for a in m_aggs:
+            span_start = _min_ts(span_start, a.get("span_start"))
+            span_end = _max_ts(span_end, a.get("span_end"))
+        group_stats[cat_key] = {
             "member_count": len(members),
-            "has_child_locations": bool(members),
-            "indexable": False,
-            "span": span_obj,
-            "summary": {
-                "location_id": group_id,
-                "file_count": total_files,
-                "folder_count": total_folders,
-                "total_size": total_bytes,
-                "is_indexed": bool(total_files > 0 or total_folders > 0),
-                "is_processing": False,
-            },
-        })
-    return group_entries
+            "files": sum(int(a.get("files") or 0) for a in m_aggs),
+            "folders": sum(int(a.get("folders") or 0) for a in m_aggs),
+            "bytes": sum(int(a.get("bytes") or 0) for a in m_aggs),
+            "span": _serialize_span(span_start, span_end, is_photo=True),
+        }
+    return build_catalog_group_entries(group_stats)
 
 
-def fileindexer_location(con: Any, location_id: str, *, host: str | None = None) -> dict[str, Any]:
+def fileindexer_location(
+    con: Any,
+    location_id: str,
+    *,
+    host: str | None = None,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> dict[str, Any]:
     """Return one Location row + `details` panel aggregates across its full subtree from `d26.fs.*`."""
     host_name = _local_host(host)
     locs = _load_locations_rows(con)
@@ -2286,15 +2612,14 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
     lid = _resolve_location_id(loc_by_id, location_id)
     row = loc_by_id[lid]
     has_children = any(r.get("parent_id") == lid for r in locs) or bool(_catalog_children_map(loc_by_id).get(lid))
-    desc_set = _descendant_location_ids(loc_by_id, lid)
-    all_desc_ids: set[str] = set(desc_set)
-    for d in desc_set:
-        sinfo = synced_map.get(d)
-        sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
-        if sid and sid in loc_by_id:
-            all_desc_ids.update(_descendant_location_ids(loc_by_id, sid))
-    desc_ids = sorted(all_desc_ids)
-    agg_summary = _subtree_location_aggs(con, loc_by_id, [lid], synced_map).get(lid) or {
+    agg_summary = _subtree_location_aggs(
+        con,
+        loc_by_id,
+        [lid],
+        synced_map,
+        include_types=True,
+        refresh_connect=refresh_connect,
+    ).get(lid) or {
         "has_direct_children": False,
         "folders": 0,
         "files": 0,
@@ -2303,39 +2628,55 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
         "span_start": None,
         "span_end": None,
     }
-    type_rows = _exec_rows(
-        con,
-        """
-        WITH RECURSIVE folder_map AS (
-            SELECT id AS node_id, 0 AS depth
-            FROM ONLY fs.locations
-            WHERE id = ANY(%s::uuid[])
-              AND status IS DISTINCT FROM 'rejected'
-              AND (coalesce(flags, 0) & %s) = 0
-            UNION ALL
-            SELECT f.id AS node_id, fm.depth + 1
-            FROM ONLY fs.files f
-            JOIN folder_map fm ON f.parent_id = fm.node_id
-            WHERE fm.depth < 32
-              AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+    raw_tc = agg_summary.get("type_counts")
+    if isinstance(raw_tc, Mapping):
+        type_rows = [
+            {"kind": k, "cnt": int(v)}
+            for k, v in sorted(raw_tc.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:12]
+            if int(v or 0) > 0
+        ]
+    else:
+        desc_set = _descendant_location_ids(loc_by_id, lid)
+        all_desc_ids: set[str] = set(desc_set)
+        for d in desc_set:
+            sinfo = synced_map.get(d)
+            sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+            if sid and sid in loc_by_id:
+                all_desc_ids.update(_descendant_location_ids(loc_by_id, sid))
+        desc_ids = sorted(all_desc_ids)
+        type_rows = _exec_rows(
+            con,
+            """
+            WITH RECURSIVE folder_map AS (
+                SELECT id AS node_id, 0 AS depth
+                FROM ONLY fs.locations
+                WHERE id = ANY(%s::uuid[])
+                  AND status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(flags, 0) & %s) = 0
+                UNION ALL
+                SELECT f.id AS node_id, fm.depth + 1
+                FROM ONLY fs.files f
+                JOIN folder_map fm ON f.parent_id = fm.node_id
+                WHERE fm.depth < 32
+                  AND (f.type = ANY(%s::text[]) OR coalesce((f.data->>'is_folder')::boolean, false))
+                  AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
+                  AND """ + _visible_file_sql("f") + """
+            )
+            SELECT CASE
+                       WHEN f.type = 'photo' AND lower(coalesce(f.kind, '')) = 'lrc_video' THEN 'video'
+                       ELSE coalesce(f.type, 'file')
+                   END AS kind,
+                   count(*)::int AS cnt
+            FROM folder_map fm
+            JOIN ONLY fs.files f ON f.parent_id = fm.node_id
+            WHERE """ + _visible_file_sql("f") + """
               AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
-              AND """ + _visible_file_sql("f") + """
+            GROUP BY 1
+            ORDER BY 2 DESC, 1 ASC
+            LIMIT 12
+            """,
+            (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES)),
         )
-        SELECT CASE
-                   WHEN f.type = 'photo' AND lower(coalesce(f.kind, '')) = 'lrc_video' THEN 'video'
-                   ELSE coalesce(f.type, 'file')
-               END AS kind,
-               count(*)::int AS cnt
-        FROM folder_map fm
-        JOIN ONLY fs.files f ON f.parent_id = fm.node_id
-        WHERE """ + _visible_file_sql("f") + """
-          AND NOT coalesce((f.data->>'manual_ignore')::boolean, false)
-        GROUP BY 1
-        ORDER BY 2 DESC, 1 ASC
-        LIMIT 12
-        """,
-        (desc_ids, OUT_OF_SIGHT_MASK, list(FOLDER_TYPES)),
-    )
     entry = _location_entry_dict(
         row,
         has_children=has_children,
@@ -2358,7 +2699,12 @@ def fileindexer_location(con: Any, location_id: str, *, host: str | None = None)
     return entry
 
 
-def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
+def fileindexer_folder(
+    con: Any,
+    folder_id: str,
+    *,
+    refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> dict[str, Any]:
     """Return one folder entry (real or virtual flat-URI) with recursive subtree counts and owning `file_location_id`."""
     locs = _load_locations_rows(con)
     loc_by_id = {str(r["id"]): r for r in locs}
@@ -2376,7 +2722,13 @@ def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
         )
         if matched_loc is not None:
             lid = str(matched_loc["id"])
-            agg = _subtree_location_aggs(con, loc_by_id, [lid], synced_map).get(lid) or {
+            agg = _subtree_location_aggs(
+                con,
+                loc_by_id,
+                [lid],
+                synced_map,
+                refresh_connect=refresh_connect,
+            ).get(lid) or {
                 "folders": 0, "files": 0, "bytes": 0, "span_start": None, "span_end": None,
             }
             return _virtual_folder_entry(
@@ -2413,6 +2765,151 @@ def fileindexer_folder(con: Any, folder_id: str) -> dict[str, Any]:
         if flat_summary is not None:
             _merge_flat_agg_into_folder(entry, flat_summary)
     return entry
+
+
+def fileindexer_search(
+    con: Any,
+    q: str,
+    *,
+    location: str = "",
+    kind: str = "",
+    host: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Full-text search across `d26.fs.locations` and `d26.fs.files` (backed by GIN FTS `idx_fs_files_search_fts`)."""
+    clean_q = str(q or "").strip()
+    if not clean_q:
+        raise ValueError("search query q must be non-empty")
+    lim = max(1, min(500, int(limit)))
+    off = max(0, int(offset))
+    kind_clean = str(kind or "").strip()
+    kind_low = kind_clean.casefold()
+    host_name = _local_host(host)
+
+    locs = _load_locations_rows(con)
+    loc_by_id = {str(r["id"]): r for r in locs}
+    synced_map = _load_synced_links(con)
+    loc_by_uri = {
+        str(r.get("uri") or "").rstrip("/").casefold(): str(r["id"])
+        for r in locs
+        if r.get("uri")
+    }
+    children_of: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
+    for r in locs:
+        children_of[r.get("parent_id")].append(r)
+
+    scope_ids: set[str] | None = None
+    scope_uris: list[str] = []
+    if location and str(location).strip():
+        root_lid = _resolve_location_id(loc_by_id, str(location).strip())
+        scope_ids = set(_descendant_location_ids(loc_by_id, root_lid))
+        for sid_src in list(scope_ids):
+            sinfo = synced_map.get(sid_src)
+            sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
+            if sid and sid in loc_by_id:
+                scope_ids.update(_descendant_location_ids(loc_by_id, sid))
+        scope_uris = sorted({
+            str(loc_by_id[i].get("uri") or "").rstrip("/").casefold()
+            for i in scope_ids
+            if loc_by_id.get(i) and loc_by_id[i].get("uri")
+        })
+
+    items: list[dict[str, Any]] = []
+    loc_hits = 0
+    if off == 0 and (not kind_low or kind_low == "location"):
+        q_low = clean_q.casefold()
+        max_loc_hits = min(20, lim)
+        for r in locs:
+            rid = str(r["id"])
+            if scope_ids is not None and rid not in scope_ids:
+                continue
+            data = r.get("data") if isinstance(r.get("data"), Mapping) else {}
+            if bool(data.get("manual_ignore")):
+                continue
+            hay = f"{r.get('title') or ''} {r.get('uri') or ''} {r.get('kind') or ''}".casefold()
+            if q_low not in hay:
+                continue
+            items.append(
+                _location_entry_dict(
+                    r,
+                    has_children=bool(children_of.get(rid)),
+                    agg=None,
+                    host_name=host_name,
+                    synced=synced_map.get(rid),
+                )
+            )
+            loc_hits += 1
+            if loc_hits >= max_loc_hits:
+                break
+
+    remaining = lim - len(items)
+    has_more = False
+    has_alnum = bool(re.findall(r"[^\W_]+", clean_q))
+    if remaining > 0 and kind_low != "location" and has_alnum:
+        fts_vec = (
+            "to_tsvector('simple', regexp_replace("
+            "left(coalesce(title, '') || ' ' || coalesce(meta->>'uri', '') || ' ' || coalesce(data->>'member_path', ''), 16384), "
+            "'[^[:alnum:]]+', ' ', 'g'))"
+        )
+        conds = [
+            _visible_file_sql(),
+            "NOT coalesce((data->>'manual_ignore')::boolean, false)",
+            f"{fts_vec} @@ plainto_tsquery('simple', regexp_replace(%s, '[^[:alnum:]]+', ' ', 'g'))",
+        ]
+        params: list[Any] = [clean_q]
+        if scope_uris:
+            conds.append(
+                "(lower(coalesce(meta->>'location_uri', '')) = ANY(%s::text[]) "
+                "OR EXISTS (SELECT 1 FROM unnest(%s::text[]) p(u) WHERE left(lower(coalesce(meta->>'uri', '')), length(p.u) + 1) = p.u || '/'))"
+            )
+            params.extend((scope_uris, scope_uris))
+        if kind_low:
+            if kind_low == "folder":
+                conds.append("(type = ANY(%s::text[]) OR coalesce((data->>'is_folder')::boolean, false))")
+                params.append(list(FOLDER_TYPES))
+            elif kind_low == "video":
+                conds.append("(type = 'video' OR (type = 'photo' AND lower(coalesce(kind, '')) = 'lrc_video'))")
+            else:
+                conds.append("(lower(coalesce(type, '')) = %s OR lower(coalesce(kind, '')) = %s)")
+                params.extend((kind_low, kind_low))
+        params.extend((remaining + 1, off))
+        frows = _exec_rows(
+            con,
+            f"""
+            SELECT id::text AS id, parent_id::text AS parent_id, type, kind, title,
+                   meta->>'uri' AS uri, lower(span) AS span_start, upper(span) AS span_end,
+                   data, meta, updated
+            FROM ONLY fs.files
+            WHERE {" AND ".join(conds)}
+            ORDER BY updated DESC NULLS LAST, id ASC
+            LIMIT %s OFFSET %s
+            """,
+            params,
+        )
+        if len(frows) > remaining:
+            has_more = True
+            frows = frows[:remaining]
+        for fr in frows:
+            fmeta = fr.get("meta") if isinstance(fr.get("meta"), Mapping) else {}
+            loc_uri = str(fmeta.get("location_uri") or "").rstrip("/").casefold()
+            owner_lid = loc_by_uri.get(loc_uri) if loc_uri else None
+            if not owner_lid and fr.get("uri"):
+                owner_match = _find_owner_location_for_uri(locs, synced_map, str(fr["uri"]))
+                if owner_match is not None:
+                    owner_lid = owner_match[0]
+            items.append(_file_row_to_entry(fr, location_id=owner_lid or str(fr.get("parent_id") or "")))
+
+    return {
+        "query": clean_q,
+        "location": str(location).strip() or None,
+        "kind": kind_clean or None,
+        "limit": lim,
+        "offset": off,
+        "total": len(items),
+        "has_more": has_more,
+        "items": items,
+    }
 
 
 def list_ignored_uris(con: Any) -> list[str]:
@@ -2991,6 +3488,12 @@ def fileindexer_progress(
         cat_id = loc_id_by_uri.get(cat_uri) if cat_uri else None
         if cat_id and cat_id != lid and lid not in children_by_parent[cat_id]:
             children_by_parent[cat_id].append(lid)
+    for sr in synced_rows:
+        fid = str(sr.get("from_id") or "")
+        tid = str(sr.get("to_id") or "")
+        if fid and tid and fid != tid and fid in loc_by_id and tid in loc_by_id:
+            if tid not in children_by_parent[fid]:
+                children_by_parent[fid].append(tid)
 
     def _descendant_uris(root_id: str) -> list[str]:
         out: list[str] = []
@@ -3144,7 +3647,17 @@ def register_fileindexer_routes(
     ) -> list[dict[str, Any]]:
         try:
             with connect() as con:
-                return fileindexer_children(con, location=location, folder=folder, view=view, host=host, limit=limit)
+                res = fileindexer_children(
+                    con,
+                    location=location,
+                    folder=folder,
+                    view=view,
+                    host=host,
+                    limit=limit,
+                    refresh_connect=connect,
+                )
+                _commit_if_writable(con)
+                return res
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except LookupError as exc:
@@ -3154,7 +3667,9 @@ def register_fileindexer_routes(
     def fi_location(location_id: str, host: str | None = None) -> dict[str, Any]:
         try:
             with connect() as con:
-                return fileindexer_location(con, location_id, host=host)
+                res = fileindexer_location(con, location_id, host=host, refresh_connect=connect)
+                _commit_if_writable(con)
+                return res
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except LookupError as exc:
@@ -3164,7 +3679,34 @@ def register_fileindexer_routes(
     def fi_folder(id: str = Query(...)) -> dict[str, Any]:
         try:
             with connect() as con:
-                return fileindexer_folder(con, id)
+                res = fileindexer_folder(con, id, refresh_connect=connect)
+                _commit_if_writable(con)
+                return res
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get(f"{base}/search")
+    def fi_search(
+        q: str = Query(..., min_length=1),
+        location: str = "",
+        kind: str = "",
+        host: str | None = None,
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            with connect() as con:
+                return fileindexer_search(
+                    con,
+                    q,
+                    location=location,
+                    kind=kind,
+                    host=host,
+                    limit=limit,
+                    offset=offset,
+                )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except LookupError as exc:
@@ -3174,7 +3716,11 @@ def register_fileindexer_routes(
     def fi_ignored() -> dict[str, Any]:
         with connect() as con:
             uris = list_ignored_uris(con)
-            return {"total": len(uris), "uris": uris}
+            return {
+                "total": len(uris),
+                "uris": uris,
+                "items": [{"id": u, "uri": u, "title": u} for u in uris],
+            }
 
     @app.post(f"{base}/ignore")
     def fi_set_ignore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -3288,8 +3834,9 @@ class D26FileIndexerClient:
         items = data.get("items") if isinstance(data, Mapping) else data
         return list(items or ())
 
-    def file_indexer_stats(self) -> dict[str, Any]:
-        return dict(self._get(f"{self.prefix}/stats"))
+    def file_indexer_stats(self, *, refresh: bool = False) -> dict[str, Any]:
+        params = {"refresh": "true"} if refresh else None
+        return dict(self._get(f"{self.prefix}/stats", params=params))
 
     def file_indexer_progress(self, *, include_dagster: bool = True, refresh: bool = False) -> dict[str, Any]:
         params: dict[str, Any] = {"include_dagster": "true" if include_dagster else "false"}
@@ -3307,6 +3854,32 @@ class D26FileIndexerClient:
     def file_indexer_location(self, location_id: str) -> dict[str, Any]:
         row = self._get(f"{self.prefix}/location/{location_id}", params={"host": self.host})
         return _hydrate_entry_spans(row)
+
+    def file_indexer_search(
+        self,
+        q: str,
+        *,
+        location: str = "",
+        kind: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        data = dict(
+            self._get(
+                f"{self.prefix}/search",
+                params={
+                    "q": q,
+                    "location": location,
+                    "kind": kind,
+                    "host": self.host,
+                    "limit": int(limit),
+                    "offset": int(offset),
+                },
+            )
+        )
+        if isinstance(data.get("items"), list):
+            data["items"] = _hydrate_entry_spans(data["items"])
+        return data
 
     def _post(self, path: str, *, payload: Mapping[str, Any]) -> Any:
         if self._injected is not None:

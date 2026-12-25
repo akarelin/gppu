@@ -502,6 +502,55 @@ def test_dropbox_location_classification_sync_and_ignores(tmp_path) -> None:
     assert probe(db_cache).type == "ignored"
 
 
+def test_fileindexer_search_ignored_items_and_fast_rollup_tree_over_live_d26() -> None:
+    import time
+
+    dsn = _d26_dsn()
+    app = build_fileindexer_app(dsn)
+
+    with TestClient(app) as tc:
+        cli = D26FileIndexerClient("http://testserver", host="alex-pc", client=tc)
+
+        # 1. Shared FTS search across locations + files (with kind & location scoping and error validation)
+        res = cli.file_indexer_search("Linked Data", limit=20)
+        assert res["query"] == "Linked Data"
+        assert res["total"] > 0 and len(res["items"]) == res["total"]
+        assert any(it.get("type") in ("file", "folder", "location") for it in res["items"])
+
+        loc_only = cli.file_indexer_search("alex-pc", kind="location", limit=10)
+        assert loc_only["total"] > 0
+        assert all(it["type"] == "location" for it in loc_only["items"])
+
+        scoped = cli.file_indexer_search("README", location="file://alex-pc/D:/Dev", limit=10)
+        assert scoped["location"] == "file://alex-pc/D:/Dev"
+        assert isinstance(scoped["items"], list)
+
+        assert tc.get("/api/fs/indexer/search", params={"q": "   "}).status_code == 422
+        assert tc.get("/api/fs/indexer/search", params={"q": "test", "location": str(uuid.uuid4())}).status_code == 404
+
+        # 2. /ignored returns both `uris` and declarative dashboard-compatible `items`
+        ign_resp = tc.get("/api/fs/indexer/ignored")
+        assert ign_resp.status_code == 200
+        ign_body = ign_resp.json()
+        assert ign_body["total"] == len(ign_body["uris"]) == len(ign_body["items"])
+        assert cli.file_indexer_ignored() == ign_body["uris"]
+
+        # 3. Enriched rollup keeps children(host/catalog) and location(D:) fast (<1.5s vs prior >30s timeout)
+        warm_roots = cli.file_indexer_children(view="host")  # warm in-memory rollup
+        d_loc = next(r for r in warm_roots if r.get("canonical") == "file://alex-pc/D:")
+        t0 = time.perf_counter()
+        host_roots = cli.file_indexer_children(view="host")
+        cat_roots = cli.file_indexer_children(view="catalog")
+        d_detail = cli.file_indexer_location(d_loc["id"])
+        dt = time.perf_counter() - t0
+        assert dt < 1.5, f"children(host/catalog)+location(D:) took {dt:.3f}s (expected <1.5s from cached rollup)"
+        assert len(host_roots) >= 3
+        assert [g["id"] for g in cat_roots] == ["group:workstations", "group:servers", "group:clouds"]
+        assert d_detail["details"]["file_count"] > 100_000
+        assert len(d_detail["details"]["recognized_sets"]) > 0
+
+
+
 
 
 
