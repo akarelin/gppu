@@ -42,9 +42,9 @@ FS_ROLLUP_CACHE_TABLE_KEY: str = "fs_indexer:rollup"
 _FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
     ("enable_sort", "off"),
     ("jit", "off"),
-    ("work_mem", "64MB"),
-    ("max_parallel_workers_per_gather", "8"),
-    ("statement_timeout", "120000"),
+    ("work_mem", "512MB"),
+    ("max_parallel_workers_per_gather", "4"),
+    ("statement_timeout", "300000"),
 )
 _UNSET = object()
 _FS_ROLLUP_LOCK = threading.Lock()
@@ -902,7 +902,7 @@ def _get_fs_files_rollup_with_meta(
         )
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=125.0)
+        wait_ev.wait(timeout=305.0)
         with _FS_ROLLUP_LOCK:
             entry = _FS_ROLLUP_CACHE.get(key)
             err_rec = _FS_ROLLUP_ERRORS.get(key)
