@@ -14,6 +14,7 @@ Supported collectors:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -1451,15 +1452,109 @@ def collect_openclaw_sqlite_copies(
     return out
 
 
+def _settle_waiting_subagent_parents(cur: Any) -> None:
+    """Link subagent rows whose `meta.parent_uid` now matches a registered parent session."""
+    cur.execute(
+        f"""
+        UPDATE sessions.sessions child
+        SET parent_id = parent.id, updated = now()
+        FROM ONLY sessions.sessions parent
+        WHERE child.parent_id IS NULL
+          AND child.meta->>'parent_uid' IS NOT NULL
+          AND lower(parent.meta->>'uid') = lower(child.meta->>'parent_uid')
+          AND child.id <> parent.id
+          AND (child.flags & {int(READ_ONLY)}) = 0
+          AND child.status <> 'rejected'
+          AND (child.flags & {int(Flags.DELETED)}) = 0
+        """
+    )
+
+
+def _fetch_existing_sessions_for_batch(
+    cur: Any,
+    batch_uids: Sequence[str],
+) -> tuple[
+    dict[tuple[str | None, str], tuple[Any, ...]],
+    dict[str, tuple[Any, ...]],
+    dict[str, tuple[Any, ...]],
+]:
+    """Load ONLY the existing `sessions.sessions` rows matching `batch_uids` (bounded O(batch_size) RAM)."""
+    exact_candidates: set[str] = set()
+    lower_candidates: set[str] = set()
+    for u in batch_uids:
+        if not u:
+            continue
+        exact_candidates.add(u)
+        lo = u.lower()
+        exact_candidates.add(lo)
+        exact_candidates.add(u.upper())
+        lower_candidates.add(lo)
+
+    by_h_uid: dict[tuple[str | None, str], tuple[Any, ...]] = {}
+    by_uid_any: dict[str, tuple[Any, ...]] = {}
+    by_alias: dict[str, tuple[Any, ...]] = {}
+    if not exact_candidates:
+        return by_h_uid, by_uid_any, by_alias
+
+    seen_sids: set[str] = set()
+
+    def _ingest_rows(rows: Sequence[tuple[Any, ...]]) -> None:
+        for rec in rows:
+            sid, h, u, fl, dt, mt, st, lo, hi, pid = rec
+            sid_s = str(sid)
+            if sid_s in seen_sids:
+                continue
+            seen_sids.add(sid_s)
+            hn = normalize_harness(h)
+            un = str(u).lower()
+            info = (sid_s, hn, str(u), int(fl or 0), dict(dt or {}), dict(mt or {}), st, lo, hi, pid)
+            by_h_uid[(hn, un)] = info
+            if un not in by_uid_any or hn is not None:
+                by_uid_any[un] = info
+            for a in (mt or {}).get("aliases") or ():
+                by_alias[str(a).lower()] = info
+
+    # 1. Primary index lookup via `idx_sessions_sessions_uid`
+    cur.execute(
+        """
+        SELECT id::text, meta->>'harness', meta->>'uid', flags, data, meta, status,
+               lower(span), upper(span), parent_id::text
+        FROM ONLY sessions.sessions
+        WHERE meta->>'uid' = ANY(%s)
+        """,
+        (sorted(exact_candidates),),
+    )
+    _ingest_rows(cur.fetchall())
+
+    # 2. Alias lookup via `idx_sessions_sessions_aliases_gin` for any UIDs not matched directly
+    unmatched_uids = sorted(u for u in lower_candidates if u not in by_uid_any)
+    if unmatched_uids:
+        cur.execute(
+            """
+            SELECT id::text, meta->>'harness', meta->>'uid', flags, data, meta, status,
+                   lower(span), upper(span), parent_id::text
+            FROM ONLY sessions.sessions
+            WHERE meta->>'uid' IS NOT NULL
+              AND meta->'aliases' ?| %s
+            """,
+            (unmatched_uids,),
+        )
+        _ingest_rows(cur.fetchall())
+
+    return by_h_uid, by_uid_any, by_alias
+
+
 def register_session_copies_to_d26(
     observations: Iterable[Mapping[str, Any]],
     d26_pg_url: str,
     *,
     managed_by: str = "dagster26_register",
     dry_run: bool = False,
+    batch_size: int = 500,
+    settle_parents: bool = True,
     log=print,
 ) -> dict[str, Any]:
-    """Metadata-only batch upserter into `d26.sessions.sessions` (0x2001) and `d26.sessions.links` (`source_file`).
+    """Metadata-only bounded-memory batch upserter into `d26.sessions.sessions` (0x2001) and `d26.sessions.links` (`source_file`).
 
     Guarantees:
     - NEVER inserts, updates, or deletes rows in `sessions.messages` (0x2002).
@@ -1467,14 +1562,16 @@ def register_session_copies_to_d26(
     - NEVER overwrites `canonical_source` or downgrades `copy_status` on already-imported sessions (`ready`/`conflict`/`live_stream`).
     - Records every discovered copy in `meta.files[copy_key]` with size/lines/messages/turns/span/archive_mtime so Alex
       can compare all copies before choosing which copy to import.
+    - Processes sessions in bounded batches (`batch_size`) using indexed per-batch lookups so peak RSS stays bounded
+      even on 50k+ session tables (never `fetchall()`s all of `sessions.sessions` or `sessions.links`).
     """
     import psycopg2
     from psycopg2.extras import execute_values
 
-    # Group incoming observations by normalized (harness, uid)
+    # Group incoming observations by normalized (harness, uid) without duplicating full list
     grouped: dict[tuple[str | None, str], list[dict[str, Any]]] = defaultdict(list)
     uid_harnesses: dict[str, set[str]] = defaultdict(set)
-    raw_list: list[dict[str, Any]] = []
+    observations_in = 0
 
     for obs in observations:
         raw_uid = obs.get("uid")
@@ -1492,17 +1589,22 @@ def register_session_copies_to_d26(
         item["subagent"] = bool(obs.get("subagent") or comp_sub or norm_parent)
         if alias:
             item["aliases"] = sorted({*(obs.get("aliases") or ()), alias})
-        raw_list.append(item)
+        observations_in += 1
         if h:
             uid_harnesses[norm_uid].add(h)
+        grouped[(h, norm_uid)].append(item)
 
-    for item in raw_list:
-        uid = item["uid"]
-        h = item["harness"]
-        if h is None and len(uid_harnesses.get(uid, ())) == 1:
-            h = next(iter(uid_harnesses[uid]))
-            item["harness"] = h
-        grouped[(h, uid)].append(item)
+    # Fold harness=None buckets into the single known harness for that UID when unambiguous
+    none_keys = [k for k in grouped if k[0] is None]
+    for _, uid in none_keys:
+        hs = uid_harnesses.get(uid)
+        if hs and len(hs) == 1:
+            sole_h = next(iter(hs))
+            items_none = grouped.pop((None, uid))
+            for it in items_none:
+                it["harness"] = sole_h
+            grouped[(sole_h, uid)].extend(items_none)
+    uid_harnesses.clear()
 
     if not grouped:
         return {
@@ -1517,6 +1619,7 @@ def register_session_copies_to_d26(
             "dry_run": dry_run,
         }
 
+    eff_batch = max(1, int(batch_size))
     now_iso = datetime.now(UTC).isoformat()
     con = psycopg2.connect(d26_pg_url)
     sessions_inserted = 0
@@ -1526,353 +1629,351 @@ def register_session_copies_to_d26(
     skipped_rejected = 0
     skipped_ro = 0
     by_harness: dict[str, int] = defaultdict(int)
+    unique_sessions_seen = len(grouped)
+    sorted_keys = sorted(grouped.keys(), key=lambda k: (k[1], k[0] or ""))
 
     try:
         with con.cursor() as cur:
-            # 1. Load existing canonical sessions
-            cur.execute(
-                """
-                SELECT id::text, meta->>'harness', meta->>'uid', flags, data, meta, status,
-                       lower(span), upper(span), parent_id::text
-                FROM ONLY sessions.sessions
-                WHERE meta->>'uid' IS NOT NULL
-                """
-            )
-            by_h_uid: dict[tuple[str | None, str], tuple[Any, ...]] = {}
-            by_uid_any: dict[str, tuple[Any, ...]] = {}
-            by_alias: dict[str, tuple[Any, ...]] = {}
-            for rec in cur.fetchall():
-                sid, h, u, fl, dt, mt, st, lo, hi, pid = rec
-                hn = normalize_harness(h)
-                un = str(u).lower()
-                info = (str(sid), hn, str(u), int(fl or 0), dict(dt or {}), dict(mt or {}), st, lo, hi, pid)
-                by_h_uid[(hn, un)] = info
-                if un not in by_uid_any or hn is not None:
-                    by_uid_any[un] = info
-                for a in (mt or {}).get("aliases") or ():
-                    by_alias[str(a).lower()] = info
+            for start_idx in range(0, len(sorted_keys), eff_batch):
+                batch_keys = sorted_keys[start_idx : start_idx + eff_batch]
+                batch_items: list[tuple[str | None, str, list[dict[str, Any]]]] = [
+                    (h, uid, grouped.pop((h, uid))) for h, uid in batch_keys
+                ]
 
-            # 2. Load fs.files URI -> id lookup for `source_file` links (scoped to referenced URIs)
-            candidate_uris: set[str] = set()
-            for obs_list in grouped.values():
-                for o in obs_list:
-                    for u in (o.get("archive_uri"), o.get("copy_key"), o.get("address")):
-                        if isinstance(u, str) and u and "!" not in u and "#" not in u:
-                            candidate_uris.add(u.rstrip("/").lower())
-            fs_id_by_uri: dict[str, str] = {}
-            if candidate_uris:
-                cur.execute(
-                    """
-                    SELECT lower(rtrim(meta->>'uri', '/')), id::text
-                    FROM ONLY fs.files
-                    WHERE lower(rtrim(meta->>'uri', '/')) = ANY(%s)
-                      AND (coalesce(flags, 0) & %s) = 0
-                    """,
-                    (sorted(candidate_uris), int(Flags.DELETED)),
+                # 1. Load ONLY existing sessions matching this batch's UIDs & parent_uids
+                batch_lookup_uids: set[str] = set()
+                candidate_uris: set[str] = set()
+                for _, uid, obs_list in batch_items:
+                    batch_lookup_uids.add(uid)
+                    for o in obs_list:
+                        p_u = o.get("parent_uid")
+                        if isinstance(p_u, str) and p_u:
+                            batch_lookup_uids.add(p_u)
+                        if not o.get("fs_file_id"):
+                            for u in (o.get("archive_uri"), o.get("copy_key"), o.get("address")):
+                                if isinstance(u, str) and u and "!" not in u and "#" not in u:
+                                    candidate_uris.add(u.rstrip("/").lower())
+
+                by_h_uid, by_uid_any, by_alias = _fetch_existing_sessions_for_batch(
+                    cur, sorted(batch_lookup_uids)
                 )
-                for u_low, fid in cur.fetchall():
-                    if u_low and fid:
-                        fs_id_by_uri[str(u_low)] = str(fid)
 
-            # 3. Load existing source_file links
-            cur.execute(
-                """
-                SELECT from_id::text, to_id::text
-                FROM ONLY sessions.links
-                WHERE type = 'source_file'
-                """
-            )
-            existing_links: set[tuple[str, str]] = {(str(r[0]), str(r[1])) for r in cur.fetchall() if r[0] and r[1]}
-
-            # First pass: resolve/mint persistent 0x2001 IDs
-            id_by_h_uid: dict[tuple[str | None, str], str] = {k: v[0] for k, v in by_h_uid.items()}
-            id_by_uid: dict[str, str] = {k: v[0] for k, v in by_uid_any.items()}
-            resolved: list[tuple[str, str | None, str, tuple[Any, ...] | None, list[dict[str, Any]]]] = []
-
-            for (h, uid), obs_list in sorted(grouped.items(), key=lambda kv: (kv[0][1], kv[0][0] or "")):
-                hit = (
-                    by_h_uid.get((h, uid))
-                    or by_h_uid.get((None, uid))
-                    or by_uid_any.get(uid)
-                    or by_alias.get(uid)
-                )
-                if hit:
-                    sid = hit[0]
-                    canon_uid = hit[2]
-                else:
-                    sid = str(ShardUUID.create(Shard.SESSIONS_SESSIONS))
-                    canon_uid = uid
-                id_by_h_uid[(h, canon_uid.lower())] = sid
-                id_by_uid.setdefault(canon_uid.lower(), sid)
-                id_by_uid.setdefault(uid, sid)
-                resolved.append((sid, h, canon_uid, hit, obs_list))
-
-            upsert_rows: list[tuple[Any, ...]] = []
-            link_rows: list[tuple[Any, ...]] = []
-            seen_new_links: set[tuple[str, str]] = set()
-
-            for sid, h, canon_uid, hit, obs_list in resolved:
-                if hit:
-                    _, old_h, _, old_flags, old_data, old_meta, old_status, old_lo, old_hi, old_pid = hit
-                    if _is_rejected(old_status, old_flags):
-                        skipped_rejected += 1
-                        continue
-                    if old_flags & int(READ_ONLY):
-                        skipped_ro += 1
-                        continue
-                    existing_arg = {
-                        "kind": old_h,
-                        "data": old_data,
-                        "meta": old_meta,
-                        "span_start": old_lo,
-                        "span_end": old_hi,
-                    }
-                    is_new = False
-                else:
-                    old_h, old_flags, old_data, old_meta, old_status, old_lo, old_hi, old_pid = (
-                        None, 0, {}, {}, None, None, None, None
-                    )
-                    existing_arg = None
-                    is_new = True
-
-                # Build normalized observations for `reconstruct_session` (strictly relation='metadata' so copy_status never upgrades to 'ready')
-                rec_obs: list[dict[str, Any]] = []
-                for o in obs_list:
-                    rec_obs.append({
-                        "source": o.get("source") or "register",
-                        "address": o.get("address") or o.get("copy_key"),
-                        "harness": o.get("harness") or h,
-                        "parent_uid": o.get("parent_uid"),
-                        "subagent": o.get("subagent"),
-                        "sidechain_only": o.get("sidechain_only"),
-                        "host": o.get("host"),
-                        "cwd": o.get("cwd"),
-                        "title": o.get("title"),
-                        "topic": o.get("topic"),
-                        "models": list(o.get("models") or ()),
-                        "turns": o.get("turns"),
-                        "messages": o.get("messages"),
-                        "began_at": _to_iso_utc(o.get("began_at")) if isinstance(o.get("began_at"), datetime) else o.get("began_at"),
-                        "ended_at": _to_iso_utc(o.get("ended_at")) if isinstance(o.get("ended_at"), datetime) else o.get("ended_at"),
-                        "source_root": o.get("source_root"),
-                        "relation": "metadata",
-                        "aliases": list(o.get("aliases") or ()),
-                        "stores": [str(o.get("source") or "register")],
-                    })
-
-                rec = reconstruct_session(canon_uid, existing_arg, rec_obs)
-                eff_harness = rec["harness"] or old_h or h
-
-                # Preserve existing canonical_source / copy_status / state on already-imported sessions
-                data_obj = dict(rec["data"])
-                if old_data.get("canonical_source"):
-                    data_obj["canonical_source"] = old_data["canonical_source"]
-                if old_data.get("copy_status") in ("ready", "conflict", "live_stream"):
-                    data_obj["copy_status"] = old_data["copy_status"]
-                else:
-                    data_obj["copy_status"] = "metadata_only"
-                if "state" not in data_obj:
-                    data_obj["state"] = "completed"
-
-                files_map = dict(old_meta.get("files") or {})
-                changed_files = False
-                for o in obs_list:
-                    ckey = str(o.get("copy_key") or o.get("address") or "").strip()
-                    if not ckey:
-                        continue
-                    arc_uri = o.get("archive_uri")
-                    fs_lookup_uri = (str(arc_uri) if arc_uri else ckey).rstrip("/").lower()
-                    fs_fid = o.get("fs_file_id") or fs_id_by_uri.get(fs_lookup_uri)
-                    entry = {
-                        "source": o.get("source") or "register",
-                        "address": o.get("address") or ckey,
-                        "source_root": o.get("source_root"),
-                        "archive_uri": arc_uri,
-                        "member_path": o.get("member_path"),
-                        "archive_mtime": o.get("archive_mtime"),
-                        "fs_file_id": fs_fid,
-                        "file_size": o.get("file_size"),
-                        "lines": o.get("lines"),
-                        "turns": o.get("turns"),
-                        "messages": o.get("messages"),
-                        "began_at": _to_iso_utc(o.get("began_at")) if isinstance(o.get("began_at"), datetime) else o.get("began_at"),
-                        "ended_at": _to_iso_utc(o.get("ended_at")) if isinstance(o.get("ended_at"), datetime) else o.get("ended_at"),
-                        "title": o.get("title"),
-                        "compressed": o.get("compressed"),
-                        "relation": o.get("relation") or "copy",
-                        "read_at": now_iso,
-                    }
-                    clean_entry = {k: v for k, v in entry.items() if v is not None}
-                    prev_entry = files_map.get(ckey)
-                    if prev_entry is None:
-                        copies_added += 1
-                        changed_files = True
-                        files_map[ckey] = clean_entry
-                    else:
-                        # Preserve richer parsed copy metrics/source when a metadata-only pass sees the same copy again.
-                        incoming_meta_only = str(clean_entry.get("source") or "") in _METADATA_ONLY_SOURCES
-                        prev_has_parsed = (
-                            prev_entry.get("lines") is not None
-                            or prev_entry.get("turns") is not None
-                            or str(prev_entry.get("source") or "") not in _METADATA_ONLY_SOURCES
-                        )
-                        if incoming_meta_only and prev_has_parsed:
-                            merged_e = dict(prev_entry)
-                            for mk, mv in clean_entry.items():
-                                if mk not in ("source", "relation", "read_at") and merged_e.get(mk) is None:
-                                    merged_e[mk] = mv
-                        else:
-                            if prev_entry.get("relation") in ("canonical", "conflict", "identical", "prefix"):
-                                clean_entry["relation"] = prev_entry["relation"]
-                            merged_e = {**prev_entry, **clean_entry}
-                        merged_e.pop("gone_at", None)
-                        prev_cmp = {k: v for k, v in prev_entry.items() if k != "read_at"}
-                        merged_cmp = {k: v for k, v in merged_e.items() if k != "read_at"}
-                        if merged_cmp != prev_cmp:
-                            changed_files = True
-                            files_map[ckey] = merged_e
-
-                    if fs_fid and (sid, fs_fid) not in existing_links and (sid, fs_fid) not in seen_new_links:
-                        seen_new_links.add((sid, fs_fid))
-                        links_inserted += 1
-                        link_rows.append((
-                            str(ShardUUID.create(Shard.SESSIONS_LINKS)),
-                            "source_file",
-                            eff_harness or "session",
-                            "active",
-                            0,
-                            sid,
-                            fs_fid,
-                            _json_dumps({
-                                "uri": str(arc_uri or ckey),
-                                "member_path": o.get("member_path"),
-                                "source": o.get("source") or "register",
-                            }),
-                            _json_dumps({"display_name": f"{canon_uid} -> {arc_uri or ckey}", "managed_by": managed_by}),
-                        ))
-
-                if not is_new and not changed_files and data_obj == old_data:
-                    continue
-
-                meta_obj = dict(rec["meta"])
-                meta_obj["files"] = files_map
-                meta_obj["copies"] = len(files_map)
-                meta_obj["managed_by"] = old_meta.get("managed_by") or managed_by
-                meta_obj.pop("gone_at", None)
-
-                p_uid = rec["parent_uid"]
-                parent_id = old_pid or (
-                    (id_by_h_uid.get((eff_harness, p_uid.lower())) or id_by_uid.get(p_uid.lower()))
-                    if p_uid
-                    else None
-                )
-                if parent_id == sid:
-                    parent_id = None
-                span_str = _to_span_str(rec["span_start"], rec["span_end"])
-                eff_status = old_status if old_status in Status else str(Status.ACTIVE)
-
-                if is_new:
-                    sessions_inserted += 1
-                else:
-                    sessions_updated += 1
-                by_harness[eff_harness or "unknown"] += 1
-
-                upsert_rows.append((
-                    sid,
-                    "session",
-                    eff_harness,
-                    eff_status,
-                    old_flags,
-                    parent_id,
-                    span_str,
-                    _json_dumps(data_obj),
-                    _json_dumps(meta_obj),
-                ))
-
-            if not dry_run:
-                if upsert_rows:
-                    execute_values(
-                        cur,
-                        f"""
-                        INSERT INTO sessions.sessions (
-                            id, type, kind, status, flags, parent_id, span, data, meta, updated
-                        )
-                        VALUES %s
-                        ON CONFLICT (id) DO UPDATE SET
-                            kind = coalesce(sessions.sessions.kind, EXCLUDED.kind),
-                            parent_id = coalesce(sessions.sessions.parent_id, EXCLUDED.parent_id),
-                            span = coalesce(sessions.sessions.span, EXCLUDED.span),
-                            data = EXCLUDED.data,
-                            meta = EXCLUDED.meta,
-                            updated = now()
-                        WHERE (sessions.sessions.flags & {int(READ_ONLY)}) = 0
-                          AND sessions.sessions.status <> 'rejected'
-                          AND (sessions.sessions.flags & {int(Flags.DELETED)}) = 0
-                        """,
-                        upsert_rows,
-                        template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::tstzrange, %s::jsonb, %s::jsonb, now())",
-                        page_size=250,
-                    )
-                    # Clamp sessions.sessions.span strictly to actual MIN(m.ts)..MAX(m.ts) of stored messages
-                    # so metadata-only fs.files mtime never stretches upper(span).
+                # 2. Load fs.files URI -> id lookup scoped strictly to this batch's unresolved URIs
+                #    (`meta->>'uri' IS NOT NULL` matches partial index `idx_fs_files_uri_lower_rtrim`).
+                fs_id_by_uri: dict[str, str] = {}
+                if candidate_uris:
                     cur.execute(
-                        f"""
-                        WITH msg_bounds AS (
-                            SELECT
-                                parent_id,
-                                min(ts) AS m_lo,
-                                max(ts) AS m_hi
-                            FROM ONLY sessions.messages
-                            WHERE parent_id = ANY(%s::uuid[])
-                              AND ts IS NOT NULL
-                            GROUP BY parent_id
-                        )
-                        UPDATE sessions.sessions s
-                        SET span = tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]'),
-                            updated = now()
-                        FROM msg_bounds mb
-                        WHERE s.id = mb.parent_id
-                          AND (s.flags & {int(READ_ONLY)}) = 0
-                          AND s.span IS DISTINCT FROM tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]')
-                        """,
-                        ([r[0] for r in upsert_rows],),
-                    )
-
-                if link_rows:
-                    execute_values(
-                        cur,
                         """
-                        INSERT INTO sessions.links (id, type, kind, status, flags, from_id, to_id, data, meta)
-                        VALUES %s
-                        ON CONFLICT (id) DO NOTHING
+                        SELECT lower(rtrim(meta->>'uri', '/')), id::text
+                        FROM ONLY fs.files
+                        WHERE meta->>'uri' IS NOT NULL
+                          AND lower(rtrim(meta->>'uri', '/')) = ANY(%s)
+                          AND (coalesce(flags, 0) & %s) = 0
                         """,
-                        link_rows,
-                        template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::uuid, %s::jsonb, %s::jsonb)",
-                        page_size=250,
+                        (sorted(candidate_uris), int(Flags.DELETED)),
                     )
+                    for u_low, fid in cur.fetchall():
+                        if u_low and fid:
+                            fs_id_by_uri[str(u_low)] = str(fid)
 
-                # Settle any waiting subagents whose parent was just registered
-                cur.execute(
-                    f"""
-                    UPDATE sessions.sessions child
-                    SET parent_id = parent.id, updated = now()
-                    FROM ONLY sessions.sessions parent
-                    WHERE child.parent_id IS NULL
-                      AND child.meta->>'parent_uid' IS NOT NULL
-                      AND lower(parent.meta->>'uid') = lower(child.meta->>'parent_uid')
-                      AND child.id <> parent.id
-                      AND (child.flags & {int(READ_ONLY)}) = 0
-                      AND child.status <> 'rejected'
-                      AND (child.flags & {int(Flags.DELETED)}) = 0
-                    """
-                )
+                # 3. Resolve/mint persistent 0x2001 IDs for this batch
+                id_by_h_uid: dict[tuple[str | None, str], str] = {k: v[0] for k, v in by_h_uid.items()}
+                id_by_uid: dict[str, str] = {k: v[0] for k, v in by_uid_any.items()}
+                resolved: list[tuple[str, str | None, str, tuple[Any, ...] | None, list[dict[str, Any]]]] = []
+                batch_existing_sids: list[str] = []
+
+                for h, uid, obs_list in batch_items:
+                    hit = (
+                        by_h_uid.get((h, uid))
+                        or by_h_uid.get((None, uid))
+                        or by_uid_any.get(uid)
+                        or by_alias.get(uid)
+                    )
+                    if hit:
+                        sid = hit[0]
+                        canon_uid = hit[2]
+                        batch_existing_sids.append(sid)
+                    else:
+                        sid = str(ShardUUID.create(Shard.SESSIONS_SESSIONS))
+                        canon_uid = uid
+                    id_by_h_uid[(h, canon_uid.lower())] = sid
+                    id_by_uid.setdefault(canon_uid.lower(), sid)
+                    id_by_uid.setdefault(uid, sid)
+                    resolved.append((sid, h, canon_uid, hit, obs_list))
+
+                # 4. Load ONLY existing source_file links for this batch's existing sessions
+                existing_links: set[tuple[str, str]] = set()
+                if batch_existing_sids:
+                    cur.execute(
+                        """
+                        SELECT from_id::text, to_id::text
+                        FROM ONLY sessions.links
+                        WHERE type = 'source_file'
+                          AND from_id = ANY(%s::uuid[])
+                        """,
+                        (batch_existing_sids,),
+                    )
+                    existing_links = {(str(r[0]), str(r[1])) for r in cur.fetchall() if r[0] and r[1]}
+
+                upsert_rows: list[tuple[Any, ...]] = []
+                link_rows: list[tuple[Any, ...]] = []
+                seen_new_links: set[tuple[str, str]] = set()
+
+                for sid, h, canon_uid, hit, obs_list in resolved:
+                    if hit:
+                        _, old_h, _, old_flags, old_data, old_meta, old_status, old_lo, old_hi, old_pid = hit
+                        if _is_rejected(old_status, old_flags):
+                            skipped_rejected += 1
+                            continue
+                        if old_flags & int(READ_ONLY):
+                            skipped_ro += 1
+                            continue
+                        existing_arg = {
+                            "kind": old_h,
+                            "data": old_data,
+                            "meta": old_meta,
+                            "span_start": old_lo,
+                            "span_end": old_hi,
+                        }
+                        is_new = False
+                    else:
+                        old_h, old_flags, old_data, old_meta, old_status, old_lo, old_hi, old_pid = (
+                            None, 0, {}, {}, None, None, None, None
+                        )
+                        existing_arg = None
+                        is_new = True
+
+                    # Build normalized observations for `reconstruct_session` (strictly relation='metadata' so copy_status never upgrades to 'ready')
+                    rec_obs: list[dict[str, Any]] = []
+                    for o in obs_list:
+                        rec_obs.append({
+                            "source": o.get("source") or "register",
+                            "address": o.get("address") or o.get("copy_key"),
+                            "harness": o.get("harness") or h,
+                            "parent_uid": o.get("parent_uid"),
+                            "subagent": o.get("subagent"),
+                            "sidechain_only": o.get("sidechain_only"),
+                            "host": o.get("host"),
+                            "cwd": o.get("cwd"),
+                            "title": o.get("title"),
+                            "topic": o.get("topic"),
+                            "models": list(o.get("models") or ()),
+                            "turns": o.get("turns"),
+                            "messages": o.get("messages"),
+                            "began_at": _to_iso_utc(o.get("began_at")) if isinstance(o.get("began_at"), datetime) else o.get("began_at"),
+                            "ended_at": _to_iso_utc(o.get("ended_at")) if isinstance(o.get("ended_at"), datetime) else o.get("ended_at"),
+                            "source_root": o.get("source_root"),
+                            "relation": "metadata",
+                            "aliases": list(o.get("aliases") or ()),
+                            "stores": [str(o.get("source") or "register")],
+                        })
+
+                    rec = reconstruct_session(canon_uid, existing_arg, rec_obs)
+                    eff_harness = rec["harness"] or old_h or h
+
+                    # Preserve existing canonical_source / copy_status / state on already-imported sessions
+                    data_obj = dict(rec["data"])
+                    if old_data.get("canonical_source"):
+                        data_obj["canonical_source"] = old_data["canonical_source"]
+                    if old_data.get("copy_status") in ("ready", "conflict", "live_stream"):
+                        data_obj["copy_status"] = old_data["copy_status"]
+                    else:
+                        data_obj["copy_status"] = "metadata_only"
+                    if "state" not in data_obj:
+                        data_obj["state"] = "completed"
+
+                    files_map = dict(old_meta.get("files") or {})
+                    changed_files = False
+                    for o in obs_list:
+                        ckey = str(o.get("copy_key") or o.get("address") or "").strip()
+                        if not ckey:
+                            continue
+                        arc_uri = o.get("archive_uri")
+                        fs_lookup_uri = (str(arc_uri) if arc_uri else ckey).rstrip("/").lower()
+                        fs_fid = o.get("fs_file_id") or fs_id_by_uri.get(fs_lookup_uri)
+                        entry = {
+                            "source": o.get("source") or "register",
+                            "address": o.get("address") or ckey,
+                            "source_root": o.get("source_root"),
+                            "archive_uri": arc_uri,
+                            "member_path": o.get("member_path"),
+                            "archive_mtime": o.get("archive_mtime"),
+                            "fs_file_id": fs_fid,
+                            "file_size": o.get("file_size"),
+                            "lines": o.get("lines"),
+                            "turns": o.get("turns"),
+                            "messages": o.get("messages"),
+                            "began_at": _to_iso_utc(o.get("began_at")) if isinstance(o.get("began_at"), datetime) else o.get("began_at"),
+                            "ended_at": _to_iso_utc(o.get("ended_at")) if isinstance(o.get("ended_at"), datetime) else o.get("ended_at"),
+                            "title": o.get("title"),
+                            "compressed": o.get("compressed"),
+                            "relation": o.get("relation") or "copy",
+                            "read_at": now_iso,
+                        }
+                        clean_entry = {k: v for k, v in entry.items() if v is not None}
+                        prev_entry = files_map.get(ckey)
+                        if prev_entry is None:
+                            copies_added += 1
+                            changed_files = True
+                            files_map[ckey] = clean_entry
+                        else:
+                            # Preserve richer parsed copy metrics/source when a metadata-only pass sees the same copy again.
+                            incoming_meta_only = str(clean_entry.get("source") or "") in _METADATA_ONLY_SOURCES
+                            prev_has_parsed = (
+                                prev_entry.get("lines") is not None
+                                or prev_entry.get("turns") is not None
+                                or str(prev_entry.get("source") or "") not in _METADATA_ONLY_SOURCES
+                            )
+                            if incoming_meta_only and prev_has_parsed:
+                                merged_e = dict(prev_entry)
+                                for mk, mv in clean_entry.items():
+                                    if mk not in ("source", "relation", "read_at") and merged_e.get(mk) is None:
+                                        merged_e[mk] = mv
+                            else:
+                                if prev_entry.get("relation") in ("canonical", "conflict", "identical", "prefix"):
+                                    clean_entry["relation"] = prev_entry["relation"]
+                                merged_e = {**prev_entry, **clean_entry}
+                            merged_e.pop("gone_at", None)
+                            prev_cmp = {k: v for k, v in prev_entry.items() if k != "read_at"}
+                            merged_cmp = {k: v for k, v in merged_e.items() if k != "read_at"}
+                            if merged_cmp != prev_cmp:
+                                changed_files = True
+                                files_map[ckey] = merged_e
+
+                        if fs_fid and (sid, fs_fid) not in existing_links and (sid, fs_fid) not in seen_new_links:
+                            seen_new_links.add((sid, fs_fid))
+                            links_inserted += 1
+                            link_rows.append((
+                                str(ShardUUID.create(Shard.SESSIONS_LINKS)),
+                                "source_file",
+                                eff_harness or "session",
+                                "active",
+                                0,
+                                sid,
+                                fs_fid,
+                                _json_dumps({
+                                    "uri": str(arc_uri or ckey),
+                                    "member_path": o.get("member_path"),
+                                    "source": o.get("source") or "register",
+                                }),
+                                _json_dumps({"display_name": f"{canon_uid} -> {arc_uri or ckey}", "managed_by": managed_by}),
+                            ))
+
+                    if not is_new and not changed_files and data_obj == old_data:
+                        continue
+
+                    meta_obj = dict(rec["meta"])
+                    meta_obj["files"] = files_map
+                    meta_obj["copies"] = len(files_map)
+                    meta_obj["managed_by"] = old_meta.get("managed_by") or managed_by
+                    meta_obj.pop("gone_at", None)
+
+                    p_uid = rec["parent_uid"]
+                    parent_id = old_pid or (
+                        (id_by_h_uid.get((eff_harness, p_uid.lower())) or id_by_uid.get(p_uid.lower()))
+                        if p_uid
+                        else None
+                    )
+                    if parent_id == sid:
+                        parent_id = None
+                    span_str = _to_span_str(rec["span_start"], rec["span_end"])
+                    eff_status = old_status if old_status in Status else str(Status.ACTIVE)
+
+                    if is_new:
+                        sessions_inserted += 1
+                    else:
+                        sessions_updated += 1
+                    by_harness[eff_harness or "unknown"] += 1
+
+                    upsert_rows.append((
+                        sid,
+                        "session",
+                        eff_harness,
+                        eff_status,
+                        old_flags,
+                        parent_id,
+                        span_str,
+                        _json_dumps(data_obj),
+                        _json_dumps(meta_obj),
+                    ))
+
+                if not dry_run:
+                    if upsert_rows:
+                        execute_values(
+                            cur,
+                            f"""
+                            INSERT INTO sessions.sessions (
+                                id, type, kind, status, flags, parent_id, span, data, meta, updated
+                            )
+                            VALUES %s
+                            ON CONFLICT (id) DO UPDATE SET
+                                kind = coalesce(sessions.sessions.kind, EXCLUDED.kind),
+                                parent_id = coalesce(sessions.sessions.parent_id, EXCLUDED.parent_id),
+                                span = coalesce(sessions.sessions.span, EXCLUDED.span),
+                                data = EXCLUDED.data,
+                                meta = EXCLUDED.meta,
+                                updated = now()
+                            WHERE (sessions.sessions.flags & {int(READ_ONLY)}) = 0
+                              AND sessions.sessions.status <> 'rejected'
+                              AND (sessions.sessions.flags & {int(Flags.DELETED)}) = 0
+                            """,
+                            upsert_rows,
+                            template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::tstzrange, %s::jsonb, %s::jsonb, now())",
+                            page_size=250,
+                        )
+                        # Clamp sessions.sessions.span strictly to actual MIN(m.ts)..MAX(m.ts) of stored messages
+                        # so metadata-only fs.files mtime never stretches upper(span).
+                        cur.execute(
+                            f"""
+                            WITH msg_bounds AS (
+                                SELECT
+                                    parent_id,
+                                    min(ts) AS m_lo,
+                                    max(ts) AS m_hi
+                                FROM ONLY sessions.messages
+                                WHERE parent_id = ANY(%s::uuid[])
+                                  AND ts IS NOT NULL
+                                GROUP BY parent_id
+                            )
+                            UPDATE sessions.sessions s
+                            SET span = tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]'),
+                                updated = now()
+                            FROM msg_bounds mb
+                            WHERE s.id = mb.parent_id
+                              AND (s.flags & {int(READ_ONLY)}) = 0
+                              AND s.span IS DISTINCT FROM tstzrange(mb.m_lo, greatest(mb.m_hi, mb.m_lo + interval '1 second'), '[]')
+                            """,
+                            ([r[0] for r in upsert_rows],),
+                        )
+
+                    if link_rows:
+                        execute_values(
+                            cur,
+                            """
+                            INSERT INTO sessions.links (id, type, kind, status, flags, from_id, to_id, data, meta)
+                            VALUES %s
+                            ON CONFLICT (id) DO NOTHING
+                            """,
+                            link_rows,
+                            template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::uuid, %s::jsonb, %s::jsonb)",
+                            page_size=250,
+                        )
+                    if upsert_rows or link_rows:
+                        con.commit()
+
+                # Explicitly release per-batch working sets before next chunk
+                del by_h_uid, by_uid_any, by_alias, fs_id_by_uri, existing_links
+                del id_by_h_uid, id_by_uid, resolved, upsert_rows, link_rows, batch_items
+
+            if not dry_run and settle_parents and (sessions_inserted or sessions_updated):
+                _settle_waiting_subagent_parents(cur)
                 con.commit()
     finally:
         con.close()
 
     summary = {
-        "observations_in": len(raw_list),
-        "unique_sessions_seen": len(grouped),
+        "observations_in": observations_in,
+        "unique_sessions_seen": unique_sessions_seen,
         "sessions_inserted": sessions_inserted,
         "sessions_updated": sessions_updated,
         "copies_added": copies_added,
@@ -1884,7 +1985,7 @@ def register_session_copies_to_d26(
     }
     log(
         f"register_session_copies_to_d26 ({'DRY-RUN' if dry_run else 'APPLIED'}): "
-        f"obs={len(raw_list)} unique={len(grouped)} inserted={sessions_inserted} "
+        f"obs={observations_in} unique={unique_sessions_seen} inserted={sessions_inserted} "
         f"updated={sessions_updated} copies_added={copies_added} links={links_inserted} "
         f"by_harness={summary['by_harness']}"
     )
@@ -2018,11 +2119,20 @@ def register_d26_fs_archives_uids(
     if skip_known_archives:
         _, known_archives = load_registered_copy_signatures(d26_pg_url)
 
-    all_obs: list[dict[str, Any]] = []
     archive_reports: list[dict[str, Any]] = []
     scanned_fs_stamps: list[tuple[str, str]] = []
     archives_skipped_known = 0
     now_iso = datetime.now(UTC).isoformat()
+    tot_obs_in = 0
+    tot_unique = 0
+    tot_ins = 0
+    tot_upd = 0
+    tot_copies = 0
+    tot_links = 0
+    tot_rej = 0
+    tot_ro = 0
+    tot_by_harness: dict[str, int] = defaultdict(int)
+
     for local_p, uri, fid, scanned_sz in sorted(target_archives.values(), key=lambda t: t[1]):
         canon_arc = _canonical_copy_uri(uri or local_p, synced_rules=eff_rules).rstrip("/").casefold()
         try:
@@ -2051,10 +2161,42 @@ def register_d26_fs_archives_uids(
                     fid,
                 )
             )
-        all_obs.extend(obs)
+        if obs:
+            rs = register_session_copies_to_d26(
+                obs, d26_pg_url, dry_run=dry_run, settle_parents=False, log=log
+            )
+            tot_obs_in += int(rs.get("observations_in", 0))
+            tot_unique += int(rs.get("unique_sessions_seen", 0))
+            tot_ins += int(rs.get("sessions_inserted", 0))
+            tot_upd += int(rs.get("sessions_updated", 0))
+            tot_copies += int(rs.get("copies_added", 0))
+            tot_links += int(rs.get("links_inserted", 0))
+            tot_rej += int(rs.get("skipped_rejected", 0))
+            tot_ro += int(rs.get("skipped_ro", 0))
+            for hk, hv in (rs.get("by_harness") or {}).items():
+                tot_by_harness[str(hk)] += int(hv)
+            obs.clear()
+            gc.collect()
         archive_reports.append(st)
 
-    reg_summary = register_session_copies_to_d26(all_obs, d26_pg_url, dry_run=dry_run, log=log)
+    if not dry_run and (tot_ins or tot_upd):
+        with psycopg2.connect(d26_pg_url) as con:
+            with con.cursor() as cur:
+                _settle_waiting_subagent_parents(cur)
+            con.commit()
+
+    reg_summary = {
+        "observations_in": tot_obs_in,
+        "unique_sessions_seen": tot_unique,
+        "sessions_inserted": tot_ins,
+        "sessions_updated": tot_upd,
+        "copies_added": tot_copies,
+        "links_inserted": tot_links,
+        "skipped_rejected": tot_rej,
+        "skipped_ro": tot_ro,
+        "by_harness": dict(sorted(tot_by_harness.items())),
+        "dry_run": dry_run,
+    }
     if scanned_fs_stamps and not dry_run:
         with psycopg2.connect(d26_pg_url) as con:
             with con.cursor() as cur:
@@ -2077,15 +2219,27 @@ def register_d26_fs_archives_uids(
     }
 
 
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def register_d26_fs_metadata_uids(
     d26_pg_url: str,
     *,
     dry_run: bool = False,
+    fetch_batch_size: int = 1000,
+    flush_batch_size: int = 2000,
     log=print,
 ) -> dict[str, Any]:
-    """Pure Postgres metadata-only UID & copy registration from already-indexed `d26.fs.files` (ZERO filesystem / ZERO SMB I/O).
+    """Pure Postgres streaming metadata-only UID & copy registration from already-indexed `d26.fs.files` (ZERO filesystem / ZERO SMB I/O).
 
-    Consumes three clean metadata sources already populated in `d26.fs.files`:
+    Consumes three clean metadata sources already populated in `d26.fs.files` via server-side cursors and bounded
+    flush batches so peak RSS stays bounded (<250 MiB) even across millions of `fs.files` rows:
       1. Locally-identified `session`/`export` rows carrying `data.sessions` or `data.session_uid`.
       2. Locally- or M365-indexed archive member rows (`data.archive_uri` + `data.member_path`) whose member path
          matches a UUID/agent-named session file (`classify_archive_member`).
@@ -2094,18 +2248,60 @@ def register_d26_fs_metadata_uids(
     """
     import psycopg2
 
+    eff_fetch = max(100, int(fetch_batch_size))
+    eff_flush = max(200, int(flush_batch_size))
     observations: list[dict[str, Any]] = []
     identified_rows_read = 0
     archive_members_read = 0
     synced_path_rows_read = 0
 
+    tot_obs_in = 0
+    tot_unique = 0
+    tot_ins = 0
+    tot_upd = 0
+    tot_copies = 0
+    tot_links = 0
+    tot_rej = 0
+    tot_ro = 0
+    tot_by_harness: dict[str, int] = defaultdict(int)
+
+    def _flush_observations() -> None:
+        nonlocal tot_obs_in, tot_unique, tot_ins, tot_upd, tot_copies, tot_links, tot_rej, tot_ro
+        if not observations:
+            return
+        rs = register_session_copies_to_d26(
+            observations,
+            d26_pg_url,
+            managed_by="dagster26_fs_metadata",
+            dry_run=dry_run,
+            settle_parents=False,
+            log=log,
+        )
+        tot_obs_in += int(rs.get("observations_in", 0))
+        tot_unique += int(rs.get("unique_sessions_seen", 0))
+        tot_ins += int(rs.get("sessions_inserted", 0))
+        tot_upd += int(rs.get("sessions_updated", 0))
+        tot_copies += int(rs.get("copies_added", 0))
+        tot_links += int(rs.get("links_inserted", 0))
+        tot_rej += int(rs.get("skipped_rejected", 0))
+        tot_ro += int(rs.get("skipped_ro", 0))
+        for hk, hv in (rs.get("by_harness") or {}).items():
+            tot_by_harness[str(hk)] += int(hv)
+        observations.clear()
+        gc.collect()
+
     with psycopg2.connect(d26_pg_url) as con:
-        with con.cursor() as cur:
-            # 1. Identified session/export rows carrying parsed session metadata
+        # 1. Identified session/export rows carrying parsed session metadata (projected JSON keys only — never full `data`/`meta` blobs)
+        with con.cursor(name="reg_fs_meta_identified") as cur:
+            cur.itersize = eff_fetch
             cur.execute(
                 """
-                SELECT id::text, type, kind, meta->>'uri', meta->>'host',
-                       lower(span), upper(span), data, meta
+                SELECT id::text, type, kind, meta->>'uri', meta->>'host', meta->>'location_uri',
+                       lower(span), upper(span),
+                       data->'sessions', data->>'session_uid', data->>'harness', data->>'parent_uid',
+                       data->>'subagent', data->>'title', data->>'topic', data->>'cwd',
+                       data->'models', data->>'turns', data->>'messages',
+                       coalesce(data->>'size', data->>'bytes')
                 FROM ONLY fs.files
                 WHERE (data ? 'session_uid' OR data ? 'sessions')
                   AND meta->>'uri' IS NOT NULL
@@ -2113,35 +2309,42 @@ def register_d26_fs_metadata_uids(
                   AND (coalesce(flags, 0) & 20) = 0
                 """
             )
-            for fid, ftype, fkind, uri, host, s_lo, s_hi, fdata, fmeta in cur.fetchall():
+            for (
+                fid, ftype, fkind, uri, host, loc_uri, s_lo, s_hi,
+                raw_sessions, single_uid, single_harness, single_parent_uid,
+                single_subagent, single_title, single_topic, single_cwd,
+                single_models, single_turns, single_messages, raw_size,
+            ) in cur:
                 identified_rows_read += 1
                 uri_clean = str(uri).rstrip("/")
-                d = dict(fdata or {})
-                m = dict(fmeta or {})
-                raw_sessions = d.get("sessions")
-                entries = [s for s in raw_sessions if isinstance(s, Mapping)] if isinstance(raw_sessions, list) and raw_sessions else []
-                if not entries and d.get("session_uid"):
+                entries = (
+                    [s for s in raw_sessions if isinstance(s, Mapping)]
+                    if isinstance(raw_sessions, list) and raw_sessions
+                    else []
+                )
+                if not entries and single_uid:
                     entries = [
                         {
-                            "uid": d["session_uid"],
-                            "harness": d.get("harness") or fkind,
-                            "parent_uid": d.get("parent_uid"),
-                            "subagent": bool(d.get("subagent")),
-                            "title": d.get("title"),
-                            "topic": d.get("topic"),
-                            "cwd": d.get("cwd"),
-                            "models": d.get("models") or [],
-                            "turns": d.get("turns"),
-                            "messages": d.get("messages"),
+                            "uid": single_uid,
+                            "harness": single_harness or fkind,
+                            "parent_uid": single_parent_uid,
+                            "subagent": str(single_subagent or "").lower() in ("true", "1", "t", "yes"),
+                            "title": single_title,
+                            "topic": single_topic,
+                            "cwd": single_cwd,
+                            "models": single_models if isinstance(single_models, list) else [],
+                            "turns": _safe_int(single_turns),
+                            "messages": _safe_int(single_messages),
                             "span_start": s_lo,
                             "span_end": s_hi,
                         }
                     ]
+                fsize = _safe_int(raw_size)
                 for entry in entries:
                     raw_uid = entry.get("raw_uid") or entry.get("uid")
                     if not raw_uid:
                         continue
-                    raw_h = entry.get("harness") or d.get("harness") or fkind
+                    raw_h = entry.get("harness") or single_harness or fkind
                     eff_h = "claude_ai" if str(raw_h or "").strip().casefold() == "claude_ai" else normalize_harness(raw_h)
                     observations.append({
                         "uid": str(raw_uid),
@@ -2153,7 +2356,7 @@ def register_d26_fs_metadata_uids(
                         "address": uri_clean,
                         "fs_file_id": str(fid),
                         "source": "fs_metadata",
-                        "source_root": m.get("location_uri"),
+                        "source_root": loc_uri,
                         "host": host,
                         "cwd": entry.get("cwd") or cwd_from_path(uri_clean),
                         "title": entry.get("title"),
@@ -2161,18 +2364,24 @@ def register_d26_fs_metadata_uids(
                         "models": list(entry.get("models") or ()),
                         "turns": entry.get("turns"),
                         "messages": entry.get("messages"),
-                        "file_size": d.get("size"),
+                        "file_size": fsize,
                         "began_at": entry.get("span_start") or s_lo,
                         "ended_at": entry.get("span_end") or s_hi,
                         "compressed": "zst" if uri_clean.casefold().endswith(".zst") else None,
                         "relation": "copy",
                     })
+                if len(observations) >= eff_flush:
+                    _flush_observations()
 
-            # 2. Already-indexed archive member rows in d26.fs.files (zero archive reads)
+        _flush_observations()
+
+        # 2. Already-indexed archive member rows in d26.fs.files (zero archive reads, streamed)
+        with con.cursor(name="reg_fs_meta_archive_members") as cur:
+            cur.itersize = eff_fetch
             cur.execute(
                 """
                 SELECT id::text, data->>'archive_uri', data->>'member_path',
-                       (data->>'size')::bigint, lower(span), upper(span)
+                       data->>'size', lower(span), upper(span)
                 FROM ONLY fs.files
                 WHERE data ? 'archive_uri'
                   AND data ? 'member_path'
@@ -2182,7 +2391,7 @@ def register_d26_fs_metadata_uids(
                   AND (coalesce(flags, 0) & 20) = 0
                 """
             )
-            for fid, arc_uri, mpath, sz, s_lo, s_hi in cur.fetchall():
+            for fid, arc_uri, mpath, sz, s_lo, s_hi in cur:
                 archive_members_read += 1
                 if not arc_uri or not mpath:
                     continue
@@ -2209,18 +2418,24 @@ def register_d26_fs_metadata_uids(
                     "member_path": mp_clean,
                     "source": "fs_archive_member",
                     "source_root": f"archive/{posixpath.basename(arc_clean)}",
-                    "file_size": int(sz) if sz is not None else None,
+                    "file_size": _safe_int(sz),
                     "began_at": s_lo,
                     "ended_at": s_hi,
                     "compressed": "zst" if mp_clean.casefold().endswith(".zst") else None,
                     "relation": "archive",
                 })
+                if len(observations) >= eff_flush:
+                    _flush_observations()
 
-            # 3. Metadata-synced canonical server session files (Synology view-db.sqlite / M365 delta)
+        _flush_observations()
+
+        # 3. Metadata-synced canonical server session files (Synology view-db.sqlite / M365 delta, streamed)
+        with con.cursor(name="reg_fs_meta_synced_paths") as cur:
+            cur.itersize = eff_fetch
             cur.execute(
                 """
                 SELECT id::text, meta->>'uri', meta->>'host',
-                       coalesce((data->>'size')::bigint, (data->>'bytes')::bigint),
+                       coalesce(data->>'size', data->>'bytes'),
                        lower(span), upper(span), meta->>'location_uri'
                 FROM ONLY fs.files
                 WHERE (meta->>'uri' LIKE 'smb://%' OR meta->>'uri' LIKE 'm365://%')
@@ -2235,7 +2450,7 @@ def register_d26_fs_metadata_uids(
                   AND (coalesce(flags, 0) & 20) = 0
                 """
             )
-            for fid, uri, host, sz, s_lo, s_hi, loc_uri in cur.fetchall():
+            for fid, uri, host, sz, s_lo, s_hi, loc_uri in cur:
                 synced_path_rows_read += 1
                 uri_clean = str(uri).rstrip("/")
                 low = uri_clean.casefold()
@@ -2263,25 +2478,37 @@ def register_d26_fs_metadata_uids(
                     "source_root": loc_uri,
                     "host": host,
                     "cwd": cwd_from_path(uri_clean),
-                    "file_size": int(sz) if sz is not None else None,
+                    "file_size": _safe_int(sz),
                     "began_at": s_lo,
                     "ended_at": s_hi,
                     "compressed": "zst" if base.casefold().endswith(".zst") else None,
                     "relation": "copy",
                 })
+                if len(observations) >= eff_flush:
+                    _flush_observations()
 
-    reg_summary = register_session_copies_to_d26(
-        observations,
-        d26_pg_url,
-        managed_by="dagster26_fs_metadata",
-        dry_run=dry_run,
-        log=log,
-    )
+        _flush_observations()
+
+    if not dry_run and (tot_ins or tot_upd):
+        with psycopg2.connect(d26_pg_url) as con_settle:
+            with con_settle.cursor() as cur_s:
+                _settle_waiting_subagent_parents(cur_s)
+            con_settle.commit()
+
     return {
         "fs_identified_rows_read": identified_rows_read,
         "fs_archive_members_read": archive_members_read,
         "fs_synced_path_rows_read": synced_path_rows_read,
-        **reg_summary,
+        "observations_in": tot_obs_in,
+        "unique_sessions_seen": tot_unique,
+        "sessions_inserted": tot_ins,
+        "sessions_updated": tot_upd,
+        "copies_added": tot_copies,
+        "links_inserted": tot_links,
+        "skipped_rejected": tot_rej,
+        "skipped_ro": tot_ro,
+        "by_harness": dict(sorted(tot_by_harness.items())),
+        "dry_run": dry_run,
     }
 
 
