@@ -87,3 +87,74 @@ def test_cache_set_cleans_up_temp_file_on_replace_permission_error(tmp_path, mon
 
     cache_mod._cache_set("k-locked", {"ok": True}, ttl=60)
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_parse_agy_transcript_incrementally_and_classifies_skill_reads(tmp_path):
+    from statusline.templates import format_top_tools, tool_icon
+
+    first_batch = [
+        {"type": "USER_INPUT", "created_at": "2026-12-24T20:00:00Z", "content": "start"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-24T20:01:00Z",
+            "tool_calls": [
+                {"name": "default_api:run_command", "args": {"CommandLine": "ls"}},
+                {"name": "read_file", "args": {"Path": '"/home/alex/.gemini/config/skills/pm/SKILL.md"'}},
+                {"name": "view_file", "args": {"AbsolutePath": "'/home/alex/RAN/Skills/gppu/skill.md'"}},
+                {"name": "read_file", "args": {"Path": "/home/alex/gppu/statusline/agy.py"}},
+                {"name": "mcp_github_list_prs", "args": {}},
+                {"name": "mcp__d26__query", "args": {}},
+            ],
+        },
+    ]
+    path = tmp_path / "transcript.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in first_batch), encoding="utf-8")
+
+    tools, counts, meta, offset = _parse_from_offset(str(path), 0)
+    assert counts["user"] == 1 and counts["assistant"] == 1
+    assert meta["first_ts"] == "2026-12-24T20:00:00Z"
+    assert tools == {
+        "run_command": 1,
+        "Skill": 2,
+        "read_file": 1,
+        "mcp_github_list_prs": 1,
+        "mcp__d26__query": 1,
+    }
+
+    # Incremental second append reads only new bytes from `offset`
+    second = {"type": "PLANNER_RESPONSE", "created_at": "2026-12-24T20:02:00Z", "tool_calls": [{"name": "edit_file"}]}
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(second) + "\n")
+    tools2, counts2, _, offset2 = _parse_from_offset(str(path), offset)
+    assert offset2 > offset and counts2["assistant"] == 1 and tools2 == {"edit_file": 1}
+
+    # Every AGY CLI, AGY IDE, Codex, and MCP tool resolves to an icon (never raw text)
+    catalog = [
+        "run_command", "command_status", "send_command_input", "read_terminal", "exec_command", "shell_command", "write_stdin",
+        "read_file", "view_file", "view_file_outline", "view_code_item", "view_image",
+        "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch",
+        "write_file", "write_to_file", "delete_file", "move_file",
+        "list_dir", "find_by_name", "grep_search",
+        "search_web", "read_url_content", "browser_subagent",
+        "invoke_subagent", "manage_subagents", "define_subagent", "swarm",
+        "spawn_agent", "send_input", "wait_agent", "close_agent", "wait",
+        "send_message", "notify_user", "post_message", "read_board",
+        "ask_question", "request_user_input",
+        "update_steps", "update_focus", "manage_task", "task_boundary", "update_plan",
+        "enter_plan_mode", "exit_plan_mode", "schedule", "run_workflow", "generate_image",
+        "default_api:run_command", "mcp_foo_bar", "mcp__srv__tool",
+    ]
+    for name in catalog:
+        resolved = tool_icon(name)
+        assert resolved != name.removeprefix("default_api:"), f"Unmapped tool icon: {name}"
+
+    # ANSI parity with Claude Code `_ftop_tools`: ❯ white-on-black, counts in GRAY3 (38;5;244)
+    from statusline.status_line import _ftop_tools
+    from collections import Counter
+
+    c = Counter({"run_command": 3, "Skill": 2, "mcp_x": 4})
+    rendered = format_top_tools(c, limit=8)
+    assert rendered == _ftop_tools(c, 8)
+    assert "\x1b[38;5;15;48;5;0m❯\x1b[0m \x1b[38;5;244m3\x1b[0m" in rendered
+    assert "🔌 \x1b[38;5;244m4\x1b[0m" in rendered
+    assert "🎓 \x1b[38;5;244m2\x1b[0m" in rendered

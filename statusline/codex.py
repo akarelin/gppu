@@ -10,8 +10,8 @@ import time
 from typing import Any
 
 from statusline.ld_task import ld_task_stats
-from statusline.quota_push import quota_eta
-from statusline.templates import DEFAULT_KIND_ICON
+from statusline.quota_push import format_safe_weekly_limit, quota_eta
+from statusline.templates import DEFAULT_KIND_ICON, format_agent_badge, format_host, shorten_git_remote
 
 CODEX_SERVER_NAME = "ld-statusline"
 CODEX_RESOURCE_URI = "ui://ld-statusline/footer"
@@ -60,10 +60,9 @@ def _weekly_limit_text(rate_limits: list[dict[str, Any]]) -> tuple[str, str]:
         window = snap.get("secondary_limit")
         if isinstance(window, dict) and window.get("used_percent") is not None:
             left = max(0, min(100, round(100 - float(window["used_percent"]))))
-            reset = _time_left(window.get("resets_at"))
-            text = f"📅 {left}%" + (f" {reset}" if reset else "")
-            color = "red" if left <= 20 else ("status-limit" if left >= 75 else "white")
-            return text, color
+            safe = format_safe_weekly_limit("openai", left)
+            color = "yellow" if left <= 20 else "green"
+            return safe["text"], color
     return "", "status-limit"
 
 
@@ -89,9 +88,18 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
     session_id = str(thread.get("id") or "").strip()
     ld = ld_task_stats(session_id)
     agent_slug = str(ld.get("agent_slug") or "").strip() if isinstance(ld, dict) else ""
-    if agent_slug:
+    host_label = format_host(socket.gethostname())
+    if agent_slug and host_label:
         children.append(
-            {"type": "text", "props": {"color": "magenta", "weight": "bold"}, "children": [f"🤖 {agent_slug}"]}
+            {"type": "text", "props": {"color": "cyan", "weight": "bold"}, "children": [f"{format_agent_badge(agent_slug)} ◎ {host_label}"]}
+        )
+    elif agent_slug:
+        children.append(
+            {"type": "text", "props": {"color": "cyan", "weight": "bold"}, "children": [format_agent_badge(agent_slug)]}
+        )
+    elif host_label:
+        children.append(
+            {"type": "text", "props": {"color": "status-metadata"}, "children": [f"◎ {host_label}"]}
         )
     if ld and ld.get("epic"):
         icon = ld.get("kind_icon") or DEFAULT_KIND_ICON
@@ -110,8 +118,9 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
         atype = str(ld.get("assignee_type") or "").lower()
         is_self = atype != "human" and assignee.lower() in {"codex", "cx", "agent/codex", "agent/cx"}
         if assignee and not is_self and assignee.lower() != agent_slug.lower():
+            a_label = f" → 👤 {assignee}" if atype == "human" else f" → {assignee}"
             ld_children.append(
-                {"type": "text", "props": {"color": "status-metadata"}, "children": [f" → {assignee}"]}
+                {"type": "text", "props": {"color": "status-metadata"}, "children": [a_label]}
             )
         if ld.get("extra"):
             ld_children.append(
@@ -126,18 +135,17 @@ def render_codex(state: dict[str, Any]) -> dict[str, Any]:
         ctx_color = "red" if pct >= 85 else ("yellow" if pct >= 70 else "status-usage")
         children.append({"type": "text", "props": {"color": ctx_color}, "children": [f"ctx {pct}%"]})
 
-    limit_text, limit_color = _weekly_limit_text(account.get("rate_limits") or [])
-    if limit_text:
-        children.append({"type": "text", "props": {"color": limit_color}, "children": [limit_text]})
-
     if quota := quota_eta("openai"):
-        if quota.get("hits_floor") or not (limit_text and quota.get("window_label") == "7d"):
-            eta_color = {"red": "red", "orange": "yellow", "dim": "status-metadata"}[quota["urgency"]]
-            children.append({"type": "text", "props": {"color": eta_color}, "children": [quota["text"]]})
+        eta_color = {"red": "red", "orange": "yellow", "dim": "green"}[quota["urgency"]]
+        children.append({"type": "text", "props": {"color": eta_color}, "children": [quota["text"].strip()]})
+    else:
+        limit_text, limit_color = _weekly_limit_text(account.get("rate_limits") or [])
+        if limit_text:
+            children.append({"type": "text", "props": {"color": limit_color}, "children": [limit_text]})
 
-    hostname = socket.gethostname()
-    if hostname:
-        children.append({"type": "text", "props": {"color": "status-metadata"}, "children": [hostname]})
+    repo_remote = str((thread.get("git") or {}).get("remote") or "").strip()
+    if repo_remote:
+        children.append({"type": "text", "props": {"color": "status-metadata"}, "children": [shorten_git_remote(repo_remote)]})
 
     title = str(thread.get("name") or "").strip()
     if title:

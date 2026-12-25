@@ -15,9 +15,9 @@ CACHE_DIR = Path.home() / ".cache" / "statusline"
 # region - SCHEMA
 # .. Bump when the meaning of a cached count changes: entries accumulate from a byte
 # .. offset, so a parser fix cannot correct totals already stored under the old key.
-# .. v7: include server_tool_use blocks (e.g. advisor) in tool counts.
+# .. v9: classify AGY read_file/view_file on SKILL.md as Skill and normalize default_api: tool names.
 # endregion
-SCHEMA = "v7"
+SCHEMA = "v9"
 _MISS = object()
 
 
@@ -131,13 +131,41 @@ def _parse_from_offset(path, offset):
             continue
         t = e.get("type")
         # .. any line's time: the session starts with its first line, attachments before the first prompt
-        if ts := e.get("timestamp", ""):
+        if ts := (e.get("timestamp") or e.get("created_at") or ""):
             meta["first_ts"] = meta["first_ts"] or ts
             meta["last_ts"] = ts
         if t in ("user", "system") and e.get("isMeta") and not meta["version"]:
             meta.update(version=e.get("version", ""), cwd=e.get("cwd", ""), branch=e.get("gitBranch", ""))
         msg = e.get("message")
-        if t == "user" and not e.get("isMeta") and _is_user_prompt(msg):
+        if t == "USER_INPUT":
+            counts["user"] += 1
+        elif t == "PLANNER_RESPONSE":
+            counts["assistant"] += 1
+            tcs = e.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict) or not tc.get("name"):
+                        continue
+                    tname = str(tc["name"]).removeprefix("default_api:")
+                    if tname in ("read_file", "view_file"):
+                        args = tc.get("args")
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except ValueError:
+                                args = None
+                        if isinstance(args, dict):
+                            raw_path = str(
+                                args.get("Path") or args.get("path") or args.get("AbsolutePath") or ""
+                            ).strip().strip('"').strip("'")
+                            if raw_path.lower().endswith("skill.md"):
+                                tname = "Skill"
+                    tools[tname] += 1
+            counts["input"] += int(e.get("input_tokens") or 0)
+            counts["output"] += int(e.get("output_tokens") or 0)
+            counts["cache_read"] += int(e.get("cache_read_tokens") or 0)
+            counts["cache_create"] += int(e.get("cache_write_tokens") or 0)
+        elif t == "user" and not e.get("isMeta") and _is_user_prompt(msg):
             counts["user"] += 1
         elif t == "assistant":
             counts["assistant"] += 1
@@ -210,6 +238,21 @@ def _read_session(path):
     """Read the transcript and its subagents, each file only from where the last read stopped."""
     raw = _read_session_raw(path)
     return Counter(raw["tools"]), raw["counts"], raw["meta"], raw["subagents"]
+
+
+def agy_transcript_path(session_id: str, explicit_path: str = "") -> str:
+    """Resolve an AGY `transcript.jsonl` path from explicit `transcript_path` or `brain/<session_id>/...`."""
+    if explicit_path:
+        p = Path(explicit_path).expanduser()
+        if p.is_file():
+            return str(p)
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    brain_override = os.environ.get("AGY_BRAIN_DIR", "").strip()
+    brain_root = Path(brain_override).expanduser() if brain_override else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+    candidate = brain_root / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    return str(candidate) if candidate.is_file() else ""
 
 
 def transcript_stats_cached(path, ttl):

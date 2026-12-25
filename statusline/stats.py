@@ -143,6 +143,7 @@ def git_info(cwd: str) -> dict[str, Any]:
 
     if toplevel is not None:
         info["repo_name"] = toplevel.name
+        info["repo_root"] = str(toplevel)
     if commondir is not None:
         info["remotes"] = _parse_remotes(commondir / "config")
     info["stash"] = _count_stash(commondir, cwd)

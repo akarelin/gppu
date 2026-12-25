@@ -292,31 +292,58 @@ def _cache_eta(tmp_path, fetched=0.0, items=None, **cache):
 
 
 @pytest.mark.parametrize("provider, spec, expected", [
-    # .. burning toward 5% before reset: countdown with red / orange / dim urgency and d/h units
-    ("openai", {"eta": 108.0, "window": "7d"}, ("⏳ 1.8h→5% (7d)", "red", True)),
-    ("openai", {"eta": 480.0, "window": "7d"}, ("⏳ 8.0h→5% (7d)", "orange", True)),
-    ("google", {"provider": "google", "bucket": "gemini", "eta": 2592.0, "window": "7d", "resets_in": {"days": 5, "hours": 18}},
-     ("⏳ 1.8d→5% (7d)", "dim", True)),
-    ("openai", {"remaining": 5.0, "burn": 0.0, "eta": 0.0, "window": "7d"}, ("⏳ 0h→5% (7d)", "red", True)),
-    # .. floor_before_reset=False: NEVER shows impossible Xh→5% countdown; shows remaining % and time until reset
-    ("google", {"provider": "google", "bucket": "gemini", "remaining": 81.3, "burn": 8.5, "eta": 684.0, "window": "7d",
-                "resets_in": {"days": 5, "hours": 18, "minutes": 5}, "floor_before_reset": False},
-     ("Gemini 81% 5d18h", "dim", False)),
-    ("google", {"provider": "google", "bucket": "gemini", "remaining": 82.2, "burn": 8.5, "eta": 684.0, "window": "5h",
-                "resets_in": {"minutes": 50, "seconds": 15}, "floor_before_reset": False},
-     ("Gemini 5h 82% 50m", "dim", False)),
-    # .. even if stale API flag said floor_before_reset=True, eta >= time_until_reset NEVER shows Xh→5%
-    ("google", {"provider": "google", "bucket": "gemini", "remaining": 82.0, "burn": 8.5, "eta": 684.0, "window": "5h",
-                "resets_in": {"minutes": 50, "seconds": 15}, "floor_before_reset": True},
-     ("Gemini 5h 82% 50m", "dim", False)),
-    # .. low remaining (<=20%) without active burn highlights orange, still no fake countdown arrow
-    ("google", {"provider": "google", "bucket": "gemini", "remaining": 18.0, "burn": 0.0, "eta": None, "window": "7d",
-                "resets_in": {"hours": 14, "minutes": 5, "seconds": 15}, "floor_before_reset": None},
-     ("Gemini 7d 18% 14h05m", "orange", False)),
-    # .. untouched 100% bucket with no resets_at
-    ("google", {"provider": "google", "bucket": "gemini", "remaining": 100.0, "burn": None, "eta": None, "window": "5h",
-                "resets_in": "", "floor_before_reset": None},
-     ("Gemini 5h 100%", "dim", False)),
+    # .. Safe / idle (not hitting 5% before reset): muted sage (>20%) or amber (<=20%), NO bg fill, NO provider glyph
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 87.0, "burn": 0.2, "eta": None, "window": "7d",
+                "resets_in": {"days": 5, "hours": 18}, "floor_before_reset": False},
+     ("87%", "38;5;108", False)),
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 12.0, "burn": 0.0, "eta": None, "window": "7d",
+                "resets_in": {"days": 3}, "floor_before_reset": False},
+     ("12%", "38;5;214", False)),
+    # .. <= 6h burning with shortfall < 12h (e.g. 2h to reset, 1h left): red bg on dur ONLY, ⏳ on black, NO '!'
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 9.0, "burn": 4.0, "eta": 60.0, "window": "7d",
+                "resets_in": {"hours": 2}, "floor_before_reset": True},
+     ("⏳ 1h/2h", "48;5;196;38;5;15;1", True)),
+    # .. 6h < runway <= 12h: orange bg (208) on dur ONLY, ⏳ on black, '!!' when >=48h short
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 40.0, "burn": 4.375, "eta": 480.0, "window": "7d",
+                "resets_in": {"days": 5}, "floor_before_reset": True},
+     ("⏳ 8h/5d!!", "48;5;208;38;5;16;1", True)),
+    # .. > 12h, <= 24h: bold temperature fg (NO bg fill), '!!'
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 50.0, "burn": 2.0, "eta": 1380.0, "window": "7d",
+                "resets_in": {"hours": 123}, "floor_before_reset": True},
+     ("⏳ 23h/5d!!", "38;5;214;1", True)),
+    # .. > 24h: non-bold temperature fg (NO bg fill), '!' when >=12h short & pace>=1.25
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 50.0, "burn": 0.80, "eta": 3375.0, "window": "7d",
+                "resets_in": {"days": 3}, "floor_before_reset": True},
+     ("⏳ 56h/3d!", "38;5;118", True)),
+    # .. Live scenario: 85% left, 123h to reset, 1.74%/h, 46h left -> '⏳ 46h/5d!!'
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 85.0, "burn": 1.74, "eta": 2760.0, "window": "7d",
+                "resets_in": {"hours": 123}, "floor_before_reset": True},
+     ("⏳ 46h/5d!!", "38;5;190", True)),
+    # .. Under 1h runway -> minutes ('30m')
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 7.0, "burn": 4.0, "eta": 30.0, "window": "7d",
+                "resets_in": {"days": 3}, "floor_before_reset": True},
+     ("⏳ 30m/3d!!", "48;5;196;38;5;15;1", True)),
+    # .. Above 96h runway -> days ('4d')
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 95.0, "burn": 0.86, "eta": 6280.0, "window": "7d",
+                "resets_in": {"days": 6}, "floor_before_reset": True},
+     ("⏳ 4d/6d!", "38;5;46", True)),
+    # .. Already at <= 5% floor with 3d left -> red bg '0m', '!!'
+    ("openai", {"remaining": 3.0, "burn": 0.0, "eta": 0.0, "window": "7d"},
+     ("⏳ 0m/3d!!", "48;5;196;38;5;15;1", True)),
+    # .. Anthropic & OpenAI safe (no duplicate provider glyph in quota widget)
+    ("anthropic", {"provider": "anthropic", "bucket": "seven_day", "remaining": 70.0, "burn": 0.0, "eta": None,
+                   "window": "7d", "resets_in": {"days": 4}, "floor_before_reset": False},
+     ("70%", "38;5;108", False)),
+    ("openai", {"provider": "openai", "bucket": "secondary_limit", "remaining": 80.0, "burn": 0.0, "eta": None,
+                "window": "7d", "resets_in": {"days": 4}, "floor_before_reset": False},
+     ("80%", "38;5;108", False)),
+    # .. 5h windows are completely ignored across all providers
+    ("google", {"provider": "google", "bucket": "gemini", "remaining": 2.0, "burn": 40.0, "eta": 0.0, "window": "5h",
+                "resets_in": {"minutes": 30}, "floor_before_reset": True}, None),
+    ("anthropic", {"provider": "anthropic", "bucket": "five_hour", "remaining": 10.0, "burn": 20.0, "eta": 15.0,
+                   "window": "5h", "resets_in": {"hours": 2}, "floor_before_reset": True}, None),
+    ("openai", {"provider": "openai", "bucket": "primary_limit", "remaining": 15.0, "burn": 20.0, "eta": 30.0,
+                "window": "5h", "resets_in": {"hours": 2}, "floor_before_reset": True}, None),
     # .. stale or already-reset items return empty
     ("openai", {"stale": 1900.0}, None),
     ("openai", {"resets_in": "2020-01-01T00:00:00+00:00"}, None),
@@ -329,48 +356,53 @@ def test_quota_eta_text_and_urgency(tmp_path, provider, spec, expected):
     if expected is None:
         assert res == {}
     else:
-        text, urgency, hits_floor = expected
-        assert (res["text"], res["urgency"], res["hits_floor"]) == (text, urgency, hits_floor)
-        if not hits_floor:
-            assert "→5%" not in res["text"] and "⏳" not in res["text"]
+        text, ansi, hits_floor = expected
+        assert (res["text"], res["ansi"], res["hits_floor"]) == (text, ansi, hits_floor)
+        for forbidden in ("→5%", "↻", "7d", "×", "✦", "✴", "◎"):
+            assert forbidden not in res["text"]
+        if hits_floor:
+            # .. ⏳ with trailing space is ALWAYS on black, never inside a bg fill
+            assert res["formatted"].startswith("⏳ \x1b[")
+        else:
+            assert "48;5;" not in res["formatted"]
 
 
-def test_quota_eta_subtracts_elapsed_cache_age_and_ignores_claude_for_google(tmp_path, monkeypatch):
+def test_quota_eta_ignores_5h_and_claude_and_subtracts_elapsed_cache_age(tmp_path, monkeypatch):
     monkeypatch.setattr(quota_push, "_host", lambda: "box")
-    # .. 3p-weekly (claude) at 24.5% left MUST NOT affect google statusline; tightest gemini bucket wins
     items = [
         _item(provider="google", bucket="claude", window="7d", remaining=24.5, burn=10.0, eta=117.0,
               account="user@example.invalid", resets_in={"days": 1, "hours": 20}, floor_before_reset=True),
-        _item(provider="google", bucket="gemini", window="7d", remaining=81.3, burn=0.5, eta=None,
+        _item(provider="google", bucket="gemini", window="7d", remaining=87.0, burn=0.2, eta=None,
               account="user@example.invalid", resets_in={"days": 5, "hours": 18, "minutes": 5}, floor_before_reset=False),
-        _item(provider="google", bucket="gemini", window="5h", remaining=82.2, burn=8.5, eta=684.0,
-              account="user@example.invalid", resets_in={"minutes": 50}, floor_before_reset=False),
+        _item(provider="google", bucket="gemini", window="5h", remaining=5.0, burn=25.0, eta=0.0,
+              account="user@example.invalid", resets_in={"minutes": 31}, floor_before_reset=True),
     ]
     _cache_eta(tmp_path, items=items)
     res = quota_push.quota_eta("google")
-    assert res["text"] == "Gemini 81% 5d18h" and res["hits_floor"] is False
+    assert res["text"] == "87%" and res["hits_floor"] is False
 
-    # .. elapsed cache age (fetched=600s + stale=300s = 15m) is subtracted from eta_floor_minutes (135m -> 120m = 2.0h)
+    # .. elapsed cache age (fetched=600s + stale=300s = 15m) is subtracted from eta_floor_minutes (135m -> 120m = 2h)
     burning = _item(provider="google", bucket="gemini", window="7d", remaining=40.0, burn=15.0, eta=135.0,
                     stale=300.0, account="user@example.invalid", resets_in={"days": 4}, floor_before_reset=True)
     _cache_eta(tmp_path, fetched=600.0, items=[burning])
     res2 = quota_push.quota_eta("google")
-    assert res2["text"] == "⏳ 2.0h→5% (7d)" and res2["urgency"] == "red" and res2["hits_floor"] is True
+    assert res2["text"] == "⏳ 2h/4d!!" and res2["ansi"] == "48;5;196;38;5;15;1" and res2["hits_floor"] is True
 
 
 def test_quota_eta_is_of_the_account_signed_in_here(tmp_path, monkeypatch):
     monkeypatch.setattr(quota_push, "_host", lambda: "box")
     other = _item(provider="google", bucket="gemini", remaining=3.0, eta=0.0, account="retired@example.invalid")
-    mine = _item(provider="google", bucket="gemini", eta=600.0, account="user@example.invalid")
+    mine = _item(provider="google", bucket="gemini", remaining=60.0, burn=5.5, eta=600.0, resets_in={"days": 3},
+                 account="user@example.invalid")
     _cache_eta(tmp_path, items=[other, mine])
-    assert quota_push.quota_eta("google")["text"] == "⏳ 0h→5% (7d)"  # .. no local account known
+    assert quota_push.quota_eta("google")["text"] == "⏳ 0m/3d!!"  # .. no local account known
     state = {"probe|google|box": 9e9, "last_error": None,
              "google|gemini|box|retired@example.invalid": 100.0,  # .. legacy 4-part key still parsed
              "google|gemini|7d|box|user@example.invalid": 200.0,  # .. new 5-part key wins
              "google|gemini|7d|elsewhere|third@example.invalid": 300.0}
     (tmp_path / "cache" / "quota_push.json").write_text(json.dumps(state))
-    assert quota_push.quota_eta("google")["text"] == "⏳ 10.0h→5% (7d)"
-    assert quota_push.quota_eta("google")["urgency"] == "dim"
+    assert quota_push.quota_eta("google")["text"] == "⏳ 10h/3d!!"
+    assert quota_push.quota_eta("google")["ansi"] == "48;5;208;38;5;16;1"
     _cache_eta(tmp_path, items=[other])
     assert quota_push.quota_eta("google") == {}  # .. never another account's number
     _cache_eta(tmp_path, fetched=1801, items=[mine])
@@ -384,11 +416,11 @@ def test_a_render_starts_one_background_refresh_a_minute_and_reads_what_it_wrote
 
     probes = []
     monkeypatch.setattr(quota_push, "push_due", lambda *a, **k: probes.append(a[0]))
-    gem = _item(provider="google", bucket="gemini", eta=108.0, window="7d")
+    gem = _item(provider="google", bucket="gemini", remaining=60.0, eta=108.0, window="7d")
     answer = {"items": [gem], "providers": {"google": gem}, "accounts": {}}
     monkeypatch.setattr(ld_task, "_api_get", lambda url, timeout: answer if url.endswith("/quotas?floor_pct=5") else pytest.fail(url))
     quota_push.main(["--api", "http://api.example.invalid"])
-    assert probes == ["google"] and quota_push.quota_eta("google")["text"] == "⏳ 1.8h→5% (7d)"
+    assert probes == ["google"] and quota_push.quota_eta("google")["text"] == "⏳ 1.8h/3d!!"
 
     def down(url, timeout):
         raise OSError("down")
@@ -404,32 +436,41 @@ def test_a_render_starts_one_background_refresh_a_minute_and_reads_what_it_wrote
 def test_quota_eta_shows_in_all_three_status_lines(tmp_path, monkeypatch, capsys, width):
     monkeypatch.setenv("OPENVIKING_HOME", str(tmp_path / "ov"))
     items = [
-        _item(provider="google", bucket="gemini", eta=108.0, window="7d"),
-        _item(provider="anthropic", bucket="seven_day", eta=108.0, window="7d"),
-        _item(provider="openai", bucket="secondary_limit", eta=108.0, window="7d"),
+        _item(provider="google", bucket="gemini", remaining=60.0, eta=108.0, window="7d"),
+        _item(provider="anthropic", bucket="seven_day", remaining=60.0, eta=108.0, window="7d"),
+        _item(provider="openai", bucket="secondary_limit", remaining=60.0, eta=108.0, window="7d"),
     ]
     _cache_eta(tmp_path, items=items)
     monkeypatch.setattr(agy, "_get_git", lambda _cwd: {"branch": "a-rather-long-branch-name", "remote": "example/repository", "dirty": True})
     monkeypatch.setattr(agy, "_get_ov", lambda _sid: {"health": "ok", "latency_ms": 5})
-    row1 = agy.format_agy_line({"session_id": "s", "terminal_width": width, "cwd": "/work/some/deep/folder/project",
-                                "context_window": {"total_input_tokens": 90000, "total_output_tokens": 9000}}).splitlines()[0]
-    assert "\x1b[38;5;196;1m⏳ 1.8h→5% (7d)" in row1 and agy._visible_len(row1) <= width
+    lines = agy.format_agy_line({"session_id": "s", "terminal_width": width, "cwd": "/work/some/deep/folder/project",
+                                 "context_window": {"total_input_tokens": 90000, "total_output_tokens": 9000}}).splitlines()
+    # .. Provider glyph ✦ lives on Row 1; weekly limit lives at col 0 on Row 2 with ⏳ on black
+    assert "\x1b[38;5;75m✦\x1b[0m" in lines[0]
+    assert lines[1].startswith("⏳ \x1b[48;5;196;38;5;15;1m 1.8h \x1b[0m\x1b[38;5;244m/3d\x1b[0m\x1b[38;5;196;1m!!\x1b[0m")
+    assert agy._visible_len(lines[0]) <= width and agy._visible_len(lines[1]) <= width
+
     tree = codex.render_codex({"thread": {"id": "cx"}})
-    assert {"type": "text", "props": {"color": "red"}, "children": ["⏳ 1.8h→5% (7d)"]} in tree["children"]
+    assert {"type": "text", "props": {"color": "red"}, "children": ["⏳ 1.8h/3d!!"]} in tree["children"]
+
+    # .. Claude Code renders 3 harmonized rows: Row 2 has ✴ host, Row 3 starts with limit
     monkeypatch.setattr(status_line, "StatusLine", lambda: None)
     monkeypatch.setattr(status_line.sys, "stdin", io.StringIO(json.dumps({"session_id": "cc", "model": {"display_name": "Opus"},
                                                                           "workspace": {"current_dir": str(tmp_path)}})))
     status_line.main([])
-    assert "⏳ 1.8h→5% (7d)" in capsys.readouterr().out.splitlines()[0]
+    cc_lines = capsys.readouterr().out.splitlines()
+    assert len(cc_lines) == 3
+    assert "\x1b[38;5;215m✴\x1b[0m" in cc_lines[1]
+    assert cc_lines[2].startswith("⏳ \x1b[48;5;196;38;5;15;1m 1.8h \x1b[0m\x1b[38;5;244m/3d\x1b[0m\x1b[38;5;196;1m!!\x1b[0m")
 
 
-def test_cc_and_codex_do_not_duplicate_safe_7d_when_weekly_widget_already_rendered(tmp_path, monkeypatch, capsys):
+def test_cc_and_codex_do_not_duplicate_weekly_badge_and_fallback_when_cache_empty(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OPENVIKING_HOME", str(tmp_path / "ov"))
     items = [
         _item(provider="anthropic", bucket="seven_day", remaining=51.0, burn=0.0, eta=None, window="7d",
-              resets_in={"days": 5}, floor_before_reset=False),
+              resets_in={"days": 5, "hours": 2}, floor_before_reset=False),
         _item(provider="openai", bucket="secondary_limit", remaining=80.0, burn=0.0, eta=None, window="7d",
-              resets_in={"days": 3}, floor_before_reset=False),
+              resets_in={"days": 3, "hours": 2}, floor_before_reset=False),
     ]
     _cache_eta(tmp_path, items=items)
     monkeypatch.setattr(status_line, "StatusLine", lambda: None)
@@ -437,13 +478,20 @@ def test_cc_and_codex_do_not_duplicate_safe_7d_when_weekly_widget_already_render
                "rate_limits": {"seven_day": {"used_percentage": 49, "resets_at": time.time() + 5 * 86400}}}
     monkeypatch.setattr(status_line.sys, "stdin", io.StringIO(json.dumps(payload)))
     status_line.main([])
-    cc_line1 = capsys.readouterr().out.splitlines()[0]
-    assert "📅 51%" in cc_line1 and "7d 51%" not in cc_line1
+    cc_lines = capsys.readouterr().out.splitlines()
+    assert len(cc_lines) == 3
+    assert "51%" in cc_lines[2] and "📅 51%" not in "\n".join(cc_lines)
 
     cx_tree = codex.render_codex({"thread": {"id": "cx"}, "account": {"rate_limits": [
         {"limit_id": "codex", "secondary_limit": {"used_percent": 20, "resets_at": time.time() + 3 * 86400}}]}})
     cx_text = json.dumps(cx_tree, ensure_ascii=False)
-    assert "📅 80%" in cx_text and "7d 80%" not in cx_text
+    assert '"80%"' in cx_text and "📅 80%" not in cx_text
+
+    # .. cold cache falls back cleanly to safe weekly % on Codex & CC Row 3
+    _cache_eta(tmp_path, items=[])
+    cx_fallback = json.dumps(codex.render_codex({"thread": {"id": "cx"}, "account": {"rate_limits": [
+        {"limit_id": "codex", "secondary_limit": {"used_percent": 20, "resets_at": time.time() + 73 * 3600}}]}}), ensure_ascii=False)
+    assert '"80%"' in cx_fallback
 # endregion
 
 

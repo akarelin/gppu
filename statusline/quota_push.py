@@ -407,34 +407,86 @@ def _local_account(provider: str) -> str:
     return max(mine)[1] if mine else ""
 
 
-def _fmt_reset(seconds: float) -> str:
-    """Human-readable time until reset: `50m`, `3h20m`, `5d18h`."""
-    if seconds <= 0:
+WEEKLY_WINDOWS = ("7d", "5d")
+_GRADIENT = (196, 202, 208, 214, 220, 226, 190, 154, 118, 82, 46)
+
+
+def _fmt_dur_units(hours: float, *, at_floor: bool = False) -> str:
+    """Compact duration with m/h/d units: `0m` if <=0, `{m}m` <1h, `{h:.1f}h` (strip `.0`) <10h, `{h}h` <=96h, `{d}d` >96h."""
+    if at_floor or hours <= 0.0:
         return "0m"
-    if seconds < 3600:
-        return f"{max(1, round(seconds / 60))}m"
-    if seconds < 86400:
-        h, m = divmod(int(seconds // 60), 60)
-        return f"{h}h{m:02d}m" if m else f"{h}h"
-    d, h = divmod(int(seconds // 3600), 24)
-    return f"{d}d{h}h" if h else f"{d}d"
+    if hours < 1.0:
+        mins = max(1, round(hours * 60.0))
+        return "1h" if mins >= 60 else f"{mins}m"
+    if round(hours, 1) < 10.0:
+        txt = f"{hours:.1f}"
+        if txt.endswith(".0"):
+            txt = txt[:-2]
+        return f"{txt}h"
+    whole = round(hours)
+    if whole <= 96:
+        return f"{whole}h"
+    return f"{max(4, round(hours / 24.0))}d"
 
 
-def _fmt_eta(seconds: float) -> str:
-    """Countdown duration until the 5% floor: `1.8h` under 24h, `1.8d` at 24h+."""
-    hours = seconds / 3600.0
-    if hours >= 24.0:
-        return f"{hours / 24.0:.1f}d"
-    return f"{hours:.1f}h"
+def _fmt_reset_part(hours_to_reset: float | None) -> str:
+    """Compact reset suffix: `/{m}m` <1h, `/{h}h` <48h, `/{d}d` >=48h."""
+    if hours_to_reset is None or hours_to_reset <= 0.0:
+        return ""
+    if hours_to_reset < 1.0:
+        mins = max(1, round(hours_to_reset * 60.0))
+        return "/1h" if mins >= 60 else f"/{mins}m"
+    if hours_to_reset < 48.0:
+        hrs = max(1, round(hours_to_reset))
+        return "/2d" if hrs >= 48 else f"/{hrs}h"
+    return f"/{max(2, round(hours_to_reset / 24.0))}d"
+
+
+def _temp_fg_color(runway_hrs: float, max_hrs: float) -> int:
+    f = float(runway_hrs) / float(max_hrs) if max_hrs > 0 else 0.0
+    idx = min(len(_GRADIENT) - 1, max(0, round(f * (len(_GRADIENT) - 1))))
+    return _GRADIENT[idx]
+
+
+def format_safe_weekly_limit(provider: str, remaining_pct: float) -> dict[str, Any]:
+    """Render a safe (non-burning) weekly limit indicator (`87%`, muted sage >20% or amber <=20%, no bg fill, no provider glyph)."""
+    from statusline.templates import PROVIDER_GLYPHS, load_theme, theme_color, theme_threshold
+
+    theme = load_theme()
+    default_glyph, default_ansi = PROVIDER_GLYPHS.get(provider, ("◎", "38;5;252"))
+    prov_glyph = str((theme.get("provider_glyphs") or {}).get(provider) or default_glyph)
+    prov_ansi = str((theme.get("colors") or {}).get(f"provider_{provider}") or default_ansi)
+    rem_int = max(0, min(100, round(float(remaining_pct))))
+    low_pct = theme_threshold("safe_low_pct")
+    safe_ansi = theme_color("limit_safe_low") if float(remaining_pct) <= low_pct else theme_color("limit_safe")
+    text = f"{rem_int}%"
+    formatted = f"\x1b[{safe_ansi}m{rem_int}%\x1b[0m"
+    urgency = "orange" if float(remaining_pct) <= low_pct else "dim"
+    return {
+        "text": text,
+        "formatted": formatted,
+        "ansi": safe_ansi,
+        "provider_glyph": prov_glyph,
+        "provider_ansi": prov_ansi,
+        "urgency": urgency,
+        "window_label": "7d",
+        "hits_floor": False,
+        "remaining_pct": float(remaining_pct),
+    }
 
 
 def quota_eta(provider: str) -> dict[str, Any]:
-    """`{text, urgency, window_label, hits_floor}` of the tightest quota of this host's own account (or the provider when
-    no local account is known). For `google`, considers `gemini` buckets only (`5h` and `7d`), never `claude` (`3p`).
+    """Weekly (`7d`/`5d` ONLY — ignores `5h` completely) `C3` (`fg_then_bg`) limit indicator.
 
-    Shows `⏳ <dur>→5% (<window>)` ONLY when the bucket is at <=5% or genuinely burning to 5% before reset (with elapsed
-    cache age subtracted). Otherwise shows clear remaining % and time until reset (e.g. `Gemini 81% 5d18h` or
-    `Gemini 5h 60% 2h15m`), never an impossible `Xh→5%` countdown."""
+    `⏳ ` is ALWAYS on black with a trailing space (never inside a background fill):
+      - Safe (`not hits_floor`): `✦ 87%` muted sage `38;5;108` (`>20%`) or amber `38;5;214` (`<=20%`), NO bg fill.
+      - Burning to 5% floor before reset:
+        * `<= 6h` (or at floor): `✦ ⏳ [48;5;196;38;5;15;1m {dur} [0m` + dim `{rst}` + `{bang}`
+        * `6h < runway <= 12h`:  `✦ ⏳ [48;5;208;38;5;16;1m {dur} [0m` + dim `{rst}` + `{bang}`
+        * `> 12h`:               temperature fg on `{dur}` over `[0, 72]`h (bold when `<=24h`, NO bg) + dim `{rst}` + `{bang}`
+    """
+    from statusline.templates import PROVIDER_GLYPHS, load_theme, theme_color, theme_threshold
+
     cache = refresh_due()
     fetched_at = cache.get("fetched_at")
     if not fetched_at:
@@ -449,7 +501,12 @@ def quota_eta(provider: str) -> dict[str, Any]:
             continue
         if account and (it.get("account") or "") != account:
             continue
+        window_label = str(it.get("window_label") or "").strip().lower()
+        if window_label not in WEEKLY_WINDOWS:
+            continue
         if provider == "google" and it.get("bucket") != "gemini":
+            continue
+        if provider == "anthropic" and it.get("bucket") not in (None, "", "seven_day"):
             continue
         rem = it.get("remaining_pct")
         if rem is None:
@@ -463,48 +520,127 @@ def quota_eta(provider: str) -> dict[str, Any]:
         if reset_ts is not None and reset_ts <= now:
             continue
         time_left = (reset_ts - now) if reset_ts is not None else None
+        hours_to_reset = (time_left / 3600.0) if (time_left is not None and time_left > 0.0) else None
+        burn = float(it.get("burn_rate_pct_per_hr") or 0.0)
+        usable = max(0.0, rem - FLOOR_PCT)
         at_floor = rem <= FLOOR_PCT
-        hits_floor = False
-        eta_sec: float | None = None
+
+        runway_hrs: float | None = None
         if at_floor:
-            hits_floor = True
-            eta_sec = 0.0
-        elif it.get("floor_before_reset") is True and (it.get("burn_rate_pct_per_hr") or 0) > 0 and it.get("eta_floor_minutes") is not None:
-            adj = max(0.0, float(it["eta_floor_minutes"]) * 60.0 - age)
-            if time_left is None or adj < time_left:
-                hits_floor = True
-                eta_sec = adj
+            runway_hrs = 0.0
+        elif burn > 0.0:
+            raw_hrs = (float(it["eta_floor_minutes"]) / 60.0) if it.get("eta_floor_minutes") is not None else (usable / burn)
+            runway_hrs = max(0.0, raw_hrs - age / 3600.0)
+
+        even_rate = (usable / hours_to_reset) if (hours_to_reset is not None and hours_to_reset > 0.0) else 0.0
+        pace = (burn / even_rate) if (burn > 0.0 and even_rate > 0.0) else 0.0
+        hits_floor = at_floor or (
+            burn > 0.0
+            and runway_hrs is not None
+            and (hours_to_reset is None or runway_hrs < hours_to_reset)
+        )
+        shortfall_hrs = (
+            max(0.0, hours_to_reset - runway_hrs)
+            if (hours_to_reset is not None and runway_hrs is not None)
+            else 0.0
+        )
         evaluated.append({
-            "window_label": str(it.get("window_label") or ""),
+            "window_label": window_label,
             "rem": rem,
-            "time_left": time_left,
+            "hours_to_reset": hours_to_reset,
+            "burn": burn,
             "at_floor": at_floor,
             "hits_floor": hits_floor,
-            "eta_sec": eta_sec,
+            "runway_hrs": runway_hrs,
+            "shortfall_hrs": shortfall_hrs,
+            "pace": pace,
         })
     if not evaluated:
         return {}
     chosen = min(
         evaluated,
-        key=lambda c: (0, c["eta_sec"], c["rem"]) if c["hits_floor"] else (1, c["rem"], -(c["time_left"] or 0.0)),
+        key=lambda c: (0, c["runway_hrs"], c["rem"]) if c["hits_floor"] else (1, c["rem"], -(c["hours_to_reset"] or 0.0)),
     )
     window = chosen["window_label"]
-    if chosen["hits_floor"]:
-        eta_sec = float(chosen["eta_sec"] or 0.0)
-        dur = "0h" if (chosen["at_floor"] or eta_sec <= 0.0) else _fmt_eta(eta_sec)
-        eta_hours = eta_sec / 3600.0
-        urgency = "red" if (chosen["at_floor"] or eta_hours <= 2.0) else "orange" if eta_hours <= 8.0 else "dim"
-        text = f"⏳ {dur}→{FLOOR_PCT}% ({window})"
+    rem = chosen["rem"]
+    pace = float(chosen["pace"])
+    burn = float(chosen["burn"])
+    hours_to_reset = chosen["hours_to_reset"]
+    runway_hrs = chosen["runway_hrs"]
+    shortfall_hrs = float(chosen["shortfall_hrs"])
+    hits_floor = bool(chosen["hits_floor"])
+
+    if not hits_floor:
+        res = format_safe_weekly_limit(provider, rem)
+        res["window_label"] = window
+        res["pace"] = round(pace, 3)
+        res["shortfall_hrs"] = 0.0
+        return res
+
+    theme = load_theme()
+    default_glyph, default_ansi = PROVIDER_GLYPHS.get(provider, ("◎", "38;5;252"))
+    prov_glyph = str((theme.get("provider_glyphs") or {}).get(provider) or default_glyph)
+    prov_ansi = str((theme.get("colors") or {}).get(f"provider_{provider}") or default_ansi)
+
+    r_hrs = float(runway_hrs or 0.0)
+    dur = _fmt_dur_units(r_hrs, at_floor=chosen["at_floor"])
+    rst = _fmt_reset_part(hours_to_reset)
+
+    sf_warn = theme_threshold("shortfall_warn_hrs")
+    sf_crit = theme_threshold("shortfall_crit_hrs")
+    pace_warn = theme_threshold("pace_warn")
+    pace_crit = theme_threshold("pace_crit")
+    burn_warn = theme_threshold("burn_warn")
+    burn_crit = theme_threshold("burn_crit")
+    danger_h = theme_threshold("danger_runway_hrs")
+    warn_h = theme_threshold("warn_runway_hrs")
+    bold_h = theme_threshold("bold_runway_hrs")
+    grad_max = theme_threshold("gradient_max_hrs")
+
+    if shortfall_hrs < sf_warn:
+        bang = ""
+    elif shortfall_hrs >= sf_crit and (pace >= pace_crit or burn >= burn_crit or r_hrs <= warn_h):
+        bang = "!!"
+    elif shortfall_hrs >= sf_warn and (pace >= pace_warn or burn >= burn_warn):
+        bang = "!"
     else:
-        rem_int = max(0, min(100, round(chosen["rem"])))
-        reset_part = f" {_fmt_reset(chosen['time_left'])}" if chosen["time_left"] is not None else ""
-        if provider == "google":
-            if window in ("7d", "5d") and chosen["time_left"] is not None and chosen["time_left"] >= 86400:
-                text = f"Gemini {rem_int}%{reset_part}"
-            else:
-                text = f"Gemini {window} {rem_int}%{reset_part}"
-        else:
-            text = f"{window} {rem_int}%{reset_part}"
-        urgency = "orange" if chosen["rem"] <= 20.0 else "dim"
-    return {"text": text, "urgency": urgency, "window_label": window, "hits_floor": chosen["hits_floor"]}
+        bang = ""
+
+    rst_fmt = f"\x1b[{theme_color('limit_reset')}m{rst}\x1b[0m" if rst else ""
+    if bang == "!!":
+        bang_fmt = f"\x1b[{theme_color('limit_bang2')}m!!\x1b[0m"
+    elif bang == "!":
+        bang_fmt = f"\x1b[{theme_color('limit_bang1')}m!\x1b[0m"
+    else:
+        bang_fmt = ""
+
+    if chosen["at_floor"] or r_hrs <= danger_h:
+        ansi = theme_color("limit_danger_bg")
+        dur_fmt = f"\x1b[{ansi}m {dur} \x1b[0m"
+        urgency = "red"
+    elif r_hrs <= warn_h:
+        ansi = theme_color("limit_warn_bg")
+        dur_fmt = f"\x1b[{ansi}m {dur} \x1b[0m"
+        urgency = "orange"
+    else:
+        c = _temp_fg_color(r_hrs, grad_max)
+        ansi = f"38;5;{c};1" if r_hrs <= bold_h else f"38;5;{c}"
+        dur_fmt = f"\x1b[{ansi}m{dur}\x1b[0m"
+        urgency = "orange" if c in (196, 202, 208, 214) else "dim"
+
+    text = f"⏳ {dur}{rst}{bang}"
+    formatted = f"⏳ {dur_fmt}{rst_fmt}{bang_fmt}"
+    return {
+        "text": text,
+        "formatted": formatted,
+        "ansi": ansi,
+        "provider_glyph": prov_glyph,
+        "provider_ansi": prov_ansi,
+        "urgency": urgency,
+        "window_label": window,
+        "hits_floor": True,
+        "pace": round(pace, 3),
+        "shortfall_hrs": round(shortfall_hrs, 2),
+        "remaining_pct": rem,
+    }
 # endregion

@@ -66,7 +66,7 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
 
     bound_lines = _plain(agy.format_agy_line({"session_id": "s-bound", "terminal_width": 160})).splitlines()
     assert len(bound_lines) == 2
-    assert "💻 dev-host" in bound_lines[0]
+    assert "dev-host" in bound_lines[0]
     assert "🐛 Project Alpha › Tracker · Fix UI" in bound_lines[1]
     assert "+2 (Feature sibling)" in bound_lines[1]  # .. t3 from active_work_ids, then the open linked t4
 
@@ -75,7 +75,7 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
 
     ignored_lines = _plain(agy.format_agy_line({"session_id": "s-ignored", "cwd": str(tmp_path)})).splitlines()
     assert len(ignored_lines) == 2
-    assert "💻 dev-host" in ignored_lines[0]
+    assert "dev-host" in ignored_lines[0]
     assert "○ LD ignored" in ignored_lines[1]
 
     unknown_lines = _plain(agy.format_agy_line({"session_id": "s-unknown-kind", "terminal_width": 160})).splitlines()
@@ -89,7 +89,7 @@ def test_agy_bound_parallel_ignored_unbound_and_unknown_kind(tmp_path, monkeypat
         "conversation_title": "Investigate status bar",
         "terminal_width": 160,
     })).splitlines()
-    assert "💻 dev-host" in unbound_lines[0]
+    assert "dev-host" in unbound_lines[0]
     assert "○ No task" in unbound_lines[1]
     assert "LD unbound" not in unbound_lines[1]
     assert "💬 Investigate status bar" in unbound_lines[1]
@@ -169,15 +169,10 @@ def test_agy_wide_telemetry_self_harness_suppression_and_narrow_width(tmp_path, 
     wide_lines = _plain(agy.format_agy_line(payload)).splitlines()
     assert len(wide_lines) == 2
     row1, row2 = wide_lines
-    assert "org/demo-repo" in row1
-    assert "main *↑2≡1" in row1
+    assert "✦ dev-host | 📂 /work | org/demo-repo:main *↑2≡1" in row1
     assert "↓88.2k ↑61.1k r:20.9k" in row1
-    assert "👥 1/2" in row1
-    assert "⚙️ 1" in row1
-    assert "📦 2" in row1
-    assert "$0.42" in row1
+    assert "👥 1/2" not in row1 and "📦 2" not in row1 and "⚙️ 1" not in row1
     assert "🧠 .76 ↩ 5 ⚡ 42ms" in row1
-    assert "💻 dev-host" in row1
 
     assert "✨ Platform › Infra › Tooling · Track release build numbers across services" in row2
     assert "Antigravity" not in row2
@@ -206,7 +201,7 @@ def test_agy_wide_telemetry_self_harness_suppression_and_narrow_width(tmp_path, 
     assert len(narrow_lines) == 2
     assert agy._visible_len(narrow_lines[0]) <= 75
     assert agy._visible_len(narrow_lines[1]) <= 75
-    assert "main *↑2≡1" in _plain(narrow_lines[0])
+    assert "org/demo-repo:main *↑2≡1" in _plain(narrow_lines[0])
 
 
 def test_codex_mcp_handshake_and_ui_tree(tmp_path, monkeypatch):
@@ -271,7 +266,7 @@ def test_codex_mcp_handshake_and_ui_tree(tmp_path, monkeypatch):
     assert " +1" in rendered_json
     assert "gpt-test (max)" in rendered_json
     assert "ctx 42%" in rendered_json
-    assert "📅 80%" in rendered_json
+    assert '"80%"' in rendered_json
     assert "Personal" in rendered_json
 
 
@@ -394,52 +389,55 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         },
     )
 
-    # 1. Persistent agent without a bound task displays its identity (and conv title if present), never idle/queued/unbound.
-    idle_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-idle", "terminal_width": 140})).splitlines()[1]
-    assert idle_row2 == "🤖 coordinator"
-    assert "idle" not in idle_row2 and "queued" not in idle_row2
-    assert "worker-dev" not in idle_row2 and "LD unbound" not in idle_row2
+    # 1. Persistent agent without a bound task displays its identity on Row 1 (and conv title on Row 2 if present), never idle/queued/unbound.
+    idle_lines = _plain(agy.format_agy_line({"session_id": "s-agent-idle", "terminal_width": 140})).splitlines()
+    assert idle_lines[0].startswith("🤖 coordinator ✦ dev-host")
+    assert "idle" not in "\n".join(idle_lines) and "queued" not in "\n".join(idle_lines)
+    assert "worker-dev" not in "\n".join(idle_lines) and "LD unbound" not in "\n".join(idle_lines)
 
-    titled_row2 = _plain(agy.format_agy_line({
+    titled_lines = _plain(agy.format_agy_line({
         "session_id": "s-agent-idle",
         "conversation_title": "Triage weekly quota bugs",
         "terminal_width": 140,
-    })).splitlines()[1]
-    assert titled_row2 == "🤖 coordinator | 💬 Triage weekly quota bugs"
-    assert "idle" not in titled_row2 and "queued" not in titled_row2 and "unbound" not in titled_row2
+    })).splitlines()
+    assert titled_lines[0].startswith("🤖 coordinator ✦ dev-host")
+    assert titled_lines[1] == "💬 Triage weekly quota bugs"
+    assert "idle" not in "\n".join(titled_lines) and "queued" not in "\n".join(titled_lines) and "unbound" not in "\n".join(titled_lines)
 
-    # 2. Persistent agent on its own task displays 🤖 planner-pm once without duplicating assignee.
-    own_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-own", "terminal_width": 160})).splitlines()[1]
-    assert own_row2.startswith("🤖 planner-pm | 📐 Platform › Roadmap · Plan quarterly milestones")
-    assert own_row2.count("planner-pm") == 1
+    # 2. Persistent agent on its own task displays role icon + full slug on Row 1 without duplicating assignee on Row 2.
+    own_lines = _plain(agy.format_agy_line({"session_id": "s-agent-own", "terminal_width": 160})).splitlines()
+    assert own_lines[0].startswith("📋 planner-pm ✦ dev-host")
+    assert own_lines[1].startswith("📐 Platform › Roadmap · Plan quarterly milestones")
+    assert "planner-pm" not in own_lines[1]
 
-    # 3. Persistent agent viewing a task assigned to another agent renders distinct arrow → worker-dev.
-    del_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 160})).splitlines()[1]
-    assert del_row2.startswith("🤖 planner-pm | 🐛 Platform › Queue · Ship durable queue")
-    assert "→ worker-dev" in del_row2
-    assert "🤖 worker-dev" not in del_row2
+    # 3. Persistent agent viewing a task assigned to another agent renders `→ worker-dev` text+arrow on Row 2.
+    del_lines = _plain(agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 160})).splitlines()
+    assert del_lines[0].startswith("📋 planner-pm ✦ dev-host")
+    assert del_lines[1].startswith("🐛 Platform › Queue · Ship durable queue")
+    assert "→ worker-dev" in del_lines[1]
+    assert "🤖 worker-dev" not in del_lines[1]
 
-    # 4. Persistent agent viewing a human-assigned task renders → 👤 Reviewer.
-    hum_row2 = _plain(agy.format_agy_line({"session_id": "s-agent-human", "terminal_width": 160})).splitlines()[1]
-    assert hum_row2.startswith("🤖 planner-pm |")
-    assert "→ 👤 Reviewer ⏳ Sign-off" in hum_row2
+    # 4. Persistent agent viewing a human-assigned task renders → 👤 Reviewer on Row 2.
+    hum_lines = _plain(agy.format_agy_line({"session_id": "s-agent-human", "terminal_width": 160})).splitlines()
+    assert hum_lines[0].startswith("📋 planner-pm ✦ dev-host")
+    assert "→ 👤 Reviewer ⏳ Sign-off" in hum_lines[1]
 
-    # 5. Regular non-agent session viewing a task owned by another agent renders → ops-bot (never 🤖 ops-bot).
+    # 5. Regular non-agent session viewing a task owned by another agent renders → ops-bot.
     reg_row2 = _plain(agy.format_agy_line({"session_id": "s-regular-other-agent", "terminal_width": 160})).splitlines()[1]
     assert "→ ops-bot" in reg_row2
-    assert "🤖 ops-bot" not in reg_row2
 
-    # 6. Narrow terminal preserves persistent agent identity within budget.
-    narrow_row2 = agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 75}).splitlines()[1]
-    assert agy._visible_len(narrow_row2) <= 75
-    assert "🤖 planner-pm" in _plain(narrow_row2)
+    # 6. Narrow terminal preserves persistent agent identity on Row 1 and task on Row 2 within budget.
+    narrow_lines = agy.format_agy_line({"session_id": "s-agent-delegated", "terminal_width": 75}).splitlines()
+    assert agy._visible_len(narrow_lines[0]) <= 75 and agy._visible_len(narrow_lines[1]) <= 75
+    assert "📋 planner-pm" in _plain(narrow_lines[0])
+    assert "Ship durable queue" in _plain(narrow_lines[1])
 
-    # 7. Codex MCP mode renders persistent agent identity + delegated arrow cleanly.
+    # 7. Codex MCP mode renders role icon + full slug + ◎ host and `→ worker-dev` cleanly.
     cx_del = json.dumps(
         codex.render_codex({"thread": {"id": "s-agent-delegated", "model": {"display_name": "gpt-test"}}}),
         ensure_ascii=False,
     )
-    assert "🤖 planner-pm" in cx_del
+    assert "📋 planner-pm ◎ dev-host" in cx_del
     assert "🐛 Platform" in cx_del
     assert " → worker-dev" in cx_del
 
@@ -447,6 +445,188 @@ def test_agy_and_codex_persistent_agent_identity_and_delegated_arrow(tmp_path, m
         codex.render_codex({"thread": {"id": "s-agent-idle", "model": {"display_name": "gpt-test"}}}),
         ensure_ascii=False,
     )
-    assert "🤖 coordinator" in cx_idle
+    assert "🤖 coordinator ◎ dev-host" in cx_idle
     assert "idle" not in cx_idle and "queued" not in cx_idle
     assert "Delegated" not in cx_idle
+
+
+def test_agy_narrow_width_65_exact_4_slots_limit_first_and_icon_only_states(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_TASK_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        agy,
+        "_get_git",
+        lambda _cwd: {
+            "branch": "master",
+            "dirty": True,
+            "behind": 53,
+            "repo_root": "/home/alex/RAN",
+            "remotes": [("origin", "akarelin/RAN")],
+        },
+    )
+    monkeypatch.setattr(agy, "_get_ov", lambda _sid: {})
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "five")
+    monkeypatch.setattr(
+        agy,
+        "quota_eta",
+        lambda _p: {
+            "text": "⏳ 23h/5d!!",
+            "formatted": "⏳ \x1b[38;5;214;1m23h\x1b[0m\x1b[38;5;244m/5d\x1b[0m\x1b[38;5;196;1m!!\x1b[0m",
+            "ansi": "38;5;214;1",
+            "urgency": "orange",
+            "window_label": "7d",
+            "hits_floor": True,
+        },
+    )
+
+    now = time.time()
+    _write_state(
+        tmp_path,
+        {
+            "s-architect": {
+                "last_checked_at": now,
+                "agent_slug": "architect",
+                "active_work_id": "w-arch",
+                "active_work_ids": ["w-arch", "w-s1", "w-s2", "w-s3"],
+                "current_work": {
+                    "id": "w-arch",
+                    "title": "Narrow statusline drops task",
+                    "work_path": "Agentic Platform > Project Manager > Narrow statusline drops task",
+                    "work_state": "blocked",
+                    "blocker_reason": "Waiting on upstream firewall rule approval",
+                    "work_kind": "problem",
+                    "assignee": "ld-dev",
+                    "assignee_type": "agent",
+                    "changed_files": 354,
+                    "total_files": 355,
+                    "total_sessions": 14,
+                    "child_count": 18,
+                    "axes": ["Core", "UX"],
+                },
+                "tasks": [
+                    {"id": "w-s1", "title": "Sibling one", "path": "Agentic Platform > Sibling one", "work_state": "active"},
+                    {"id": "w-s2", "title": "Sibling two", "path": "Agentic Platform > Sibling two", "work_state": "active"},
+                    {"id": "w-s3", "title": "Sibling three", "path": "Agentic Platform > Sibling three", "work_state": "active"},
+                ],
+            },
+            "s-ld-pm": {
+                "last_checked_at": now,
+                "agent_slug": "ld-pm",
+                "active_work_id": "w-pm",
+                "active_work_ids": ["w-pm", "w-p1", "w-p2", "w-p3"],
+                "current_work": {
+                    "id": "w-pm",
+                    "title": "Verify Wave 4D live checks",
+                    "work_path": "Linked Data > Verify Wave 4D live checks",
+                    "work_state": "suspended",
+                    "work_kind": "chore",
+                    "assignee": "ld-pm",
+                    "assignee_type": "agent",
+                    "changed_files": 354,
+                    "total_files": 355,
+                    "total_sessions": 14,
+                    "child_count": 18,
+                },
+                "tasks": [
+                    {"id": "w-p1", "title": "P1", "path": "Linked Data > P1", "work_state": "active"},
+                    {"id": "w-p2", "title": "P2", "path": "Linked Data > P2", "work_state": "active"},
+                    {"id": "w-p3", "title": "P3", "path": "Linked Data > P3", "work_state": "active"},
+                ],
+            },
+        },
+    )
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+
+    # 1. Architect on five at width=65: Row 1 has `🏛️ architect ✦ five | 📂 ~ | RAN:master *↓53` (bright cyan bold agent, no ⑂);
+    #    Row 2 starts with `⏳ 23h/5d!! | `, keeps full title + icon-only `⛔` + `→ ld-dev`, drops vanity counts.
+    arch_lines = agy.format_agy_line({"session_id": "s-architect", "cwd": "/home/alex/RAN", "terminal_width": 65}).splitlines()
+    assert len(arch_lines) == 2
+    assert agy._visible_len(arch_lines[0]) <= 65
+    assert agy._visible_len(arch_lines[1]) <= 65
+    assert "\x1b[38;5;87;1m🏛️ architect\x1b[0m" in arch_lines[0]
+    row1_arch, row2_arch = _plain(arch_lines[0]), _plain(arch_lines[1])
+    assert row1_arch == "🏛️ architect ✦ five | 📂 ~ | RAN:master *↓53"
+    assert row2_arch.startswith("⏳ 23h/5d!! | ")
+    assert "Narrow statusline drops task" in row2_arch
+    assert "⛔" in row2_arch and "⛔ blocked" not in row2_arch
+    assert "→ ld-dev" in row2_arch
+    assert "📄 354/355" not in row2_arch
+    assert "Agentic Platform" not in row2_arch
+
+    # 2. ld-pm on trix inside git subfolder at width=65: Row 1 has `📋 ld-pm ✦ trix | 📂 ~/CRAP/ld | CRAP:master *≡1`;
+    #    Row 2 starts with limit, keeps full title + icon-only `⏸`, drops vanity counts.
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "trix")
+    monkeypatch.setattr(
+        agy,
+        "_get_git",
+        lambda _cwd: {
+            "branch": "master",
+            "dirty": True,
+            "stash": 1,
+            "repo_root": "/home/alex/CRAP",
+            "remotes": [("origin", "akarelin/CRAP")],
+        },
+    )
+    pm_lines = agy.format_agy_line({"session_id": "s-ld-pm", "cwd": "/home/alex/CRAP/ld", "terminal_width": 65}).splitlines()
+    assert len(pm_lines) == 2
+    assert agy._visible_len(pm_lines[0]) <= 65
+    assert agy._visible_len(pm_lines[1]) <= 65
+    row1_pm, row2_pm = _plain(pm_lines[0]), _plain(pm_lines[1])
+    assert row1_pm == "📋 ld-pm ✦ trix | 📂 ~/CRAP/ld | CRAP:master *≡1"
+    assert row2_pm.startswith("⏳ 23h/5d!! | ")
+    assert "Verify Wave 4D live checks" in row2_pm
+    assert "⏸" in row2_pm and "paused" not in row2_pm
+    assert "📄 354/355" not in row2_pm
+
+    # 3. Outside any git repo: folder is bright white (38;5;255), repo segment skipped cleanly (no empty '|').
+    monkeypatch.setattr(agy, "_get_git", lambda _cwd: {})
+    monkeypatch.setattr(agy.socket, "gethostname", lambda: "alex-pc")
+    nogit_raw = agy.format_agy_line({"session_id": "s-architect", "cwd": "/home/alex/scratch", "terminal_width": 65}).splitlines()[0]
+    assert "\x1b[38;5;255m📂 ~/scratch\x1b[0m" in nogit_raw
+    assert _plain(nogit_raw) == "🏛️ architect ✦ alex-pc | 📂 ~/scratch"
+
+    # 4. AGY transcript.jsonl incremental stats parity (🐯 / 🤖 / top_tools incl. 👥 / 🕐)
+    brain = tmp_path / "brain"
+    log_dir = brain / "s-architect" / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"type": "USER_INPUT", "created_at": "2026-12-24T22:00:00Z", "content": "hi"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-24T22:01:00Z",
+                    "tool_calls": [
+                        {"name": "run_command"},
+                        {"name": "run_command"},
+                        {"name": "read_file"},
+                        {"name": "edit_file"},
+                        {"name": "invoke_subagent"},
+                    ],
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(brain))
+    wide_row1 = _plain(
+        agy.format_agy_line({"session_id": "s-architect", "cwd": "/home/alex/scratch", "terminal_width": 160})
+    ).splitlines()[0]
+    assert "🐯 1 🤖 1" in wide_row1
+    assert "❯ 2" in wide_row1 and "📖 1" in wide_row1 and "✏️ 1" in wide_row1 and "👥 1" in wide_row1
+    assert "🕐 " in wide_row1
+
+    # 5. Progressive prefix shortening: Epic › Project · Title -> Project · Title -> Title before truncating title.
+    sample = {
+        "path_epic": "Agentic Platform",
+        "project": "Status Bar",
+        "title": "Narrow statusline drops task",
+        "kind_icon": "🐛",
+    }
+    assert _plain(agy._fmt_ld_task(sample, 80)) == "🐛 Agentic Platform › Status Bar · Narrow statusline drops task"
+    assert _plain(agy._fmt_ld_task(sample, 48)) == "🐛 Status Bar · Narrow statusline drops task"
+    assert _plain(agy._fmt_ld_task(sample, 36)) == "🐛 Narrow statusline drops task"
+    assert _plain(agy._fmt_ld_task(sample, 24)).startswith("🐛 Narrow statusline")
+    assert "Agentic Platform" not in _plain(agy._fmt_ld_task(sample, 24))

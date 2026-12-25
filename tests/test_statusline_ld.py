@@ -91,7 +91,7 @@ def test_reads_active_task_maps_kind_icon_and_counts_parallel_siblings(tmp_path,
     rendered = _pre_render(stats)
     assert _plain(rendered["ld_task"]) == "🐛 Project Alpha +2"
     line2 = _plain(_render_template(LINE2, {**stats, **rendered}))
-    assert "📂 ~/src | 🐛 Project Alpha +2 | 💻 dev-host" in line2
+    assert "✴ dev-host | 📂 ~/src/workspace" in line2
 
 
 def test_every_canonical_kind_has_distinct_icon_and_unknown_falls_back(tmp_path, monkeypatch):
@@ -246,7 +246,7 @@ def test_explicit_current_work_is_shown_and_none_stays_none(tmp_path, monkeypatc
     assert explicit_compact["agent_slug"] == "planner-pm"
     assert explicit_compact["epic"] == "Platform"
     assert explicit_compact["assignee"] == "worker-dev"
-    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": explicit_compact})).startswith("🤖 planner-pm 🧹 Platform → worker-dev")
+    assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": explicit_compact})).startswith("📋 planner-pm 🧹 Platform → worker-dev")
     assert _plain(_render_template(TEMPLATES["ld_task"], {"ld": {"agent_slug": "coordinator"}})) == "🤖 coordinator"
 
     assert ld_task.ld_task_stats("s-closed-pin", hydrate=True) == {}

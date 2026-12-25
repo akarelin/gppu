@@ -23,16 +23,17 @@ from gppu import App, TColor, Env, Warn
 from gppu.gppu import Path, _colorize
 from jinja2 import Environment, Undefined
 
-from statusline.agy import run_agy
+from statusline.agy import _fmt_ld_row, _fmt_quota_eta, run_agy
 from statusline.cache import cached, transcript_stats_cached
 from statusline.codex import run_codex_mcp
 from statusline.ld_task import ld_task_stats
 from statusline.ov import ov_stats
-from statusline.quota_push import quota_eta
+from statusline.quota_push import format_safe_weekly_limit, quota_eta
 from statusline.stats import git_info
 from statusline.templates import (
     CONTEXT_BAR_WIDTH, GIT_TTL, JSONL_TTL, LD_TTL, MCP_ICON, OV_TTL, SHELL_ICON, TEMPLATES, TOOL_ICONS,
-    LINE1, LINE2, LINE2_INDENT,
+    LINE1, LINE2, LINE3, LINE2_INDENT, format_agent_badge, format_host, format_identity_slots,
+    format_top_tools, shorten_git_remote, theme_color, tool_icon,
 )
 
 if sys.platform == "win32":
@@ -139,25 +140,13 @@ def _fcounter_sum(val):
 
 
 def _tool_icon(name):
-    """Icon for a tool name. MCP tools carry their full server path in the name
-    (mcp__<server>__<tool>), which is unbounded, so they all read as one plug."""
-    if name.startswith("mcp__"):
-        return MCP_ICON
-    return TOOL_ICONS.get(name, name)
+    """Icon for any tool name across Claude Code, AGY CLI/IDE, Codex, and MCP."""
+    return tool_icon(name)
 
 
-def _ftop_tools(tools, n=6):
-    """Top tools by call count, summed per icon so Bash and PowerShell read as one shell."""
-    if not tools or not isinstance(tools, Counter):
-        return ""
-    merged = Counter()
-    for name, count in tools.items():
-        merged[_tool_icon(name)] += count
-    return " ".join(
-        f"{_colorize(icon, '38;5;15;48;5;0') if icon == SHELL_ICON else icon}"
-        f" {_colorize(str(c), TColor.GRAY3)}"
-        for icon, c in merged.most_common(n)
-    )
+def _ftop_tools(tools, n=8):
+    """Top tools by call count, summed per icon so Bash/PowerShell/run_command read as one shell."""
+    return format_top_tools(tools, limit=n)
 
 
 def _fnonzero(val):
@@ -171,6 +160,25 @@ def _fc(val, color, prefix='', suffix=''):
     text = f"{prefix}{val}{suffix}"
     tc = getattr(TColor, color, None)
     return _colorize(text, tc) if tc else text
+
+
+def _fansi(val, code):
+    """Wrap val in raw ANSI SGR sequence (e.g. filled background badge)."""
+    if not val:
+        return ''
+    return _colorize(str(val), str(code)) if code else str(val)
+
+
+def _fhost_label(val):
+    return format_host(str(val or ""))
+
+
+def _frepo_label(val):
+    return shorten_git_remote(str(val or ""))
+
+
+def _fagent_badge(val):
+    return format_agent_badge(str(val or ""))
 
 
 # region - gradient ramp
@@ -243,7 +251,8 @@ class _SilentUndefined(Undefined):
 _JINJA_ENV = Environment(undefined=_SilentUndefined)
 _JINJA_ENV.filters.update(
     tok=_ftok, ms=_fms, ago=_fago, time_left=_ftime_left, pct=_fpct, effort_icon=_feffort_icon,
-    counter_sum=_fcounter_sum, top_tools=_ftop_tools, nonzero=_fnonzero, c=_fc, grad=_fgrad,
+    counter_sum=_fcounter_sum, top_tools=_ftop_tools, nonzero=_fnonzero, c=_fc, ansi=_fansi,
+    host_label=_fhost_label, repo_label=_frepo_label, agent_badge=_fagent_badge, grad=_fgrad,
     remaining=_fremaining, sep=_fsep,
 )
 
@@ -279,9 +288,10 @@ def build_stats(data):
         "tmeta": tmeta,
         "subagents": subagent_count,
         "git": cached(f"git:{cwd}", GIT_TTL, lambda: git_info(cwd)) if cwd else git_info(cwd),
-        "ld": ld_task_stats(data.get("session_id", ""), LD_TTL),
+        "ld": ld_task_stats(data.get("session_id", ""), LD_TTL, hydrate=True),
         "quota": quota_eta("anthropic"),
         "ov": ov_stats(data.get("session_id", ""), OV_TTL),
+        "cwd": cwd,
         "project_dir": project_dir,
         "project_name": Path(project_dir).name if project_dir else "",
         "project_folder": _home_rel(Path(project_dir).parent) if project_dir else "",
@@ -370,11 +380,42 @@ def _fmt_cache_tokens(s):
     return _colorize("/", TColor.DIM).join(parts)
 
 
+def _fmt_cc_identity(s):
+    """Row 2 opening slots harmonized with AGY: `agent ✴ Host | folder | repo`."""
+    sep = f" \x1b[{theme_color('sep')}m|\x1b[0m "
+    ld = s.get("ld") if isinstance(s.get("ld"), dict) else {}
+    agent_slug = str(ld.get("agent_slug") or "").strip()
+    cwd = str(s.get("cwd") or s.get("project_dir") or "").strip()
+    if not cwd and s.get("project_name"):
+        pf = str(s.get("project_folder") or "").strip()
+        cwd = f"{pf.rstrip('/')}/{s['project_name']}" if pf else str(s["project_name"])
+    gi = s.get("git") if isinstance(s.get("git"), dict) else {}
+    segs = format_identity_slots(agent_slug, "anthropic", str(s.get("hostname") or ""), cwd, gi)
+    return sep.join(segs)
+
+
+def _fmt_cc_task_row(s):
+    """Row 3 harmonized with AGY Row 2: `limit | full task | ⛔/⏸/✓/○ | → assignee | counts | +N`."""
+    quota = s.get("quota") if isinstance(s.get("quota"), dict) else {}
+    if not quota:
+        seven = ((s.get("rate_limits") or {}).get("seven_day")) if isinstance(s.get("rate_limits"), dict) else None
+        if isinstance(seven, dict) and seven.get("used_percentage") is not None:
+            quota = format_safe_weekly_limit("anthropic", 100.0 - float(seven["used_percentage"]))
+    quota_seg = _fmt_quota_eta(quota)
+    ld = s.get("ld") if isinstance(s.get("ld"), dict) else {}
+    conv_title = str(s.get("session_name") or s.get("conversation_title") or "").strip()
+    terminal_width = int(s.get("terminal_width") or 140)
+    budget = max(50, terminal_width - 2)
+    return _fmt_ld_row(ld, conv_title, budget, quota_seg=quota_seg)
+
+
 _FORMATTERS = {
     "context_bar":     _fmt_context_bar,
     "git_branch":      _fmt_git_branch,
     "lines_changed":   _fmt_lines_changed,
     "cache_tokens":    _fmt_cache_tokens,
+    "cc_identity":     _fmt_cc_identity,
+    "cc_task_row":     _fmt_cc_task_row,
 }
 
 
@@ -413,6 +454,9 @@ def main(argv=None):
     line2 = _render_template(LINE2, ctx)
     if line2:
         print(f"{LINE2_INDENT}{line2}")
+    line3 = _render_template(LINE3, ctx)
+    if line3:
+        print(line3)
     if data.get("rate_limits"):
         from statusline.quota_push import push_claude_rate_limits
         push_claude_rate_limits(data)
