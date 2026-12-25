@@ -116,7 +116,7 @@ def _count_stash(commondir: Path | None, cwd: str) -> int:
                 pass
         if not (commondir / "refs" / "stash").is_file():
             return 0
-    ok, out = _run(["git", "-C", cwd, "stash", "list"])
+    ok, out = _run(["git", "--no-optional-locks", "-C", cwd, "stash", "list"])
     return len(out.splitlines()) if ok and out.strip() else 0
 
 
@@ -147,7 +147,7 @@ def git_info(cwd: str) -> dict[str, Any]:
         info["remotes"] = _parse_remotes(commondir / "config")
     info["stash"] = _count_stash(commondir, cwd)
 
-    ok, status_out = _run(["git", "-C", cwd, "status", "--porcelain=v2", "--branch", "-uno"])
+    ok, status_out = _run(["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain=v2", "--branch", "-uno"])
     if not ok:
         return info
 

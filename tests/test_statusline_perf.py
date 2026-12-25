@@ -190,6 +190,7 @@ def test_git_info_single_status_v2_and_worktree(tmp_path, monkeypatch):
     assert info["repo_name"] == "demo-repo"
     assert info["remotes"] == [("origin", "org/demo-repo"), ("upstream", "vendor/demo-repo")]
     assert len(calls) == 1
+    assert calls[0][:2] == ["git", "--no-optional-locks"]
     assert calls[0][-4:] == ["status", "--porcelain=v2", "--branch", "-uno"]
 
     # Linked worktree resolves .git file pointer + commondir.
