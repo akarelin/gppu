@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from ..core import Flags, INACTIVE, STATUS_FLAGS_MASK, Shard, ShardUUID, Status
-from .registry import HARNESS_ALIASES, normalize_harness
+from .registry import HARNESS_ALIASES, is_retired_session_title, normalize_harness
 
 DEFAULT_D26_API_URL = "https://api.karel.in/ld/v1"
 DEFAULT_ROUTE_PREFIX = "/api/sessions/manager"
@@ -881,12 +881,19 @@ def archive_session(
     sid = _validate_uuid(session_id, "session_id")
     cur_row = _exec_one(
         con,
-        "SELECT id::text AS id, coalesce(status, '') AS status, meta->>'archived_prev_status' AS prev_status "
+        "SELECT id::text AS id, title, data->>'title' AS data_title, meta->>'display_name' AS meta_display_name, "
+        "coalesce(status, '') AS status, meta->>'archived_prev_status' AS prev_status "
         "FROM ONLY sessions.sessions WHERE id = %s::uuid",
         (sid,),
     )
     if cur_row is None:
         raise LookupError(f"session {sid} not found")
+    if not archived and is_retired_session_title(
+        cur_row.get("title"),
+        cur_row.get("data_title"),
+        cur_row.get("meta_display_name"),
+    ):
+        raise ValueError(f"Cannot unarchive retired session {sid}")
 
     if archived:
         target_status = Status.ARCHIVED

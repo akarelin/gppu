@@ -40,7 +40,13 @@ from ..fs.archives import (
 )
 from ..fs.handlers import ExportHandler, NAMESPACE
 from .registry import (
+    CONFLICT_DATA_ARCHIVE_SUFFIX_SQL,
+    CONFLICT_FLAGS_SQL,
+    CONFLICT_META_SQL,
+    CONFLICT_STATUS_SQL,
+    enforce_retired_session_fields,
     first_line,
+    is_retired_session_title,
     normalize_harness,
     normalize_session_uid,
     parse_session_file,
@@ -1542,6 +1548,10 @@ def backfill_archive_to_d26(
                         "read_at": now_iso,
                     }
                     meta_obj = dict(reconstructed["meta"])
+                    if is_retired_session_title((old_meta or {}).get("display_name")) and not is_retired_session_title(meta_obj.get("display_name")):
+                        meta_obj["display_name"] = old_meta["display_name"]
+                    if is_retired_session_title((old_data or {}).get("title")) and not is_retired_session_title(data_obj.get("title")):
+                        data_obj["title"] = old_data["title"]
                     meta_obj["files"] = merged_files
                     meta_obj["copies"] = len(merged_files)
                     meta_obj["managed_by"] = "dagster26"
@@ -1554,12 +1564,21 @@ def backfill_archive_to_d26(
                         if p_hit:
                             parent_id = p_hit[0]
                     eff_status = old_status if old_status in Status else str(Status.ACTIVE)
+                    eff_status, eff_flags = enforce_retired_session_fields(
+                        eff_status,
+                        old_flags,
+                        data_obj,
+                        meta_obj,
+                        extra_titles=(title, (old_meta or {}).get("display_name"), (old_data or {}).get("title")),
+                        old_status=old_status,
+                        old_flags=old_flags,
+                    )
                     span_str = _to_span_str(reconstructed["span_start"], reconstructed["span_end"])
                     new_row = (
                         session_id,
                         h,
                         u,
-                        old_flags,
+                        eff_flags,
                         data_obj,
                         meta_obj,
                         eff_status,
@@ -1580,7 +1599,7 @@ def backfill_archive_to_d26(
                         "session",
                         h,
                         eff_status,
-                        old_flags,
+                        eff_flags,
                         parent_id,
                         span_str,
                         _json_dumps(data_obj),
@@ -1756,7 +1775,8 @@ def backfill_archive_to_d26(
                             VALUES %s
                             ON CONFLICT (id) DO UPDATE SET
                                 kind = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.kind ELSE sessions.sessions.kind END,
-                                status = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.status ELSE sessions.sessions.status END,
+                                status = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_STATUS_SQL} ELSE sessions.sessions.status END,
+                                flags = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_FLAGS_SQL} ELSE sessions.sessions.flags END,
                                 parent_id = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id) ELSE sessions.sessions.parent_id END,
                                 span = CASE
                                     WHEN (sessions.sessions.flags & {int(READ_ONLY)}) <> 0 THEN sessions.sessions.span
@@ -1768,8 +1788,8 @@ def backfill_archive_to_d26(
                                         '[]'
                                     )
                                 END,
-                                data = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.data ELSE sessions.sessions.data END,
-                                meta = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.meta ELSE sessions.sessions.meta END,
+                                data = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}) ELSE sessions.sessions.data END,
+                                meta = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_META_SQL} ELSE sessions.sessions.meta END,
                                 updated = now()
                             """,
                             list(session_upserts.values()),

@@ -220,3 +220,73 @@ def test_register_session_copies_does_not_stretch_span_with_greatest_and_clamps_
     assert "FROM ONLY sessions.messages" in src
     assert "min(ts) AS m_lo" in src
     assert "max(ts) AS m_hi" in src
+
+
+def test_retired_session_invariants_in_registry_register_archives_and_manager() -> None:
+    import inspect
+    import pytest
+    from gppu import Flags
+    from gppu.sessions import archives, manager, register, registry
+
+    # 1. Helper & reconstruct_session preserve '[Retired ' title and enforce archived + flag 16 + state='archived'.
+    assert registry.is_retired_session_title("[Retired 261226] Architect")
+    assert registry.is_retired_session_title(" [retired 261225] LD Dev")
+    assert not registry.is_retired_session_title("LD Dev")
+
+    data = {"title": "[Retired 261226] Architect", "state": "active", "live_streaming": True}
+    meta = {"display_name": "[Retired 261226] Architect"}
+    st, fl = registry.enforce_retired_session_fields("active", 0, data, meta)
+    assert st == "archived"
+    assert fl == int(Flags.ARCHIVED)
+    assert data["state"] == "archived"
+    assert data["live_streaming"] is False
+
+    rec = registry.reconstruct_session(
+        "uid-arch",
+        {
+            "kind": "agy",
+            "data": {"title": "[Retired 261225] Architect"},
+            "meta": {"display_name": "[Retired 261225] Architect", "named": "[Retired 261225] Architect"},
+            "span_start": None,
+            "span_end": None,
+        },
+        [{"source": "sd_agents", "harness": "agy", "title": "Architect"}],
+    )
+    assert rec["meta"]["display_name"] == "[Retired 261225] Architect"
+    assert rec["data"]["title"] == "[Retired 261225] Architect"
+
+    # 2. Both register_session_copies_to_d26 and archive backfill use retired conflict preservation SQL.
+    for fn in (register.register_session_copies_to_d26, archives.backfill_archive_to_d26):
+        src = inspect.getsource(fn)
+        assert "enforce_retired_session_fields" in src
+        assert "CONFLICT_FLAGS_SQL" in src
+
+    # 3. manager.set_session_archived refuses unarchiving a '[Retired ' session.
+    class _FakeCur:
+        description = [("id",), ("title",), ("data_title",), ("meta_display_name",), ("status",), ("prev_status",)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def execute(self, _sql, _params=()):
+            pass
+
+        def fetchone(self):
+            return (
+                "20010101-a2af-8333-8000-000000000001",
+                "[Retired 261226] IoT Dev",
+                "[Retired 261226] IoT Dev",
+                "[Retired 261226] IoT Dev",
+                "archived",
+                "active",
+            )
+
+    class _FakeCon:
+        def cursor(self):
+            return _FakeCur()
+
+    with pytest.raises(ValueError, match="retired"):
+        manager.archive_session(_FakeCon(), "20010101-a2af-8333-8000-000000000001", archived=False)

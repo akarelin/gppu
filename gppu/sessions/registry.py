@@ -21,6 +21,89 @@ SESSION_TIME_FUTURE_TOLERANCE = timedelta(days=1)
 NAME_LIMIT = 200
 REPRO_RECORD_TYPE = "session-repro"
 
+_FLAG_DELETED = 4
+_FLAG_HIDDEN = 8
+_FLAG_ARCHIVED = 16
+_FLAG_STATUS_MASK = _FLAG_DELETED | _FLAG_HIDDEN | _FLAG_ARCHIVED
+
+RETIRED_OR_ARCHIVED_CONFLICT_SQL = (
+    "("
+    "lower(left(ltrim(coalesce(sessions.sessions.meta->>'display_name', '')), 9)) = '[retired ' "
+    "OR lower(left(ltrim(coalesce(sessions.sessions.data->>'title', '')), 9)) = '[retired ' "
+    "OR lower(left(ltrim(coalesce(EXCLUDED.meta->>'display_name', '')), 9)) = '[retired ' "
+    "OR lower(left(ltrim(coalesce(EXCLUDED.data->>'title', '')), 9)) = '[retired ' "
+    "OR coalesce(sessions.sessions.status, '') = 'archived' "
+    "OR (coalesce(sessions.sessions.flags, 0) & 16) <> 0 "
+    "OR coalesce(EXCLUDED.status, '') = 'archived' "
+    "OR (coalesce(EXCLUDED.flags, 0) & 16) <> 0 "
+    "OR lower(coalesce(EXCLUDED.data->>'state', '')) = 'archived'"
+    ")"
+)
+CONFLICT_STATUS_SQL = (
+    f"CASE WHEN {RETIRED_OR_ARCHIVED_CONFLICT_SQL} THEN 'archived' ELSE EXCLUDED.status END"
+)
+CONFLICT_FLAGS_SQL = (
+    f"CASE WHEN {RETIRED_OR_ARCHIVED_CONFLICT_SQL} "
+    "THEN ((coalesce(sessions.sessions.flags, 0)::int & ~28) | 16)::smallint "
+    "ELSE sessions.sessions.flags END"
+)
+CONFLICT_DATA_ARCHIVE_SUFFIX_SQL = (
+    f"CASE WHEN {RETIRED_OR_ARCHIVED_CONFLICT_SQL} "
+    "THEN '{\"state\": \"archived\", \"live_streaming\": false}'::jsonb "
+    "ELSE '{}'::jsonb END"
+)
+CONFLICT_META_SQL = (
+    "CASE WHEN lower(left(ltrim(coalesce(sessions.sessions.meta->>'display_name', '')), 9)) = '[retired ' "
+    "AND lower(left(ltrim(coalesce(EXCLUDED.meta->>'display_name', '')), 9)) <> '[retired ' "
+    "THEN EXCLUDED.meta || jsonb_build_object('display_name', sessions.sessions.meta->>'display_name') "
+    "ELSE EXCLUDED.meta END"
+)
+
+
+def is_retired_session_title(*titles: Any) -> bool:
+    """Return True if any candidate session title starts with `'[Retired '` (case-insensitive)."""
+    for raw in titles:
+        if raw and str(raw).lstrip().lower().startswith("[retired "):
+            return True
+    return False
+
+
+def enforce_retired_session_fields(
+    status: str | None,
+    flags: int | None,
+    data: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    extra_titles: tuple[Any, ...] = (),
+    old_status: str | None = None,
+    old_flags: int | None = None,
+) -> tuple[str, int]:
+    """Force `status='archived'`, `flags |= 16`, and `data.state='archived'` for any retired/archived session."""
+    eff_status = str(status or "active").strip().lower() or "active"
+    eff_flags = int(flags or 0)
+    if eff_status in ("deleted", "rejected") or (eff_flags & _FLAG_DELETED) != 0:
+        return eff_status, eff_flags
+    old_st = str(old_status or "").strip().lower()
+    old_fl = int(old_flags or 0)
+    retired_title = is_retired_session_title(
+        meta.get("display_name"),
+        data.get("title"),
+        *extra_titles,
+    )
+    already_archived = (
+        eff_status == "archived"
+        or (eff_flags & _FLAG_ARCHIVED) != 0
+        or old_st == "archived"
+        or (old_fl & _FLAG_ARCHIVED) != 0
+        or str(data.get("state") or "").strip().lower() == "archived"
+    )
+    if retired_title or already_archived:
+        eff_status = "archived"
+        eff_flags = (eff_flags & ~_FLAG_STATUS_MASK) | _FLAG_ARCHIVED
+        data["state"] = "archived"
+        data["live_streaming"] = False
+    return eff_status, eff_flags
+
 _AGENT_COMPOSITE_RE = re.compile(
     r"^(?P<parent>[0-9a-fA-F-]{36})(?:#agent-|__subagent-)(?P<agent>.+)$"
 )
@@ -1025,7 +1108,7 @@ def reconstruct_session(
     else:
         resolved_copy_status = "metadata_only"
 
-    # Preserve human-edited display_name if set outside automated derivation.
+    # Preserve human-edited display_name (and any existing `[Retired ` title) outside automated derivation.
     had_name = old_meta.get("display_name")
     old_named = old_meta.get("named")
     is_human_name = bool(
@@ -1034,7 +1117,12 @@ def reconstruct_session(
         and had_name not in (uid, old_named, old_data.get("topic"), first_line(old_data.get("title")))
     )
     derived_name = first_line(title) or first_line(topic) or uid
-    display_name = str(had_name) if is_human_name else derived_name
+    if is_retired_session_title(had_name) and not is_retired_session_title(derived_name):
+        display_name = str(had_name)
+    else:
+        display_name = str(had_name) if is_human_name else derived_name
+    if is_retired_session_title(old_data.get("title")) and not is_retired_session_title(title):
+        title = str(old_data["title"])
 
     sorted_roots = sorted(source_roots)
     data: dict[str, Any] = {

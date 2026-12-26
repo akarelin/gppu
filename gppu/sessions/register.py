@@ -61,8 +61,14 @@ from .archives import (
     staged_archive_members,
 )
 from .registry import (
+    CONFLICT_DATA_ARCHIVE_SUFFIX_SQL,
+    CONFLICT_FLAGS_SQL,
+    CONFLICT_META_SQL,
+    RETIRED_OR_ARCHIVED_CONFLICT_SQL,
     cwd_from_path,
+    enforce_retired_session_fields,
     first_line,
+    is_retired_session_title,
     normalize_harness,
     normalize_session_uid,
     parse_session_file,
@@ -1863,6 +1869,10 @@ def register_session_copies_to_d26(
                         continue
 
                     meta_obj = dict(rec["meta"])
+                    if is_retired_session_title(old_meta.get("display_name")) and not is_retired_session_title(meta_obj.get("display_name")):
+                        meta_obj["display_name"] = old_meta["display_name"]
+                    if is_retired_session_title(old_data.get("title")) and not is_retired_session_title(data_obj.get("title")):
+                        data_obj["title"] = old_data["title"]
                     meta_obj["files"] = files_map
                     meta_obj["copies"] = len(files_map)
                     meta_obj["managed_by"] = old_meta.get("managed_by") or managed_by
@@ -1878,6 +1888,15 @@ def register_session_copies_to_d26(
                         parent_id = None
                     span_str = _to_span_str(rec["span_start"], rec["span_end"])
                     eff_status = old_status if old_status in Status else str(Status.ACTIVE)
+                    eff_status, eff_flags = enforce_retired_session_fields(
+                        eff_status,
+                        old_flags,
+                        data_obj,
+                        meta_obj,
+                        extra_titles=(old_meta.get("display_name"), old_data.get("title")),
+                        old_status=old_status,
+                        old_flags=old_flags,
+                    )
 
                     if is_new:
                         sessions_inserted += 1
@@ -1890,7 +1909,7 @@ def register_session_copies_to_d26(
                         "session",
                         eff_harness,
                         eff_status,
-                        old_flags,
+                        eff_flags,
                         parent_id,
                         span_str,
                         _json_dumps(data_obj),
@@ -1908,10 +1927,12 @@ def register_session_copies_to_d26(
                             VALUES %s
                             ON CONFLICT (id) DO UPDATE SET
                                 kind = coalesce(sessions.sessions.kind, EXCLUDED.kind),
+                                status = CASE WHEN {RETIRED_OR_ARCHIVED_CONFLICT_SQL} THEN 'archived' ELSE sessions.sessions.status END,
+                                flags = {CONFLICT_FLAGS_SQL},
                                 parent_id = coalesce(sessions.sessions.parent_id, EXCLUDED.parent_id),
                                 span = coalesce(sessions.sessions.span, EXCLUDED.span),
-                                data = EXCLUDED.data,
-                                meta = EXCLUDED.meta,
+                                data = (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}),
+                                meta = {CONFLICT_META_SQL},
                                 updated = now()
                             WHERE (sessions.sessions.flags & {int(READ_ONLY)}) = 0
                               AND sessions.sessions.status <> 'rejected'
