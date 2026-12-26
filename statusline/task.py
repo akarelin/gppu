@@ -1066,6 +1066,440 @@ def cmd_roadmap(args: argparse.Namespace) -> None:
             print()
         return
     print(res.get("context_markdown") or json.dumps(res, indent=2))
+
+
+_PRIORITY_RANK: dict[str, int] = {"urgent": 0, "critical": 0, "high": 1, "medium": 2, "normal": 2, "low": 3}
+_STATE_RANK: dict[str, int] = {"in_progress": 0, "active": 1, "blocked": 2, "planned": 3, "suspended": 4, "paused": 4}
+
+
+def _short_ts(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return "-"
+    s = s.replace("T", " ")
+    return s[:16] if len(s) >= 16 else s
+
+
+def _clip(text: Any, limit: int, *, full: bool = False) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if full or len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _work_code_of(item: dict[str, Any]) -> str:
+    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+    return str(item.get("code") or item.get("work_code") or data.get("code") or "").strip().upper()
+
+
+def cmd_get(args: argparse.Namespace) -> None:
+    """Instant task lookup by readable code (e.g. LD-609, FIN-234) or UUID (`GET /pm/work/{ref}`)."""
+    work_ref = normalize_work_ref(args.work_id)
+    res = api_call(args.api, "GET", f"/pm/work/{quote(work_ref)}")
+    if args.json:
+        return out(res)
+    w = res.get("work") if isinstance(res, dict) and isinstance(res.get("work"), dict) else {}
+    if not w:
+        raise LdError(f"Work item not found: {work_ref}")
+    data = w.get("data") if isinstance(w.get("data"), dict) else {}
+    code = _work_code_of(w)
+    title = str(w.get("display_name") or w.get("title") or w.get("id") or work_ref)
+    header = f"{code}  {title}  ({w.get('id')})" if code else f"{w.get('id')}  {title}"
+    print(header)
+    if path := str(w.get("path") or "").strip():
+        print(f"Path:        {path}")
+    state = str(w.get("work_state") or data.get("state") or w.get("status") or "-").strip()
+    status = str(w.get("status") or "-").strip()
+    wtype = str(w.get("type") or "task").strip()
+    wkind = str(w.get("kind") or "-").strip()
+    prio = str(w.get("priority") or data.get("priority") or "").strip()
+    state_line = f"State:       {state} ({status})  type={wtype}/{wkind}"
+    if prio:
+        state_line += f"  priority={prio}"
+    print(state_line)
+    assignee = str(w.get("assignee") or data.get("assignee") or "unassigned").strip()
+    atype = str(w.get("assignee_type") or data.get("assignee_type") or "").strip()
+    aharness = str(w.get("assignee_harness") or data.get("assignee_harness") or "").strip()
+    if atype and assignee.lower() != "unassigned":
+        suffix = f"{atype}/{aharness}" if aharness else atype
+        print(f"Assignee:    {assignee} ({suffix})")
+    else:
+        print(f"Assignee:    {assignee}")
+    if waiting := str(w.get("waiting_on") or data.get("waiting_on") or "").strip():
+        print(f"Waiting on:  {waiting}")
+    if blocker := str(w.get("blocker_reason") or data.get("blocker_reason") or "").strip():
+        print(f"Blocker:     {blocker}")
+    outcome = str(w.get("outcome") or data.get("outcome") or "").strip()
+    outcome_summary = str(w.get("outcome_summary") or data.get("outcome_summary") or "").strip()
+    if outcome or outcome_summary:
+        parts = [p for p in (outcome, outcome_summary) if p]
+        print(f"Outcome:     {' — '.join(parts)}")
+    full = bool(getattr(args, "full", False))
+    if descr := str(data.get("description") or "").strip():
+        print(f"Description: {_clip(descr, 320, full=full)}")
+
+    entities = [
+        e for e in (res.get("entities") or [])
+        if isinstance(e, dict) and str(e.get("type") or "").lower() != "agent"
+    ]
+    if entities:
+        print(f"\nLinked Entities ({len(entities)}):")
+        shown = entities if full else entities[:12]
+        for e in shown:
+            ekind = f"/{e['kind']}" if e.get("kind") else ""
+            sub = f"  [{e['subtitle']}]" if e.get("subtitle") else ""
+            print(f"  - [{e.get('type') or 'entity'}{ekind}] {e.get('title') or e.get('id')}{sub}  ({e.get('link_type') or 'references'})")
+        if not full and len(entities) > len(shown):
+            print(f"  … +{len(entities) - len(shown)} more (pass --full)")
+
+    sessions = [s for s in (res.get("sessions") or []) if isinstance(s, dict)]
+    if sessions:
+        print(f"\nLinked Sessions ({len(sessions)}):")
+        shown_s = sessions if full else sessions[:5]
+        for s in shown_s:
+            label = str(s.get("display_name") or s.get("uid") or s.get("session_id") or "-")
+            host = str(s.get("host") or "-")
+            msgs = int(s.get("stored_messages") or 0)
+            cfiles = int(s.get("changed_files_count") or 0)
+            print(f"  - {label}  host={host}  msgs={msgs}  changed_files={cfiles}  [{s.get('link_status') or 'active'}]")
+        if not full and len(sessions) > len(shown_s):
+            print(f"  … +{len(sessions) - len(shown_s)} more (pass --full)")
+
+    files = [f for f in (res.get("files") or []) if isinstance(f, dict)]
+    if files:
+        changed = [f for f in files if f.get("changed") or f.get("action") == "changed"]
+        pick = changed or files
+        shown_f = pick if full else pick[:6]
+        print(f"\nLinked Files ({len(files)} total, {len(changed)} changed):")
+        for f in shown_f:
+            print(f"  - {f.get('rel_path') or f.get('file_uri') or f.get('title') or f.get('id')}")
+        if not full and len(pick) > len(shown_f):
+            print(f"  … +{len(pick) - len(shown_f)} more (pass --full)")
+
+
+def _agent_active_queue(api: str, slug: str, limit: int) -> list[dict[str, Any]]:
+    """Fetch open active tasks assigned to `slug`, ordered by priority, state, and recency."""
+    params = urlencode({"assignee": slug, "status": "active", "limit": max(50, limit * 3)})
+    items = api_call(api, "GET", f"/pm/work?{params}").get("items") or []
+    open_tasks = [
+        it for it in items
+        if isinstance(it, dict)
+        and str(it.get("type") or "task").lower() not in ("epic", "project")
+        and str(it.get("work_state") or "active").lower() not in CLOSED_STATES
+    ]
+
+    def _sort_key(it: dict[str, Any]) -> tuple[int, int, str]:
+        data = it.get("data") if isinstance(it.get("data"), dict) else {}
+        prio = str(it.get("priority") or data.get("priority") or "").strip().lower()
+        st = str(it.get("work_state") or data.get("state") or "active").strip().lower()
+        upd = str(it.get("updated") or it.get("work_updated") or "")
+        return (_PRIORITY_RANK.get(prio, 9), _STATE_RANK.get(st, 9), "" if not upd else upd)
+
+    # Sort priority asc, state asc, updated desc
+    open_tasks.sort(key=lambda it: str(it.get("updated") or it.get("work_updated") or ""), reverse=True)
+    open_tasks.sort(key=lambda it: _sort_key(it)[:2])
+    return open_tasks[:limit]
+
+
+def _print_next_roadmap(rm: dict[str, Any], limit: int) -> None:
+    agent = str(rm.get("agent") or "pm")
+    title = str(rm.get("title") or f"{agent} Priority Roadmap")
+    conf = str(rm.get("confirmed_at") or "").strip()
+    print(f"Next Priorities ({agent}) — {title}" + (f" [confirmed {conf}]" if conf else ""))
+    if ns := str(rm.get("north_star") or "").strip():
+        print(f"North Star: {ns}")
+    tiers = [t for t in (rm.get("tiers") or []) if isinstance(t, dict)]
+    if tiers:
+        print("\nPersisted Priority Tiers:")
+        for t in tiers[:limit]:
+            t_lbl = str(t.get("tier") or f"P{t.get('rank') or '?'}")
+            t_st = str(t.get("status") or "active")
+            refs = [
+                work_display_id(w) if isinstance(w, dict) else str(w)
+                for w in (t.get("work_items") or t.get("work_codes") or t.get("unresolved_refs") or [])
+            ]
+            ref_str = f"  ({', '.join(refs[:6])})" if refs else ""
+            print(f"  {t_lbl} [{t_st}] {t.get('label') or '-'}{ref_str}")
+    queue = [q for q in (rm.get("active_dev_queue") or []) if isinstance(q, dict)]
+    if queue:
+        print(f"\nActive Queue (top {min(len(queue), limit)} of {len(queue)}):")
+        for q in queue[:limit]:
+            code = work_display_id(q)
+            st = str(q.get("work_state") or q.get("status") or "active")
+            prio = str(q.get("priority") or "").upper()
+            tag = f"{st} {prio}".strip()
+            who = str(q.get("assignee") or "unassigned")
+            wait = f" [waiting_on={q['waiting_on']}]" if q.get("waiting_on") else ""
+            print(f"  - [{tag}] {code}: {q.get('title') or q.get('display_name') or code} @{who}{wait}")
+    elif not tiers:
+        print("  (No persisted priority tiers or active dev queue items.)")
+
+
+def cmd_next(args: argparse.Namespace) -> None:
+    """Fast 'what's next' priority shortcut reading `/pm/roadmap` (or active assigned queue for non-PM agents)."""
+    agent = (args.agent or "").strip()
+    if not agent:
+        if cur_uid := detect_session():
+            try:
+                found = find_agent(agents(args.api), cur_uid)
+                if found and found.get("slug"):
+                    agent = str(found["slug"]).strip()
+            except Exception:
+                agent = ""
+    limit = max(1, int(args.limit or 15))
+    if agent:
+        rm = api_call(args.api, "GET", f"/pm/roadmap?agent={quote(agent)}")
+        has_tiers = bool(rm.get("has_persisted_roadmap") and rm.get("tiers"))
+        has_dev_q = bool(rm.get("active_dev_queue"))
+        if has_tiers or has_dev_q:
+            if args.json:
+                return out(rm)
+            _print_next_roadmap(rm, limit)
+            return
+        queue = _agent_active_queue(args.api, agent, limit)
+        if args.json:
+            return out({"agent": agent, "source": "assignee_queue", "roadmap": rm, "queue": queue})
+        print(f"Next Active Tasks (@{agent}, top {len(queue)}):")
+        if not queue:
+            print("  (No open active tasks assigned.)")
+            return
+        for it in queue:
+            data = it.get("data") if isinstance(it.get("data"), dict) else {}
+            code = work_display_id(it)
+            st = str(it.get("work_state") or data.get("state") or "active")
+            prio = str(it.get("priority") or data.get("priority") or "").upper()
+            tag = f"{st} {prio}".strip()
+            wait = f" [waiting_on={it['waiting_on']}]" if it.get("waiting_on") else ""
+            print(f"  - [{tag}] {code}: {it.get('display_name') or it.get('title') or code}{wait}")
+        return
+
+    res = api_call(args.api, "GET", "/pm/roadmap")
+    if args.json:
+        return out(res)
+    roadmaps = res.get("roadmaps") if isinstance(res, dict) and "roadmaps" in res else [res]
+    for idx, rm in enumerate(roadmaps):
+        if not isinstance(rm, dict):
+            continue
+        if idx:
+            print()
+        _print_next_roadmap(rm, limit)
+
+
+def _detect_session_from_cwd(api: str) -> str | None:
+    """Resolve current session from local `task_state.json` CWD match or recent d26 session on this host+CWD."""
+    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+    sessions = load_json(_state_file()).get("sessions") or {}
+    best_uid: str | None = None
+    best_ts = ""
+    for uid, entry in sessions.items():
+        if not isinstance(entry, dict):
+            continue
+        ecwd = str(entry.get("cwd") or "").strip()
+        if not ecwd:
+            continue
+        if os.path.normcase(os.path.abspath(ecwd)) == cwd_norm:
+            ts = str(entry.get("updated_at") or "")
+            if ts >= best_ts:
+                best_ts = ts
+                best_uid = str(entry.get("session_id") or uid)
+    if best_uid:
+        return best_uid
+    host = platform.node().split(".")[0].lower()
+    params = urlencode({"host": host, "cwd": os.getcwd(), "sort": "recent_desc", "limit": 5})
+    items = api_call(api, "GET", f"/sessions?{params}").get("items") or []
+    for it in items:
+        if isinstance(it, dict) and it.get("id"):
+            return str(it["id"])
+    return None
+
+
+def cmd_messages(args: argparse.Namespace) -> None:
+    """Fetch recent messages of the current (or specified) session via `/sessions/{id}/messages`."""
+    ref = (args.session or "").strip() or detect_session() or _detect_session_from_cwd(args.api)
+    if not ref:
+        raise LdError("Could not detect current session from env or CWD; pass --session <uid_or_id>")
+    detail = resolve_session(args.api, ref)
+    if not detail:
+        raise LdError(f"Session not found in d26: {ref}")
+    sess = session_of(detail)
+    sid = str(sess["id"])
+    limit = max(1, min(500, int(args.limit or 20)))
+
+    def _fetch(offset_val: int) -> dict[str, Any]:
+        qp: dict[str, Any] = {"limit": limit, "offset": max(0, offset_val)}
+        if args.kind:
+            qp["kind"] = args.kind.strip()
+        if args.q:
+            qp["q"] = args.q.strip()
+        return api_call(args.api, "GET", f"/sessions/{quote(sid)}/messages?{urlencode(qp)}")
+
+    if args.offset is not None or args.from_start:
+        eff_offset = max(0, int(args.offset or 0))
+        res = _fetch(eff_offset)
+    else:
+        first = _fetch(0)
+        total = int(first.get("total") or 0)
+        if total > limit:
+            eff_offset = max(0, total - limit)
+            res = _fetch(eff_offset)
+        else:
+            eff_offset = 0
+            res = first
+
+    items = [m for m in (res.get("items") or []) if isinstance(m, dict)]
+    total = int(res.get("total") or len(items))
+    if args.json:
+        return out({
+            "session": sess,
+            "total": total,
+            "offset": eff_offset,
+            "limit": limit,
+            "kind_counts": res.get("kind_counts") or {},
+            "items": items,
+        })
+    meta = sess.get("meta") if isinstance(sess.get("meta"), dict) else {}
+    uid = sess.get("uid") or meta.get("uid") or sid
+    harness = sess.get("harness") or meta.get("harness") or "-"
+    print(f"Session: {sid} ({harness}:{uid}) — showing {len(items)} of {total} messages (offset {eff_offset})")
+    if not items:
+        print("  (No stored messages.)")
+        return
+    full = bool(getattr(args, "full", False))
+    for msg in items:
+        mdata = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+        role = str(mdata.get("role") or msg.get("kind") or "message").strip()
+        ts = _short_ts(msg.get("ts") or msg.get("created"))
+        content = mdata.get("content") or msg.get("title") or ""
+        mid = str(msg.get("id") or "")[:8]
+        print(f"  [{ts}] {role:10s} ({mid}): {_clip(content, 240, full=full)}")
+
+
+def cmd_entity(args: argparse.Namespace) -> None:
+    """Look up a canonical Named Entity (by query or UUID) and show its linked tasks, bugs, and pages."""
+    query = str(args.query or "").strip()
+    if not query:
+        raise LdError("Pass a Named Entity query (e.g. fs.locations, Locations, Finance) or UUID")
+    limit = max(1, min(100, int(args.limit or 10)))
+    matches: list[dict[str, Any]] = []
+    if UUID_RE.match(query):
+        detail = api_call(args.api, "GET", f"/named-entities/{quote(query.lower())}")
+        ent = detail.get("entity") if isinstance(detail, dict) and isinstance(detail.get("entity"), dict) else {}
+        if ent:
+            matches = [ent]
+    else:
+        qp: dict[str, Any] = {"q": query, "limit": limit, "entity_type": (args.types or "all").strip()}
+        search_res = api_call(args.api, "GET", f"/named-entities?{urlencode(qp)}")
+        matches = [m for m in (search_res.get("items") or []) if isinstance(m, dict)]
+        if not matches:
+            if args.json:
+                return out({"query": query, "matches": [], "entity": None, "work_items": [], "relations": []})
+            print(f"No Named Entities found matching: {query}")
+            return
+        ql = query.lower()
+        def _is_exact_active(m: dict[str, Any]) -> bool:
+            if str(m.get("status") or "").lower() != "active":
+                return False
+            cands = [
+                m.get("title"),
+                m.get("table_name"),
+                m.get("route"),
+                m.get("permalink"),
+                *(m.get("aliases") or ()),
+            ]
+            return any(str(c or "").strip().lower() == ql for c in cands)
+
+        if str(matches[0].get("status") or "").lower() != "active":
+            exact_active_idx = next((i for i, m in enumerate(matches) if _is_exact_active(m)), None)
+            if exact_active_idx is not None:
+                matches = [matches[exact_active_idx], *matches[:exact_active_idx], *matches[exact_active_idx + 1:]]
+        top_id = str(matches[0]["id"])
+        detail = api_call(args.api, "GET", f"/named-entities/{quote(top_id)}")
+
+    ent = detail.get("entity") if isinstance(detail, dict) and isinstance(detail.get("entity"), dict) else (matches[0] if matches else {})
+    work_items = [w for w in (detail.get("work_items") or []) if isinstance(w, dict)]
+    work_items.sort(
+        key=lambda w: (
+            1 if str(w.get("work_state") or w.get("status") or "").strip().lower() in CLOSED_STATES else 0,
+            _STATE_RANK.get(str(w.get("work_state") or "").strip().lower(), 5),
+        )
+    )
+    relations = [r for r in (detail.get("relations") or []) if isinstance(r, dict)]
+    specs = [s for s in (detail.get("specifications") or []) if isinstance(s, dict)]
+    if args.json:
+        return out({
+            "query": query,
+            "matches": matches,
+            "entity": ent,
+            "work_items": work_items,
+            "work_groups": detail.get("work_groups") or {},
+            "relations": relations,
+            "associated_groups": detail.get("associated_groups") or [],
+            "specifications": specs,
+        })
+
+    ekind = f"/{ent['kind']}" if ent.get("kind") else ""
+    print(f"{ent.get('title') or ent.get('id')}  [{ent.get('type') or 'entity'}{ekind} | {ent.get('status') or 'active'}]  id={ent.get('id')}")
+    if ent.get("table_name"):
+        print(f"Table:       {ent['table_name']}")
+    if perm := (ent.get("permalink") or ent.get("route")):
+        print(f"Route:       {perm}")
+    if ent.get("slug"):
+        print(f"Slug:        {ent['slug']}")
+    if ent.get("aliases"):
+        print(f"Aliases:     {', '.join(str(a) for a in ent['aliases'])}")
+    if ent.get("named_entity_category"):
+        print(f"Category:    {ent['named_entity_category']}")
+    full = bool(getattr(args, "full", False))
+    if ent.get("description"):
+        print(f"Description: {_clip(ent['description'], 280, full=full)}")
+
+    print(f"\nLinked Tasks & Bugs ({len(work_items)}):")
+    if not work_items:
+        print("  (None)")
+    else:
+        shown_w = work_items if full else work_items[:15]
+        for w in shown_w:
+            code = work_display_id(w)
+            st = str(w.get("work_state") or w.get("status") or "-")
+            wk = str(w.get("kind") or w.get("type") or "-")
+            who = f" @{w['assignee']}" if w.get("assignee") else ""
+            print(f"  - [{st} | {wk}] {code}: {w.get('title') or code}{who}")
+        if not full and len(work_items) > len(shown_w):
+            print(f"  … +{len(work_items) - len(shown_w)} more (pass --full)")
+
+    # Show linked pages, tables, features, products, modules, software cleanly
+    seen_rel: set[str] = set()
+    linked_pages: list[dict[str, Any]] = []
+    for r in relations:
+        rid = str(r.get("record_id") or "")
+        if not rid or rid in seen_rel:
+            continue
+        seen_rel.add(rid)
+        if str(r.get("record_type") or "") in ("component", "feature", "product", "module", "software", "process"):
+            linked_pages.append(r)
+    if linked_pages:
+        print(f"\nLinked Pages, Tables & Components ({len(linked_pages)}):")
+        shown_p = linked_pages if full else linked_pages[:15]
+        for r in shown_p:
+            rk = f"/{r['record_kind']}" if r.get("record_kind") else ""
+            extra = r.get("ui_route") or r.get("table_name") or ""
+            extra_str = f"  [{extra}]" if extra else ""
+            print(f"  - ({r.get('link_type')}) [{r.get('record_type')}{rk}] {r.get('title')}{extra_str}")
+        if not full and len(linked_pages) > len(shown_p):
+            print(f"  … +{len(linked_pages) - len(shown_p)} more (pass --full)")
+
+    if specs:
+        print(f"\nSpecifications ({len(specs)}):")
+        for sp in specs[:5]:
+            print(f"  - {sp.get('title') or sp.get('path') or sp.get('id')}")
+
+    if len(matches) > 1:
+        print(f"\nOther Matches ({len(matches) - 1}):")
+        for m in matches[1:limit]:
+            mk = f"/{m['kind']}" if m.get("kind") else ""
+            extra = m.get("table_name") or m.get("route") or m.get("permalink") or ""
+            extra_str = f"  [{extra}]" if extra else ""
+            print(f"  - [{m.get('type')}{mk} | {m.get('status')}] {m.get('title')}{extra_str}  ({m.get('id')})")
 # endregion
 
 
@@ -1226,7 +1660,39 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--other", action="store_true", help="Mark tier as 'Other' (agent-owned remediation)")
     s.add_argument("--notes", help="Optional notes for --set-tier")
     s.add_argument("--who", help="Caller identity updating the roadmap")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON")
     s.set_defaults(func=cmd_roadmap)
+
+    s = sub.add_parser("get", aliases=["show"], help="Instant task lookup by code (e.g. LD-609, FIN-234) or UUID")
+    s.add_argument("work_id", help="Readable task code (e.g. LD-609, FIN-234, AGENT-624) or UUID")
+    s.add_argument("--full", action="store_true", help="Show full description and all linked records")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON")
+    s.set_defaults(func=cmd_get)
+
+    s = sub.add_parser("next", help="Show top priority roadmap / active queue for a PM or dev agent")
+    s.add_argument("--agent", help="Agent slug (e.g. ld-pm, ld-dev, infra-pm); auto-detected if omitted")
+    s.add_argument("--limit", type=int, default=15, help="Maximum items to display (default: 15)")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON")
+    s.set_defaults(func=cmd_next)
+
+    s = sub.add_parser("messages", help="Fetch recent messages of the current (or specified) session")
+    s.add_argument("--session", help="Session UUID (2001...) or harness conversation UID (auto-detected if omitted)")
+    s.add_argument("--limit", type=int, default=20, help="Number of messages to return (default: 20)")
+    s.add_argument("--offset", type=int, help="Explicit message offset from start")
+    s.add_argument("--from-start", action="store_true", help="Read from the beginning instead of the most recent messages")
+    s.add_argument("--kind", help="Comma-separated message kinds filter (e.g. user,assistant)")
+    s.add_argument("--q", help="Substring search query within session messages")
+    s.add_argument("--full", action="store_true", help="Print full message content without truncation")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON")
+    s.set_defaults(func=cmd_messages)
+
+    s = sub.add_parser("entity", help="Look up a canonical Named Entity and its linked tasks, bugs, and pages")
+    s.add_argument("query", help="Named Entity name, table (e.g. fs.locations), route (#fs-locations), or UUID")
+    s.add_argument("--types", help="Optional comma-separated entity type filter (default: all)")
+    s.add_argument("--limit", type=int, default=10, help="Maximum search matches to consider (default: 10)")
+    s.add_argument("--full", action="store_true", help="Print full description and all linked records")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON")
+    s.set_defaults(func=cmd_entity)
     return p
 
 
