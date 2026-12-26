@@ -561,9 +561,25 @@ def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, A
     return body
 
 
+def _fetch_active_projects_and_epics(api: str) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for work_type in ("epic", "project"):
+        for item in api_call(api, "GET", f"/pm/work?status=active&type={work_type}&limit=500").get("items") or []:
+            if item.get("type") not in ("epic", "project"):
+                continue
+            key = str(item.get("id") or item.get("code") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            rows.append(item)
+    return rows
+
+
 def cmd_overview(args: argparse.Namespace) -> None:
+    projects = _fetch_active_projects_and_epics(args.api)
     items = api_call(args.api, "GET", "/pm/work?status=active&limit=200").get("items") or []
-    projects = [x for x in items if x.get("type") in ("epic", "project")]
     open_tasks = [x for x in items if x.get("type") not in ("epic", "project")
                   and str(x.get("work_state") or "active").lower() not in ("completed", "abandoned", "superseded")]
     if args.json:
@@ -577,7 +593,7 @@ def cmd_overview(args: argparse.Namespace) -> None:
 
 
 def cmd_projects(args: argparse.Namespace) -> None:
-    rows = [x for x in api_call(args.api, "GET", "/pm/work?status=active&limit=300").get("items") or [] if x.get("type") in ("epic", "project")]
+    rows = _fetch_active_projects_and_epics(args.api)
     rows.sort(key=lambda r: str(r.get("path") or r.get("display_name") or "").lower())
     if args.json:
         return out(rows)

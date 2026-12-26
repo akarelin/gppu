@@ -405,6 +405,9 @@ def test_projects_subcommand_and_containers_alias(capsys, ld):
     assert "e1\tepic\tInfrastructure" in out1
     assert "p1\tproject\tInfrastructure > Hosts" in out1
     assert "t1" not in out1
+    called_paths = [p for m, p, _ in ld.calls if m == "GET"]
+    assert any("type=epic" in p for p in called_paths)
+    assert any("type=project" in p for p in called_paths)
 
 
 def test_sequential_work_codes_accepted_and_displayed_prominently(tmp_path, capsys, monkeypatch, ld):
