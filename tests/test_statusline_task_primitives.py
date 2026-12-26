@@ -272,3 +272,32 @@ def test_task_roadmap_command_remains_intact(capsys, ld) -> None:
     code, out, err = _run(capsys, "--api", ld.url, "roadmap", "--agent", "ld-pm")
     assert (code, err) == (0, "")
     assert "Persisted PM Priority Roadmap (`ld-pm`)" in out
+
+
+def test_task_roadmap_set_tier_and_next_omit_null_or_literal_none_north_star(capsys, ld) -> None:
+    ld.routes[("GET", "/pm/roadmap")] = {
+        "agent": "ld-pm",
+        "title": "LD PM Priority Roadmap",
+        "confirmed_at": "2026-12-26",
+        "north_star": None,
+        "has_persisted_roadmap": True,
+        "tiers": [{"rank": 1, "tier": "P1", "label": "Foundation", "status": "active", "work_ids": [], "unresolved_refs": []}],
+        "active_dev_queue": [],
+    }
+    ld.routes[("PUT", "/pm/roadmap")] = {
+        "agent": "ld-pm",
+        "north_star": None,
+        "context_markdown": "Persisted PM Priority Roadmap (`ld-pm`):\n- P1: Foundation",
+    }
+    code, out, err = _run(capsys, "--api", ld.url, "roadmap", "--agent", "ld-pm", "--set-tier", "2", "--label", "Money")
+    assert (code, err) == (0, "")
+    put_calls = [(m, p, b) for m, p, b in ld.calls if m == "PUT"]
+    assert len(put_calls) == 1
+    assert "north_star" not in put_calls[0][2]
+
+    # `task next` must omit North Star line when null OR legacy literal "None"
+    for ns_val in (None, "", "None", "null"):
+        ld.routes[("GET", "/pm/roadmap")]["north_star"] = ns_val
+        code2, out2, err2 = _run(capsys, "--api", ld.url, "next", "--agent", "ld-pm")
+        assert (code2, err2) == (0, "")
+        assert "North Star:" not in out2

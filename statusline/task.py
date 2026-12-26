@@ -1039,15 +1039,17 @@ def cmd_roadmap(args: argparse.Namespace) -> None:
                 })
         if not replaced:
             tiers.append(new_tier)
-        payload = {
+        payload: dict[str, Any] = {
             "title": cur.get("title"),
             "confirmed_at": cur.get("confirmed_at"),
-            "north_star": cur.get("north_star"),
             "global_goals": cur.get("global_goals") or [],
             "dev_workers": cur.get("dev_workers") or [],
             "updated_by": args.who or agent,
             "tiers": tiers,
         }
+        cur_ns = cur.get("north_star")
+        if cur_ns is not None and str(cur_ns).strip() and str(cur_ns).strip().lower() not in ("none", "null"):
+            payload["north_star"] = str(cur_ns).strip()
         res = api_call(args.api, "PUT", f"/pm/roadmap?agent={quote(agent)}", payload)
         if args.json:
             out(res)
@@ -1206,8 +1208,11 @@ def _print_next_roadmap(rm: dict[str, Any], limit: int) -> None:
     title = str(rm.get("title") or f"{agent} Priority Roadmap")
     conf = str(rm.get("confirmed_at") or "").strip()
     print(f"Next Priorities ({agent}) — {title}" + (f" [confirmed {conf}]" if conf else ""))
-    if ns := str(rm.get("north_star") or "").strip():
-        print(f"North Star: {ns}")
+    raw_ns = rm.get("north_star")
+    if raw_ns is not None:
+        ns = str(raw_ns).strip()
+        if ns and ns.lower() not in ("none", "null"):
+            print(f"North Star: {ns}")
     tiers = [t for t in (rm.get("tiers") or []) if isinstance(t, dict)]
     if tiers:
         print("\nPersisted Priority Tiers:")
