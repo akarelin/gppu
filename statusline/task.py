@@ -26,7 +26,7 @@ from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base
 TIMEOUT = 30.0
 AGENTS_TTL = 300.0
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
-WORK_CODE_RE = re.compile(r"^[A-Za-z]{4}-[1-9][0-9]*$")
+WORK_CODE_RE = re.compile(r"^[A-Za-z]{2,5}-[1-9][0-9]*$")
 SESSION_PREFIX_RE = re.compile(
     r"^(agy|antigravity|cc|claude|claude-code|cx|codex|hermes|openclaw):(\S{8,})$",
     re.I,
@@ -70,7 +70,7 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def normalize_work_ref(ref: str | None) -> str:
-    """Normalize a work reference: uppercase sequential codes (`agnt-101` -> `AGNT-101`), trim UUIDs cleanly."""
+    """Normalize a work reference: uppercase sequential codes (`agent-101` -> `AGENT-101`, `ld-17` -> `LD-17`, `cv-12` -> `CV-12`), trim UUIDs cleanly."""
     raw = str(ref or "").strip()
     if WORK_CODE_RE.fullmatch(raw):
         return raw.upper()
@@ -78,7 +78,7 @@ def normalize_work_ref(ref: str | None) -> str:
 
 
 def work_display_id(item: dict[str, Any], *, id_key: str = "id") -> str:
-    """Prefer the human-readable sequential code (`AGNT-101`) when present, else the raw work ID."""
+    """Prefer the human-readable sequential code (`AGENT-101`, `LD-17`, `CV-12`) when present, else the raw work ID."""
     code = str(item.get("code") or item.get("work_code") or "").strip().upper()
     if code:
         return code
