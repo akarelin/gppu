@@ -40,6 +40,8 @@ FS_ROLLUP_SOFT_TTL_S: float = 300.0
 FS_ROLLUP_HARD_TTL_S: float = 1800.0
 FS_ROLLUP_RETRY_S: float = 180.0
 FS_ROLLUP_CACHE_TABLE_KEY: str = "fs_indexer:rollup"
+FS_INDEXER_ROLLUP_MV: str = "cache.mv_fs_indexer_rollup"
+_FS_INDEXER_MV_ADVISORY_LOCK_KEY: int = 847291043
 _FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
     ("enable_sort", "off"),
     ("jit", "off"),
@@ -47,10 +49,19 @@ _FS_ROLLUP_PG_SETTINGS: tuple[tuple[str, str], ...] = (
     ("max_parallel_workers_per_gather", "4"),
     ("statement_timeout", "300000"),
 )
+_FS_MV_REFRESH_PG_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("enable_sort", "off"),
+    ("jit", "off"),
+    ("work_mem", "512MB"),
+    ("max_parallel_workers_per_gather", "4"),
+    ("statement_timeout", "300000"),
+    ("lock_timeout", "30000"),
+)
 _UNSET = object()
 _FS_ROLLUP_LOCK = threading.Lock()
 _FS_ROLLUP_CACHE: dict[str, dict[str, Any]] = {}
 _FS_ROLLUP_INFLIGHT: dict[str, threading.Event] = {}
+_FS_MV_REFRESH_INFLIGHT: set[str] = set()
 _FS_ROLLUP_ERRORS: dict[str, tuple[float, str]] = {}
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
@@ -761,58 +772,183 @@ def _save_persisted_fs_rollup(
     return True
 
 
-def _query_fs_files_rollup(con: Any) -> dict[str, Any]:
-    """Single-pass Parallel HashAggregate rollup across `ONLY fs.files` feeding stats, progress, and location tree."""
-    raw_rows = _exec_rows_with_pg_settings(
+def _has_populated_fs_indexer_mv(con: Any) -> bool:
+    """Return True iff `cache.mv_fs_indexer_rollup` exists and is populated on a real Postgres connection."""
+    if _pg_cache_key(con) is None:
+        return False
+    row = _exec_one(
         con,
         """
-        WITH base AS (
-            SELECT split_part(uri, '/', 1) || '//' || split_part(uri, '/', 3) AS root_host,
-                   loc_uri AS location_uri,
-                   CASE WHEN starts_with(uri, 'smb://s1.karel.in/')
-                        THEN split_part(substring(uri FROM 19), '/', 1)
-                        ELSE '' END AS s1_share,
-                   (uri <> '') AS has_uri,
-                   CASE WHEN type = 'photo' AND lower(coalesce(kind, '')) = 'lrc_video' THEN 'video'
-                        ELSE coalesce(type, 'file') END AS disp_type,
-                   (type <> ALL(%s::text[]) AND NOT coalesce((data->>'is_folder')::boolean, false)) AS is_file,
-                   CASE WHEN (data->>'size') ~ '^[0-9]+$'
-                        THEN (data->>'size')::bigint ELSE 0 END AS sz,
-                   ((coalesce(flags, 0) & 2) = 0
-                    AND (status = 'new' OR (coalesce(flags, 0) & 8) = 0)
-                    AND NOT coalesce((data->>'manual_ignore')::boolean, false)) AS is_vis,
-                   type,
-                   lower(span) AS span_lo,
-                   coalesce(upper(span), lower(span)) AS span_hi,
-                   updated
-            FROM (
-                SELECT coalesce(meta->>'uri', '') AS uri,
-                       coalesce(meta->>'location_uri', '') AS loc_uri,
-                       type, kind, status, flags, data, span, updated
-                FROM ONLY fs.files
-                WHERE status IS DISTINCT FROM 'rejected'
-                  AND (coalesce(flags, 0) & %s) = 0
-            ) s
-        )
-        SELECT root_host, location_uri, s1_share, has_uri, disp_type,
-               count(*)::bigint AS nodes,
-               count(*) FILTER (WHERE is_file)::bigint AS files,
-               coalesce(sum(sz) FILTER (WHERE is_file), 0)::bigint AS bytes,
-               max(updated) AS last_updated,
-               count(*) FILTER (WHERE is_vis AND NOT is_file)::bigint AS vis_folders,
-               count(*) FILTER (WHERE is_vis AND is_file)::bigint AS vis_files,
-               coalesce(sum(sz) FILTER (WHERE is_vis AND is_file), 0)::bigint AS vis_bytes,
-               count(*) FILTER (WHERE is_vis AND type = 'markdown')::bigint AS vis_notes,
-               count(*) FILTER (WHERE is_vis AND type = 'session')::bigint AS vis_sessions,
-               min(span_lo) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_lo", "type") + """) AS first_modified,
-               max(span_hi) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_hi", "type") + """) AS last_modified,
-               max(updated) FILTER (WHERE is_vis) AS vis_last_seen
-        FROM base
-        GROUP BY 1, 2, 3, 4, 5
+        SELECT c.relispopulated AS is_populated
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'cache'
+          AND c.relname = 'mv_fs_indexer_rollup'
+          AND c.relkind = 'm'
         """,
-        (list(FOLDER_TYPES), INACTIVE_MASK),
-        _FS_ROLLUP_PG_SETTINGS,
     )
+    return bool(row and row.get("is_populated"))
+
+
+def _query_fs_files_rollup_from_mv(con: Any) -> list[dict[str, Any]]:
+    """Read pre-aggregated FileIndexer rollup buckets from `cache.mv_fs_indexer_rollup` (<1ms, zero locks)."""
+    return _exec_rows(
+        con,
+        f"""
+        SELECT root_host, location_uri, s1_share, has_uri, disp_type,
+               nodes, files, bytes, last_updated,
+               vis_folders, vis_files, vis_bytes, vis_notes, vis_sessions,
+               first_modified, last_modified, vis_last_seen
+        FROM {FS_INDEXER_ROLLUP_MV}
+        """,
+    )
+
+
+def _refresh_fs_indexer_mv_concurrently(con: Any) -> bool:
+    """Run lock-free `REFRESH MATERIALIZED VIEW CONCURRENTLY cache.mv_fs_indexer_rollup` under a non-blocking advisory lock.
+
+    Returns True if this caller acquired the advisory lock and completed the refresh, False if another
+    worker (e.g. Dagster or sibling request) already holds the refresh lock.
+    """
+    lock_row = _exec_one(con, "SELECT pg_try_advisory_lock(%s) AS locked", (_FS_INDEXER_MV_ADVISORY_LOCK_KEY,))
+    if not lock_row or not lock_row.get("locked"):
+        return False
+    keys = [k for k, _ in _FS_MV_REFRESH_PG_SETTINGS]
+    vals = [v for _, v in _FS_MV_REFRESH_PG_SETTINGS]
+    prev_keys: list[str] = []
+    prev_vals: list[str] = []
+    try:
+        with con.cursor() as cur:
+            cur.execute(
+                "SELECT k, current_setting(k) AS v FROM unnest(%s::text[]) AS t(k)",
+                (keys,),
+            )
+            prev_pairs = cur.fetchall()
+            prev_keys = [r["k"] if isinstance(r, Mapping) else r[0] for r in prev_pairs]
+            prev_vals = [r["v"] if isinstance(r, Mapping) else r[1] for r in prev_pairs]
+            cur.execute(
+                "SELECT set_config(k, v, false) FROM unnest(%s::text[], %s::text[]) AS t(k, v)",
+                (keys, vals),
+            )
+            cur.execute(f"REFRESH MATERIALIZED VIEW CONCURRENTLY {FS_INDEXER_ROLLUP_MV}")
+            cur.execute(f"ANALYZE {FS_INDEXER_ROLLUP_MV}")
+        if not bool(getattr(con, "autocommit", False)):
+            commit_fn = getattr(con, "commit", None)
+            if callable(commit_fn):
+                commit_fn()
+        return True
+    finally:
+        if prev_keys:
+            try:
+                with con.cursor() as cur:
+                    cur.execute(
+                        "SELECT set_config(k, v, false) FROM unnest(%s::text[], %s::text[]) AS t(k, v)",
+                        (prev_keys, prev_vals),
+                    )
+            except Exception:  # noqa: BLE001 - best-effort GUC restore on error path
+                pass
+        try:
+            _exec_one(con, "SELECT pg_advisory_unlock(%s)", (_FS_INDEXER_MV_ADVISORY_LOCK_KEY,))
+        except Exception:  # noqa: BLE001 - session disconnect auto-releases advisory lock
+            pass
+
+
+def _trigger_fs_indexer_mv_refresh_async(
+    key: str,
+    refresh_connect: Callable[[], AbstractContextManager[Any]],
+) -> bool:
+    """Spawn at most one background thread per database to refresh `cache.mv_fs_indexer_rollup` CONCURRENTLY."""
+    with _FS_ROLLUP_LOCK:
+        if key in _FS_MV_REFRESH_INFLIGHT:
+            return True
+        _FS_MV_REFRESH_INFLIGHT.add(key)
+
+    def _bg_mv_refresh() -> None:
+        try:
+            with refresh_connect() as bg_con:
+                _refresh_fs_indexer_mv_concurrently(bg_con)
+                refreshed_wall = round(time.time(), 3)
+                fresh = _query_fs_files_rollup(bg_con, use_mv=True)
+                save_err: str | None = None
+                try:
+                    _save_persisted_fs_rollup(bg_con, fresh, refreshed_wall, commit_if_needed=True)
+                except Exception as save_exc:  # noqa: BLE001 - surface persistence error without hiding it
+                    save_err = _format_rollup_error(save_exc)
+                    _LOG.warning("FileIndexer MV rollup persist failed for %s: %s", key, save_err)
+            with _FS_ROLLUP_LOCK:
+                cur = _FS_ROLLUP_CACHE.get(key)
+                if cur is None or float(cur["cached_at"]) <= refreshed_wall:
+                    _FS_ROLLUP_CACHE[key] = {"cached_at": refreshed_wall, "data": fresh}
+                if save_err is not None:
+                    _FS_ROLLUP_ERRORS[key] = (time.time(), save_err)
+                else:
+                    _FS_ROLLUP_ERRORS.pop(key, None)
+        except Exception as exc:  # noqa: BLE001 - background thread cannot raise into caller
+            err_msg = _format_rollup_error(exc)
+            with _FS_ROLLUP_LOCK:
+                _FS_ROLLUP_ERRORS[key] = (time.time(), err_msg)
+            _LOG.warning("FileIndexer concurrent MV refresh failed for %s: %s", key, err_msg)
+        finally:
+            with _FS_ROLLUP_LOCK:
+                _FS_MV_REFRESH_INFLIGHT.discard(key)
+
+    threading.Thread(target=_bg_mv_refresh, daemon=True, name="gppu-fs-mv-refresh").start()
+    return True
+
+
+def _query_fs_files_rollup(con: Any, *, use_mv: bool = True) -> dict[str, Any]:
+    """Fetch estate-wide `fs.files` rollup buckets (from `cache.mv_fs_indexer_rollup` when populated, else single-detoast scan)."""
+    if use_mv and _has_populated_fs_indexer_mv(con):
+        raw_rows = _query_fs_files_rollup_from_mv(con)
+    else:
+        raw_rows = _exec_rows_with_pg_settings(
+            con,
+            """
+            WITH base AS (
+                SELECT CASE WHEN m.uri IS NULL OR m.uri = '' THEN ''
+                            ELSE split_part(m.uri, '/', 1) || '//' || split_part(m.uri, '/', 3) END AS root_host,
+                       coalesce(m.location_uri, '') AS location_uri,
+                       CASE WHEN m.uri IS NOT NULL AND starts_with(m.uri, 'smb://s1.karel.in/')
+                            THEN split_part(substring(m.uri FROM 19), '/', 1)
+                            ELSE '' END AS s1_share,
+                       (coalesce(m.uri, '') <> '') AS has_uri,
+                       CASE WHEN s.type = 'photo' AND lower(coalesce(s.kind, '')) = 'lrc_video' THEN 'video'
+                            ELSE coalesce(s.type, 'file') END AS disp_type,
+                       (s.type <> ALL(%s::text[]) AND NOT coalesce(d.is_folder::boolean, false)) AS is_file,
+                       CASE WHEN d.size IS NOT NULL AND d.size ~ '^[0-9]+$'
+                            THEN d.size::bigint ELSE 0::bigint END AS sz,
+                       ((coalesce(s.flags, 0) & 2) = 0
+                        AND (s.status = 'new' OR (coalesce(s.flags, 0) & 8) = 0)
+                        AND NOT coalesce(d.manual_ignore::boolean, false)) AS is_vis,
+                       s.type,
+                       lower(s.span) AS span_lo,
+                       coalesce(upper(s.span), lower(s.span)) AS span_hi,
+                       s.updated
+                FROM ONLY fs.files s
+                CROSS JOIN LATERAL jsonb_to_record(s.meta) AS m(uri text, location_uri text)
+                CROSS JOIN LATERAL jsonb_to_record(s.data) AS d(size text, is_folder text, manual_ignore text)
+                WHERE s.status IS DISTINCT FROM 'rejected'
+                  AND (coalesce(s.flags, 0) & %s) = 0
+            )
+            SELECT root_host, location_uri, s1_share, has_uri, disp_type,
+                   count(*)::bigint AS nodes,
+                   count(*) FILTER (WHERE is_file)::bigint AS files,
+                   coalesce(sum(sz) FILTER (WHERE is_file), 0)::bigint AS bytes,
+                   max(updated) AS last_updated,
+                   count(*) FILTER (WHERE is_vis AND NOT is_file)::bigint AS vis_folders,
+                   count(*) FILTER (WHERE is_vis AND is_file)::bigint AS vis_files,
+                   coalesce(sum(sz) FILTER (WHERE is_vis AND is_file), 0)::bigint AS vis_bytes,
+                   count(*) FILTER (WHERE is_vis AND type = 'markdown')::bigint AS vis_notes,
+                   count(*) FILTER (WHERE is_vis AND type = 'session')::bigint AS vis_sessions,
+                   min(span_lo) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_lo", "type") + """) AS first_modified,
+                   max(span_hi) FILTER (WHERE is_vis AND """ + _valid_span_sql("span_hi", "type") + """) AS last_modified,
+                   max(updated) FILTER (WHERE is_vis) AS vis_last_seen
+            FROM base
+            GROUP BY 1, 2, 3, 4, 5
+            """,
+            (list(FOLDER_TYPES), INACTIVE_MASK),
+            _FS_ROLLUP_PG_SETTINGS,
+        )
 
     agg_by_bucket: dict[tuple[str, str, str], dict[str, Any]] = {}
     vis_folders = 0
@@ -919,12 +1055,40 @@ def _get_fs_files_rollup_with_meta(
         entry = _FS_ROLLUP_CACHE.get(key)
         err_rec = _FS_ROLLUP_ERRORS.get(key)
         err_text = err_rec[1] if err_rec is not None else None
-        inflight = key in _FS_ROLLUP_INFLIGHT
+        inflight = (key in _FS_ROLLUP_INFLIGHT) or (key in _FS_MV_REFRESH_INFLIGHT)
 
     if entry is not None and not refresh:
         age = max(0.0, now_wall - float(entry["cached_at"]))
         if age < soft_ttl_s:
             return _RollupResult(entry["data"], _epoch_to_iso(entry["cached_at"]), False, inflight, err_text)
+
+    if _has_populated_fs_indexer_mv(con):
+        started_wall = round(time.time(), 3)
+        fresh = _query_fs_files_rollup(con, use_mv=True)
+        save_err: str | None = None
+        try:
+            _save_persisted_fs_rollup(con, fresh, started_wall, commit_if_needed=False)
+        except Exception as save_exc:  # noqa: BLE001 - surface persistence error without aborting caller
+            save_err = _format_rollup_error(save_exc)
+            _LOG.warning("FileIndexer MV rollup persist failed for %s: %s", key, save_err)
+        mv_refreshing = False
+        if refresh and refresh_connect is not None and not _is_readonly_conn(con):
+            mv_refreshing = _trigger_fs_indexer_mv_refresh_async(key, refresh_connect)
+        with _FS_ROLLUP_LOCK:
+            cur = _FS_ROLLUP_CACHE.get(key)
+            if cur is None or float(cur["cached_at"]) <= started_wall:
+                _FS_ROLLUP_CACHE[key] = {"cached_at": started_wall, "data": fresh}
+            if save_err is not None:
+                _FS_ROLLUP_ERRORS[key] = (time.time(), save_err)
+                final_mv_err: str | None = save_err
+            elif not mv_refreshing and key not in _FS_MV_REFRESH_INFLIGHT:
+                _FS_ROLLUP_ERRORS.pop(key, None)
+                final_mv_err = None
+            else:
+                cur_err = _FS_ROLLUP_ERRORS.get(key)
+                final_mv_err = cur_err[1] if cur_err is not None else None
+            is_mv_inflight = mv_refreshing or (key in _FS_MV_REFRESH_INFLIGHT)
+        return _RollupResult(fresh, _epoch_to_iso(started_wall), False, is_mv_inflight, final_mv_err)
 
     if entry is None and not refresh:
         persisted = _load_persisted_fs_rollup(con)
