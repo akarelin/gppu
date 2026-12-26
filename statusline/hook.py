@@ -700,6 +700,33 @@ def assigned_tasks(api: str, slug: str) -> list[dict[str, Any]]:
     return rows
 
 
+def pm_roadmap(api: str, slug: str) -> dict[str, Any] | None:
+    """Fetch persisted PM priority roadmap + live active dev queue for `slug` from d26 (AGENT-624)."""
+    if not slug:
+        return None
+    try:
+        res = api_call(api, "GET", f"/pm/roadmap?agent={quote(slug)}", timeout=CONTEXT_TIMEOUT)
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    if not res.get("has_persisted_roadmap") and not res.get("active_dev_queue"):
+        return None
+    return res
+
+
+def roadmap_block(roadmap: dict[str, Any] | None) -> str:
+    if not isinstance(roadmap, dict):
+        return ""
+    md = str(roadmap.get("context_markdown") or "").strip()
+    if not md:
+        return ""
+    slug = str(roadmap.get("agent") or "pm")
+    conf = str(roadmap.get("confirmed_at") or "").strip()
+    conf_attr = f' confirmed_at="{conf}"' if conf else ""
+    return f'<ld-pm-roadmap agent="{slug}"{conf_attr}>\n{md}\n</ld-pm-roadmap>'
+
+
 def export_claude_session_id(harness: str, event: str, session_uid: str) -> bool:
     """Export `CLAUDE_SESSION_ID` into Claude Code's `CLAUDE_ENV_FILE` on `SessionStart`."""
     if harness != "cc" or event != "SessionStart" or not session_uid:
@@ -907,12 +934,13 @@ def identity_block(agent: dict[str, Any], items: list[dict[str, Any]]) -> str:
 
 def context_text(*, session_uid: str, session_id: str | None, harness: str, tasks: list[dict[str, Any]], cat: dict[str, Any],
                  topic_switch: bool, agent: dict[str, Any] | None, items: list[dict[str, Any]], assigned: list[dict[str, Any]],
-                 current: dict[str, Any] | None = None) -> str:
+                 current: dict[str, Any] | None = None, roadmap: dict[str, Any] | None = None) -> str:
     cli = task_cli()
     sid = session_id or session_uid
     tag = f'<ld-task-context session_uid="{session_uid}" session_id="{sid}" harness="{harness}"'
     footer = "Keep raw task/session UUIDs inside CLI/API calls only; refer to tasks by plain title in visible chat."
     containers = [f"  - [{c.get('type', 'project')}] {c['id']}  {c['path']}" for c in cat.get("containers") or []]
+    rm_xml = roadmap_block(roadmap)
 
     def listed(rows: list[dict[str, Any]]) -> list[str]:
         return [f"- {t.get('path') or t.get('title')} (id={t['id']}, work_state={t.get('work_state') or 'active'})" for t in rows]
@@ -925,15 +953,19 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
                 f'{tag} state="{"bound" if current else "agent"}" agent="{slug}">',
                 compact_identity_block(agent, items),
             ]
+            if rm_xml:
+                parts.append(rm_xml)
             if current:
                 parts.append(f"Current task: {current.get('path') or current.get('title')} (id={current.get('id')})")
             parts.append(
-                f"Tasks: query `GET /ld/v1/pm/work?assignee={slug}&status=active` or `{cli}`. "
+                f"Tasks: query `GET /ld/v1/pm/work?assignee={slug}&status=active` or `{cli}` (`roadmap` updates priorities). "
                 f"Keep raw UUIDs out of visible chat."
             )
             parts.append("</ld-task-context>")
             return "\n".join(parts)
         parts = [f'{tag} state="{"bound" if open_assigned else "agent"}" agent="{slug}">', identity_block(agent, items)]
+        if rm_xml:
+            parts.append(rm_xml)
         if current:
             parts.append(f"Current session task: {current.get('path') or current.get('title')} (id={current.get('id')})")
         else:
@@ -1027,6 +1059,12 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
     if agent and (event == "SessionStart" or entry.get("agent_slug") != slug or "assigned_tasks" not in entry or now - assigned_checked > TASK_REFRESH):
         assigned, assigned_checked = assigned_tasks(api, slug), now
 
+    roadmap = entry.get("pm_roadmap") if agent and entry.get("agent_slug") == slug else None
+    roadmap_checked = float(entry.get("pm_roadmap_checked_at") or 0) if agent else 0.0
+    if agent and (is_non_coding(agent) or str(slug).lower() in COMPACT_ORCHESTRATOR_SLUGS):
+        if event == "SessionStart" or entry.get("agent_slug") != slug or "pm_roadmap" not in entry or now - roadmap_checked > max(TASK_REFRESH, 120):
+            roadmap, roadmap_checked = pm_roadmap(api, slug), now
+
     active_id, active_ids, current = sync_current_work(entry, tasks, assigned, remote)
     open_tasks = [t for t in tasks if _is_open_task(t)]
     topic_switch = not agent and bool(open_tasks) and looks_like_topic_switch(latest_prompt(hook, p), open_tasks)
@@ -1046,11 +1084,13 @@ def context(p: dict[str, Any], hook: dict[str, Any], api: str) -> str | None:
         "tasks": tasks,
         "assigned_tasks": assigned,
         "assigned_tasks_checked_at": assigned_checked,
+        "pm_roadmap": roadmap,
+        "pm_roadmap_checked_at": roadmap_checked,
         "last_checked_at": max(last_checked, assigned_checked),
         "context_injected_at": now,
     })
     return context_text(session_uid=uid, session_id=sid or None, harness=p["harness"], tasks=tasks, cat=cat,
-                        topic_switch=topic_switch, agent=agent, items=items, assigned=assigned, current=current)
+                        topic_switch=topic_switch, agent=agent, items=items, assigned=assigned, current=current, roadmap=roadmap)
 
 
 def hook_output(p: dict[str, Any], text: str | None) -> dict[str, Any]:

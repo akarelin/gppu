@@ -986,6 +986,86 @@ def cmd_handoff(args: argparse.Namespace) -> None:
 def cmd_classify(args: argparse.Namespace) -> None:
     sid = require_session(args.api, args.session)
     out(api_call(args.api, "POST", f"/pm/sessions/{sid}/classify", {"force": not args.no_force, "dry_run": args.dry_run}))
+
+
+def cmd_roadmap(args: argparse.Namespace) -> None:
+    agent = (args.agent or "").strip()
+    if args.set_file:
+        if not agent:
+            raise LdError("--agent is required when updating a roadmap with --set-file")
+        payload = json.loads(Path(args.set_file).read_text(encoding="utf-8"))
+        if args.who and "updated_by" not in payload:
+            payload["updated_by"] = args.who
+        res = api_call(args.api, "PUT", f"/pm/roadmap?agent={quote(agent)}", payload)
+        if args.json:
+            out(res)
+            return
+        print(res.get("context_markdown") or json.dumps(res, indent=2))
+        return
+    if args.set_tier is not None:
+        if not agent:
+            raise LdError("--agent is required when updating a tier with --set-tier")
+        if not args.label:
+            raise LdError("--label is required with --set-tier")
+        cur = api_call(args.api, "GET", f"/pm/roadmap?agent={quote(agent)}")
+        tiers = []
+        replaced = False
+        target_rank = 99 if args.other else int(args.set_tier)
+        refs = [r.strip() for r in (args.work or "").split(",") if r.strip()]
+        new_tier = {
+            "rank": target_rank,
+            "tier": "Other" if args.other else (args.tier or f"P{target_rank}"),
+            "label": args.label.strip(),
+            "status": (args.status or "active").strip(),
+            "is_other": bool(args.other),
+            "notes": (args.notes or "").strip() or None,
+            "work_codes": refs,
+        }
+        for t in (cur.get("tiers") or []):
+            same = (bool(t.get("is_other")) and args.other) or (not args.other and not t.get("is_other") and int(t.get("rank") or 0) == target_rank)
+            if same:
+                tiers.append(new_tier)
+                replaced = True
+            else:
+                tiers.append({
+                    "rank": t.get("rank"),
+                    "tier": t.get("tier"),
+                    "label": t.get("label"),
+                    "status": t.get("status") or "active",
+                    "is_other": bool(t.get("is_other")),
+                    "notes": t.get("notes"),
+                    "work_ids": t.get("work_ids") or [],
+                    "work_codes": t.get("unresolved_refs") or [],
+                })
+        if not replaced:
+            tiers.append(new_tier)
+        payload = {
+            "title": cur.get("title"),
+            "confirmed_at": cur.get("confirmed_at"),
+            "north_star": cur.get("north_star"),
+            "global_goals": cur.get("global_goals") or [],
+            "dev_workers": cur.get("dev_workers") or [],
+            "updated_by": args.who or agent,
+            "tiers": tiers,
+        }
+        res = api_call(args.api, "PUT", f"/pm/roadmap?agent={quote(agent)}", payload)
+        if args.json:
+            out(res)
+            return
+        print(res.get("context_markdown") or json.dumps(res, indent=2))
+        return
+
+    path = f"/pm/roadmap?agent={quote(agent)}" if agent else "/pm/roadmap"
+    res = api_call(args.api, "GET", path)
+    if args.json:
+        out(res)
+        return
+    if "roadmaps" in res:
+        for rm in res.get("roadmaps") or []:
+            print(rm.get("context_markdown") or f"({rm.get('agent')}: empty)")
+            print()
+        return
+    print(res.get("context_markdown") or json.dumps(res, indent=2))
 # endregion
 
 
@@ -1134,6 +1214,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-force", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(func=cmd_classify)
+
+    s = sub.add_parser("roadmap", help="View or update a PM agent's persisted priority roadmap in d26 (AGENT-624)")
+    s.add_argument("--agent", help="PM agent slug (e.g. ld-pm, infra-pm, iot-pm); omit to list all")
+    s.add_argument("--set-file", help="Path to JSON roadmap payload for PUT /ld/v1/pm/roadmap")
+    s.add_argument("--set-tier", type=int, help="Upsert a single priority tier rank (e.g. 1..8)")
+    s.add_argument("--tier", help="Explicit tier label (default: P<rank> or Other)")
+    s.add_argument("--label", help="Tier title/label when using --set-tier")
+    s.add_argument("--work", help="Comma-separated work codes or UUIDs for --set-tier (e.g. FIN-234,LD-602)")
+    s.add_argument("--status", default="active", help="Tier status (active, planned, completed, paused)")
+    s.add_argument("--other", action="store_true", help="Mark tier as 'Other' (agent-owned remediation)")
+    s.add_argument("--notes", help="Optional notes for --set-tier")
+    s.add_argument("--who", help="Caller identity updating the roadmap")
+    s.set_defaults(func=cmd_roadmap)
     return p
 
 
