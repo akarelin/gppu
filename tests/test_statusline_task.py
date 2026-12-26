@@ -405,3 +405,71 @@ def test_projects_subcommand_and_containers_alias(capsys, ld):
     assert "e1\tepic\tInfrastructure" in out1
     assert "p1\tproject\tInfrastructure > Hosts" in out1
     assert "t1" not in out1
+
+
+def test_sequential_work_codes_accepted_and_displayed_prominently(tmp_path, capsys, monkeypatch, ld):
+    _d26(ld)
+    monkeypatch.setattr(ld_task, "_fetch_work_detail", lambda _wid, timeout=0.6: {})
+    coded_work = {
+        **WORK,
+        "id": "00030101-a2b1-8188-9627-eb8ab7c36896",
+        "code": "AGNT-101",
+        "display_name": "Sequential IDs",
+        "path": "Agentic Platform > Project Manager > Sequential IDs",
+    }
+    ld.routes[("GET", "/pm/work/AGNT-101")] = {"work": coded_work}
+    ld.routes[("PATCH", "/pm/work/AGNT-101")] = {"id": coded_work["id"], "code": "AGNT-101", "work_state": "active"}
+    ld.routes[("POST", "/pm/work/AGNT-105/merge")] = {"ok": True, "source_id": "s1", "target_id": coded_work["id"]}
+    ld.routes[("GET", "/pm/work")] = {
+        "items": [
+            {"id": "e1", "code": "AGNT-1", "type": "epic", "status": "active", "path": "Agentic Platform"},
+            {"id": coded_work["id"], "code": "AGNT-101", "type": "task", "kind": "feature", "status": "active",
+             "work_state": "active", "assignee": "ld-dev", "path": coded_work["path"]},
+        ]
+    }
+    ld.routes[("GET", f"/pm/sessions/{SID}/files")] = {"work_items": [
+        {"work_id": coded_work["id"], "work_code": "AGNT-101", "work_title": "Sequential IDs",
+         "work_path": coded_work["path"], "work_state": "active", "work_kind": "feature", "link_status": "active"},
+    ]}
+
+    # 1. Overview, projects, search, and session display sequential codes prominently
+    c_ov, out_ov, err_ov = _task(capsys, "--api", ld.url)
+    assert (c_ov, err_ov) == (0, "")
+    assert "[epic] AGNT-1  Agentic Platform" in out_ov
+    assert "AGNT-101  [active | ld-dev]  Agentic Platform > Project Manager > Sequential IDs" in out_ov
+
+    c_pr, out_pr, err_pr = _task(capsys, "--api", ld.url, "projects")
+    assert (c_pr, err_pr) == (0, "")
+    assert "AGNT-1\tepic\tAgentic Platform" in out_pr
+
+    c_sr, out_sr, err_sr = _task(capsys, "--api", ld.url, "search", "agnt-101")
+    assert (c_sr, err_sr) == (0, "")
+    assert "AGNT-101\ttask/feature\tactive/active\tld-dev" in out_sr
+
+    c_ss, out_ss, err_ss = _task(capsys, "--api", ld.url, "session", UID)
+    assert (c_ss, err_ss) == (0, "")
+    assert "AGNT-101  [active | active |" in out_ss
+
+    # 2. Lowercase sequential codes accepted and normalized on register, update, merge
+    c_reg, out_reg, err_reg = _task(
+        capsys, "--api", ld.url, "register", "--session", UID, "--work", "agnt-101", "--who", "agent/agy",
+    )
+    assert (c_reg, err_reg) == (0, "")
+    reg_res = json.loads(out_reg)
+    assert reg_res["work_id"] == coded_work["id"]
+    assert reg_res["code"] == "AGNT-101"
+    assert _entry(tmp_path)["current_work"]["code"] == "AGNT-101"
+
+    c_upd, out_upd, err_upd = _task(
+        capsys, "--api", ld.url, "update", "agnt-101", "--parent", "agnt-1", "--who", "agent/agy",
+    )
+    assert (c_upd, err_upd) == (0, "")
+    patch_body = next(b for m, p, b in ld.calls if m == "PATCH" and p == "/pm/work/AGNT-101" and "parent_id" in b)
+    assert patch_body["parent_id"] == "AGNT-1"
+
+    c_mrg, out_mrg, err_mrg = _task(
+        capsys, "--api", ld.url, "merge", "agnt-105", "--into", "agnt-101", "--who", "agent/agy",
+    )
+    assert (c_mrg, err_mrg) == (0, "")
+    merge_body = next(b for m, p, b in ld.calls if m == "POST" and p == "/pm/work/AGNT-105/merge")
+    assert merge_body["target_work_id"] == "AGNT-101"

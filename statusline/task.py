@@ -26,6 +26,7 @@ from statusline.ld_task import CLOSED_STATES, _EXCLUDED_LINK_STATUSES, _api_base
 TIMEOUT = 30.0
 AGENTS_TTL = 300.0
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+WORK_CODE_RE = re.compile(r"^[A-Za-z]{4}-[1-9][0-9]*$")
 SESSION_PREFIX_RE = re.compile(
     r"^(agy|antigravity|cc|claude|claude-code|cx|codex|hermes|openclaw):(\S{8,})$",
     re.I,
@@ -66,6 +67,22 @@ def load_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise LdError(f"{path}: not a JSON object")
     return data
+
+
+def normalize_work_ref(ref: str | None) -> str:
+    """Normalize a work reference: uppercase sequential codes (`agnt-101` -> `AGNT-101`), trim UUIDs cleanly."""
+    raw = str(ref or "").strip()
+    if WORK_CODE_RE.fullmatch(raw):
+        return raw.upper()
+    return raw
+
+
+def work_display_id(item: dict[str, Any], *, id_key: str = "id") -> str:
+    """Prefer the human-readable sequential code (`AGNT-101`) when present, else the raw work ID."""
+    code = str(item.get("code") or item.get("work_code") or "").strip().upper()
+    if code:
+        return code
+    return str(item.get(id_key) or item.get("id") or item.get("work_id") or "")
 
 
 def normalize_session_ref(ref: str, harness: str | None = None) -> tuple[str, str | None]:
@@ -186,7 +203,8 @@ def work_summary(src: Any, *, work_id: str = "", title: str = "", work_state: st
         return None
     w_title = str(src.get("display_name") or src.get("title") or src.get("work_title") or title or wid).strip()
     w_path = str(src.get("path") or src.get("work_path") or w_title).strip()
-    return {
+    w_code = str(src.get("code") or src.get("work_code") or "").strip().upper() or None
+    out_summary: dict[str, Any] = {
         "id": wid,
         "title": w_title,
         "path": w_path,
@@ -200,6 +218,9 @@ def work_summary(src: Any, *, work_id: str = "", title: str = "", work_state: st
         "waiting_on": str(src.get("waiting_on") or "").strip(),
         "blocker_reason": str(src.get("blocker_reason") or "").strip(),
     }
+    if w_code:
+        out_summary["code"] = w_code
+    return out_summary
 
 
 def session_state(api: str, sid: str) -> dict[str, Any]:
@@ -208,6 +229,7 @@ def session_state(api: str, sid: str) -> dict[str, Any]:
     tasks = [
         {
             "id": str(w["work_id"]),
+            **({"code": str(w.get("work_code") or w.get("code")).strip().upper()} if (w.get("work_code") or w.get("code")) else {}),
             "title": w.get("work_title") or str(w["work_id"]),
             "path": w.get("work_path") or w.get("work_title") or str(w["work_id"]),
             "work_state": str(w.get("work_state") or "").lower(),
@@ -526,7 +548,7 @@ def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, A
     optional = {
         "assignee_harness": harness if atype != "human" else None,
         "kind": validate_kind(args),
-        "parent_id": getattr(args, "parent", None),
+        "parent_id": normalize_work_ref(getattr(args, "parent", None)) or None,
         "session_id": sid,
         "evidence": getattr(args, "evidence", None),
         "theme": getattr(args, "theme", None),
@@ -548,10 +570,10 @@ def cmd_overview(args: argparse.Namespace) -> None:
         return out({"projects": projects, "containers": projects, "open_tasks": open_tasks[:40]})
     print("Active Projects & Epics (closed hierarchy):")
     for p_item in sorted(projects, key=lambda r: str(r.get("path") or r.get("display_name") or "").lower()):
-        print(f"  [{p_item['type']}] {p_item['id']}  {p_item.get('path') or p_item.get('display_name')}")
+        print(f"  [{p_item['type']}] {work_display_id(p_item)}  {p_item.get('path') or p_item.get('display_name')}")
     print("\nOpen Active Tasks (top 25):")
     for t in open_tasks[:25]:
-        print(f"  {t['id']}  [{t.get('work_state') or t.get('status')} | {t.get('assignee') or 'unassigned'}]  {t.get('path') or t.get('display_name')}")
+        print(f"  {work_display_id(t)}  [{t.get('work_state') or t.get('status')} | {t.get('assignee') or 'unassigned'}]  {t.get('path') or t.get('display_name')}")
 
 
 def cmd_projects(args: argparse.Namespace) -> None:
@@ -560,7 +582,7 @@ def cmd_projects(args: argparse.Namespace) -> None:
     if args.json:
         return out(rows)
     for r in rows:
-        print(f"{r['id']}\t{r['type']}\t{r.get('path') or r.get('display_name')}")
+        print(f"{work_display_id(r)}\t{r['type']}\t{r.get('path') or r.get('display_name')}")
 
 
 cmd_containers = cmd_projects
@@ -572,7 +594,7 @@ def cmd_search(args: argparse.Namespace) -> None:
     if args.json:
         return out(items)
     for it in items:
-        print(f"{it['id']}\t{it['type']}/{it.get('kind') or '-'}\t{it['status']}/{it.get('work_state') or '-'}\t"
+        print(f"{work_display_id(it)}\t{it['type']}/{it.get('kind') or '-'}\t{it['status']}/{it.get('work_state') or '-'}\t"
               f"{it.get('assignee') or 'unassigned'}\t{it.get('path') or it.get('display_name')}")
 
 
@@ -589,7 +611,7 @@ def cmd_session(args: argparse.Namespace) -> None:
     print(f"Title:   {sess.get('display_name') or sess.get('title') or '-'}")
     print("\nLinked Work Items:")
     for w in files.get("work_items") or []:
-        print(f"  {w['work_id']}  [{w.get('link_status')} | {w.get('work_state') or '-'} | {w.get('assignee') or 'unassigned'}]  {w.get('work_title')}")
+        print(f"  {work_display_id(w, id_key='work_id')}  [{w.get('link_status')} | {w.get('work_state') or '-'} | {w.get('assignee') or 'unassigned'}]  {w.get('work_title')}")
     print("\nLinked Files:")
     for f in files.get("files") or []:
         print(f"  {f.get('link_id')}  [{f.get('link_status')} | {f.get('action')}]  {f.get('rel_path') or f.get('file_uri')}")
@@ -675,6 +697,7 @@ def cmd_create(args: argparse.Namespace) -> None:
 
 def cmd_update(args: argparse.Namespace) -> None:
     who = args.who or detect_who()
+    work_ref = normalize_work_ref(args.work_id)
     body: dict[str, Any] = {"who": who}
     sid = suid = sharn = None
     if args.session:
@@ -686,11 +709,11 @@ def cmd_update(args: argparse.Namespace) -> None:
         body["work_state"] = args.state or None
     elif args.ruling in RULING_STATES:
         body["work_state"] = RULING_STATES[args.ruling]
-    for key, val in (("status", args.status), ("title", args.title), ("kind", args.kind), ("why", args.why), ("superseded_by", args.superseded_by)):
+    for key, val in (("status", args.status), ("title", args.title), ("kind", args.kind), ("why", args.why), ("superseded_by", normalize_work_ref(args.superseded_by) if args.superseded_by else None)):
         if val:
             body[key] = val
     if args.parent is not None:
-        body["parent_id"] = args.parent or None
+        body["parent_id"] = normalize_work_ref(args.parent) or None
     if args.evidence is not None:
         body["evidence"] = args.evidence
 
@@ -699,7 +722,7 @@ def cmd_update(args: argparse.Namespace) -> None:
         or (args.assignee is None and args.assignee_type in ("agent", "human"))
         or (args.assignee is None and args.harness is not None and bool(args.session))
     )
-    existing = work(args.api, args.work_id) if need_existing else {}
+    existing = work(args.api, work_ref) if need_existing else {}
     if not keeps_named_assignee(args.assignee, existing):
         existing_assignee = str(existing.get("assignee") or "").strip()
         existing_atype = str(existing.get("assignee_type") or "").strip().lower()
@@ -722,15 +745,16 @@ def cmd_update(args: argparse.Namespace) -> None:
             body[key] = getattr(args, key)
     if args.confidence is not None:
         body["confidence"] = float(args.confidence)
-    res = api_call(args.api, "PATCH", f"/pm/work/{args.work_id}", body)
+    res = api_call(args.api, "PATCH", f"/pm/work/{quote(work_ref)}", body)
 
     node = res.get("work") if isinstance(res, dict) and isinstance(res.get("work"), dict) else (res if isinstance(res, dict) else {})
+    canonical_id = str(node.get("id") or res.get("id") or work_ref).strip()
     state = str(node.get("work_state") or body.get("work_state") or "").lower()
     cleared = is_cleared(state, args.ruling)
     if suid and sid:
-        bind_session(suid, sid, sharn, None if cleared else work_summary(node, work_id=args.work_id, work_state=state))
+        bind_session(suid, sid, sharn, None if cleared else work_summary(node, work_id=canonical_id, work_state=state))
     else:
-        mirror_work_update(args.work_id, node, cleared=cleared)
+        mirror_work_update(canonical_id, node, cleared=cleared)
     out(res)
 
 
@@ -748,20 +772,21 @@ def cmd_link(args: argparse.Namespace) -> None:
     who = args.who or detect_who()
     if args.link_id:
         body: dict[str, Any] = {"who": who}
-        body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", args.to), ("why", args.why)) if v})
+        body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", normalize_work_ref(args.to) if args.to else None), ("why", args.why)) if v})
         return out(api_call(args.api, "PATCH", f"/pm/links/{args.link_id}", body))
     if args.message:
         if not args.work:
-            raise LdError("Pass --work <work-uuid> with --message <message-uuid>")
-        return out(api_call(args.api, "POST", "/pm/links", link_body(who, args.message.strip(), args.work.strip(), args.evidence, args.done)))
+            raise LdError("Pass --work <work-code-or-uuid> with --message <message-uuid>")
+        return out(api_call(args.api, "POST", "/pm/links", link_body(who, args.message.strip(), normalize_work_ref(args.work), args.evidence, args.done)))
     if not args.session or not args.work:
         raise LdError("Pass either --link-id (to update), --message + --work, or --session + --work (to create/promote)")
     sid, suid, sharn = ensure_session(args.api, args.session, who=who)
-    work_id = args.work.strip()
-    res = api_call(args.api, "POST", "/pm/links", link_body(who, sid, work_id, args.evidence, args.done))
-    node = work(args.api, work_id)
+    work_ref = normalize_work_ref(args.work)
+    res = api_call(args.api, "POST", "/pm/links", link_body(who, sid, work_ref, args.evidence, args.done))
+    node = work(args.api, work_ref)
+    canonical_id = str(node.get("id") or work_ref).strip()
     state = str(node.get("work_state") or "active").lower()
-    current = None if is_cleared(state) else work_summary(node, work_id=work_id, work_state=state)
+    current = None if is_cleared(state) else work_summary(node, work_id=canonical_id, work_state=state)
     bind_session(suid, sid, sharn, current, session_state(args.api, sid)["tasks"])
     out(res)
 
@@ -781,7 +806,7 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
 
     created: dict[str, Any] | None = None
     if args.work:
-        work_id = args.work.strip()
+        work_id = normalize_work_ref(args.work)
         if args.state:
             existing = work(args.api, work_id)
             patch: dict[str, Any] = {"who": who, "work_state": args.state, "confidence": 1.0}
@@ -816,22 +841,25 @@ def register(args: argparse.Namespace) -> dict[str, Any]:
         work_id = str(node.get("id") or created.get("id") or "")
 
     node = work(args.api, work_id)
+    canonical_id = str(node.get("id") or work_id).strip()
+    work_code = str(node.get("code") or (created or {}).get("code") or "").strip().upper() or None
     vis_fields, is_hidden = visibility_notice(created, node) if created is not None else ({}, False)
     warn_if_hidden_proposal(vis_fields, is_hidden)
     state = str(node.get("work_state") or args.state or "active").lower()
-    current = None if (is_hidden or is_cleared(state)) else work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind)
+    current = None if (is_hidden or is_cleared(state)) else work_summary(node, work_id=canonical_id, title=args.title or "", work_state=state, kind=args.kind)
     if current is not None:
         api_call(args.api, "PATCH", f"/pm/sessions/{sid}/current-work", {"work_id": current["id"], "who": who})
     tasks = session_state(args.api, sid)["tasks"]
-    if not is_hidden and not any(t["id"] == work_id for t in tasks):
-        tasks.append({**work_summary(node, work_id=work_id, title=args.title or "", work_state=state, kind=args.kind), "link_status": "active"})
+    if not is_hidden and not any(t["id"] == canonical_id for t in tasks):
+        tasks.append({**work_summary(node, work_id=canonical_id, title=args.title or "", work_state=state, kind=args.kind), "link_status": "active"})
     cached = session_entry(suid)
     bind_session(suid, sid, sharn, current, tasks, cwd=args.cwd or cached.get("cwd"), agent_slug=slug or cached.get("agent_slug") or None)
     result: dict[str, Any] = {
         "ok": True,
         "session_id": sid,
         "session_uid": suid,
-        "work_id": work_id,
+        "work_id": canonical_id,
+        **({"code": work_code} if work_code else {}),
         "current_work_id": current["id"] if current else None,
         "current_work": current,
         "work": node,
@@ -848,16 +876,19 @@ def cmd_register(args: argparse.Namespace) -> None:
 
 def cmd_switch(args: argparse.Namespace) -> None:
     who = args.who or detect_who()
-    prev = (args.prev_work or session_entry(args.session.strip()).get("active_work_id") or "").strip()
+    cached_entry = session_entry(args.session.strip())
+    prev = normalize_work_ref(args.prev_work or cached_entry.get("active_work_id") or "")
+    prev_code = str((cached_entry.get("current_work") or {}).get("code") or "").strip().upper()
+    target_ref = normalize_work_ref(args.work or "")
     prev_updated = None
-    if prev and prev != (args.work or "").strip() and args.prev_state:
+    if prev and target_ref not in (prev, prev_code) and args.prev_state:
         body: dict[str, Any] = {"who": who, "work_state": args.prev_state, "confidence": 1.0,
                                 "why": args.prev_summary or "Switched to another task in session"}
         if args.prev_outcome:
             body["outcome"] = args.prev_outcome
         if args.prev_summary:
             body["outcome_summary"] = args.prev_summary
-        prev_updated = api_call(args.api, "PATCH", f"/pm/work/{prev}", body)
+        prev_updated = api_call(args.api, "PATCH", f"/pm/work/{quote(prev)}", body)
     res = register(args)
     if res["current_work_id"] is None:  # .. register already made an open task current in d26
         api_call(args.api, "PATCH", f"/pm/sessions/{res['session_id']}/current-work", {"work_id": None, "who": who})
@@ -889,48 +920,50 @@ def cmd_file(args: argparse.Namespace) -> None:
     results = []
     for raw in args.path:
         body: dict[str, Any] = {"who": who, "path": str(Path(raw).resolve()) if Path(raw).exists() else raw, "host": host, "changed": bool(args.changed)}
-        body.update({k: v for k, v in (("work_id", args.work), ("session_id", sid), ("evidence", args.evidence)) if v})
+        body.update({k: v for k, v in (("work_id", normalize_work_ref(args.work) if args.work else None), ("session_id", sid), ("evidence", args.evidence)) if v})
         results.append(api_call(args.api, "POST", "/pm/file-links", body))
     out(results if len(results) > 1 else results[0])
 
 
 def cmd_file_link(args: argparse.Namespace) -> None:
     body: dict[str, Any] = {"who": args.who or detect_who()}
-    body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", args.to), ("why", args.why)) if v})
+    body.update({k: v for k, v in (("ruling", args.ruling), ("to_id", normalize_work_ref(args.to) if args.to else None), ("why", args.why)) if v})
     if args.changed is not None:
         body["changed"] = args.changed
     out(api_call(args.api, "PATCH", f"/pm/file-links/{args.link_id}", body))
 
 
 def cmd_merge(args: argparse.Namespace) -> None:
-    body: dict[str, Any] = {"target_work_id": args.into, "who": args.who or detect_who()}
+    body: dict[str, Any] = {"target_work_id": normalize_work_ref(args.into), "who": args.who or detect_who()}
     if args.why:
         body["why"] = args.why
-    out(api_call(args.api, "POST", f"/pm/work/{args.work_id}/merge", body))
+    out(api_call(args.api, "POST", f"/pm/work/{quote(normalize_work_ref(args.work_id))}/merge", body))
 
 
 def cmd_handoff(args: argparse.Namespace) -> None:
     who = args.who or detect_who()
-    wid = args.work_id.strip()
+    wid = normalize_work_ref(args.work_id)
     assignee = args.to.strip() or "Alex"
     body: dict[str, Any] = {
         "who": who, "work_state": "active", "assignee_type": "human", "assignee": assignee,
         "waiting_on": args.waiting_on.strip(), "outcome_summary": args.summary.strip(), "confidence": 1.0,
     }
     if args.parent is not None:
-        body["parent_id"] = args.parent.strip() or None
-    res: dict[str, Any] = {"ok": True, "work": api_call(args.api, "PATCH", f"/pm/work/{wid}", body)}
+        body["parent_id"] = normalize_work_ref(args.parent) or None
+    patched = api_call(args.api, "PATCH", f"/pm/work/{quote(wid)}", body)
+    canonical_id = str((patched.get("work") if isinstance(patched, dict) and isinstance(patched.get("work"), dict) else patched).get("id") or wid) if isinstance(patched, dict) else wid
+    res: dict[str, Any] = {"ok": True, "work": patched}
     if args.session:
         sid, suid, sharn = ensure_session(args.api, args.session, who=who)
         res["session_link"] = api_call(args.api, "POST", "/pm/links", link_body(
-            who, sid, wid, args.evidence or f"Handed off to {assignee}: {args.waiting_on.strip()}"))
+            who, sid, canonical_id, args.evidence or f"Handed off to {assignee}: {args.waiting_on.strip()}"))
         api_call(args.api, "PATCH", f"/pm/sessions/{sid}/current-work", {"work_id": None, "who": who})
         bind_session(suid, sid, sharn, None, session_state(args.api, sid)["tasks"])
     else:
-        mirror_work_update(wid, res["work"] if isinstance(res["work"], dict) else {}, cleared=True)
+        mirror_work_update(canonical_id, res["work"] if isinstance(res["work"], dict) else {}, cleared=True)
     if args.message:
         res["message_link"] = api_call(args.api, "POST", "/pm/links", link_body(
-            who, args.message.strip(), wid, args.evidence or f"Handoff to {assignee}: {args.waiting_on.strip()}"))
+            who, args.message.strip(), canonical_id, args.evidence or f"Handoff to {assignee}: {args.waiting_on.strip()}"))
     out(res)
 
 
@@ -943,11 +976,11 @@ def cmd_classify(args: argparse.Namespace) -> None:
 def _task_flags(sub: argparse.ArgumentParser, *, title_required: bool = False) -> None:
     """Flags of the commands that create or bind a task: `create`, `register`, `switch`."""
     if not title_required:
-        sub.add_argument("--work", help="Existing task UUID to link/activate")
+        sub.add_argument("--work", help="Existing task code (e.g. AGNT-101) or UUID to link/activate")
     sub.add_argument("--title", required=title_required, help="New task title")
     sub.add_argument("--type", default="task", choices=("task", "idea", "experiment", "project", "epic"))
     sub.add_argument("--kind", choices=TASK_KINDS, help=f"Task kind, required for a new task: {', '.join(TASK_KINDS)}")
-    sub.add_argument("--parent", help="Active Epic or Project UUID")
+    sub.add_argument("--parent", help="Active Epic or Project code (e.g. AGNT-1) or UUID")
     sub.add_argument("--state", default="active", choices=WORK_STATES)
     sub.add_argument("--who", help="Agent identity (e.g. agent/agy, agent/claude, agent/codex)")
     sub.add_argument("--assignee", help="Explicit assignee name")
@@ -1010,8 +1043,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--link-id", help="Existing sessions.links UUID to update")
     s.add_argument("--session", help="Session UUID or conversation UID")
     s.add_argument("--message", help="Message UUID (2002...) to pin exact start/end turn")
-    s.add_argument("--work", help="Target work UUID")
-    s.add_argument("--to", help="Reassign target work UUID")
+    s.add_argument("--work", help="Target work code (e.g. AGNT-101) or UUID")
+    s.add_argument("--to", help="Reassign target work code or UUID")
     s.add_argument("--ruling", choices=("approve", "reject"))
     s.add_argument("--who")
     s.add_argument("--evidence", default="")
@@ -1074,8 +1107,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_file_link)
 
     s = sub.add_parser("merge", help="Merge a duplicate task into another task")
-    s.add_argument("work_id")
-    s.add_argument("--into", required=True, help="Target work UUID")
+    s.add_argument("work_id", help="Source work code (e.g. AGNT-101) or UUID")
+    s.add_argument("--into", required=True, help="Target work code (e.g. AGNT-42) or UUID")
     s.add_argument("--who")
     s.add_argument("--why")
     s.set_defaults(func=cmd_merge)
