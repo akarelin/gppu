@@ -541,26 +541,29 @@ def create_payload(args: argparse.Namespace, sid: str | None, agent: dict[str, A
 
 def cmd_overview(args: argparse.Namespace) -> None:
     items = api_call(args.api, "GET", "/pm/work?status=active&limit=200").get("items") or []
-    containers = [x for x in items if x.get("type") in ("epic", "project")]
+    projects = [x for x in items if x.get("type") in ("epic", "project")]
     open_tasks = [x for x in items if x.get("type") not in ("epic", "project")
                   and str(x.get("work_state") or "active").lower() not in ("completed", "abandoned", "superseded")]
     if args.json:
-        return out({"containers": containers, "open_tasks": open_tasks[:40]})
-    print("Active Epics & Projects (closed hierarchy):")
-    for c in sorted(containers, key=lambda r: str(r.get("path") or r.get("display_name") or "").lower()):
-        print(f"  [{c['type']}] {c['id']}  {c.get('path') or c.get('display_name')}")
+        return out({"projects": projects, "containers": projects, "open_tasks": open_tasks[:40]})
+    print("Active Projects & Epics (closed hierarchy):")
+    for p_item in sorted(projects, key=lambda r: str(r.get("path") or r.get("display_name") or "").lower()):
+        print(f"  [{p_item['type']}] {p_item['id']}  {p_item.get('path') or p_item.get('display_name')}")
     print("\nOpen Active Tasks (top 25):")
     for t in open_tasks[:25]:
         print(f"  {t['id']}  [{t.get('work_state') or t.get('status')} | {t.get('assignee') or 'unassigned'}]  {t.get('path') or t.get('display_name')}")
 
 
-def cmd_containers(args: argparse.Namespace) -> None:
+def cmd_projects(args: argparse.Namespace) -> None:
     rows = [x for x in api_call(args.api, "GET", "/pm/work?status=active&limit=300").get("items") or [] if x.get("type") in ("epic", "project")]
     rows.sort(key=lambda r: str(r.get("path") or r.get("display_name") or "").lower())
     if args.json:
         return out(rows)
     for r in rows:
         print(f"{r['id']}\t{r['type']}\t{r.get('path') or r.get('display_name')}")
+
+
+cmd_containers = cmd_projects
 
 
 def cmd_search(args: argparse.Namespace) -> None:
@@ -965,7 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-dir", help="Directory of task_state.json (default: LD_TASK_STATE_DIR, else the user cache)")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("containers", help="List active Epics and Projects").set_defaults(func=cmd_containers)
+    sub.add_parser("projects", aliases=["containers"], help="List active Projects and Epics").set_defaults(func=cmd_projects)
 
     s = sub.add_parser("search", help="Search existing tasks in d26")
     s.add_argument("query")

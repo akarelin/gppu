@@ -387,3 +387,21 @@ def test_harness_prefixed_session_uid_is_normalized_everywhere(tmp_path, capsys,
     assert (sid_new, suid_new, sharn_new) == ("20010101-0000-8000-8000-000000000099", new_uid, "agy")
     posted = [b for m, p, b in ld.calls if p == "/sessions/live-ingest"]
     assert posted[-1]["session_uid"] == new_uid and posted[-1]["harness"] == "agy"
+
+
+def test_projects_subcommand_and_containers_alias(capsys, ld):
+    ld.routes[("GET", "/pm/work")] = {
+        "items": [
+            {"id": "e1", "type": "epic", "path": "Infrastructure"},
+            {"id": "p1", "type": "project", "path": "Infrastructure > Hosts"},
+            {"id": "t1", "type": "task", "path": "Infrastructure > Hosts > Fix thing"},
+        ]
+    }
+    code1, out1, err1 = _task(capsys, "--api", ld.url, "projects")
+    code2, out2, err2 = _task(capsys, "--api", ld.url, "containers")
+    assert (code1, err1) == (0, "")
+    assert (code2, err2) == (0, "")
+    assert out1 == out2
+    assert "e1\tepic\tInfrastructure" in out1
+    assert "p1\tproject\tInfrastructure > Hosts" in out1
+    assert "t1" not in out1
