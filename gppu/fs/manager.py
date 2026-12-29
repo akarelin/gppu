@@ -39,6 +39,11 @@ DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 FS_ROLLUP_SOFT_TTL_S: float = 300.0
 FS_ROLLUP_HARD_TTL_S: float = 1800.0
 FS_ROLLUP_RETRY_S: float = 180.0
+FS_READ_CACHE_SOFT_TTL_S: float = 60.0
+FS_READ_CACHE_HARD_TTL_S: float = 600.0
+FS_IGNORED_CACHE_SOFT_TTL_S: float = 30.0
+FS_IGNORED_CACHE_HARD_TTL_S: float = 300.0
+FS_READ_WATERMARK_MIN_AGE_S: float = 15.0
 FS_ROLLUP_CACHE_TABLE_KEY: str = "fs_indexer:rollup"
 FS_INDEXER_ROLLUP_MV: str = "cache.mv_fs_indexer_rollup"
 _FS_INDEXER_MV_ADVISORY_LOCK_KEY: int = 847291043
@@ -63,6 +68,13 @@ _FS_ROLLUP_CACHE: dict[str, dict[str, Any]] = {}
 _FS_ROLLUP_INFLIGHT: dict[str, threading.Event] = {}
 _FS_MV_REFRESH_INFLIGHT: set[str] = set()
 _FS_ROLLUP_ERRORS: dict[str, tuple[float, str]] = {}
+
+_FS_READ_CACHE_LOCK = threading.Lock()
+_FS_READ_CACHE: dict[tuple[str, Any], dict[str, Any]] = {}
+_FS_READ_INFLIGHT: dict[tuple[str, Any], threading.Event] = {}
+_FS_READ_WM_CHECKED: dict[tuple[str, Any], float] = {}
+_FS_READ_RENEWING: set[tuple[str, Any]] = set()
+_FS_READ_EPOCH: dict[str, int] = {}
 
 INACTIVE_MASK = int(INACTIVE)          # 20: deleted | archived (operational lookups keep hidden/system effect=Full)
 OUT_OF_SIGHT_MASK = int(OUT_OF_SIGHT)  # 30: system | deleted | hidden | archived (default UI visibility)
@@ -535,8 +547,26 @@ def _exec_rows_with_pg_settings(
         return rows
 
 
+def invalidate_fileindexer_read_caches(cache_key: str | None = None) -> None:
+    """Clear in-memory SWR read caches (`locations`, root `children`, `ignored`) for one DB key or all."""
+    with _FS_READ_CACHE_LOCK:
+        if cache_key is None:
+            for k in list(_FS_READ_EPOCH.keys()):
+                _FS_READ_EPOCH[k] = _FS_READ_EPOCH.get(k, 0) + 1
+            for db_k, _ in list(_FS_READ_CACHE.keys()):
+                _FS_READ_EPOCH[db_k] = _FS_READ_EPOCH.get(db_k, 0) + 1
+            _FS_READ_CACHE.clear()
+            _FS_READ_WM_CHECKED.clear()
+        else:
+            _FS_READ_EPOCH[cache_key] = _FS_READ_EPOCH.get(cache_key, 0) + 1
+            for full_k in [k for k in _FS_READ_CACHE if k[0] == cache_key]:
+                _FS_READ_CACHE.pop(full_k, None)
+            for full_k in [k for k in _FS_READ_WM_CHECKED if k[0] == cache_key]:
+                _FS_READ_WM_CHECKED.pop(full_k, None)
+
+
 def invalidate_fileindexer_cache(cache_key: str | None = None) -> None:
-    """Clear in-memory estate-wide `fs.files` rollup snapshots and error state (one DB key or all)."""
+    """Clear in-memory estate-wide `fs.files` rollup snapshots, read caches, and error state (one DB key or all)."""
     with _FS_ROLLUP_LOCK:
         if cache_key is None:
             _FS_ROLLUP_CACHE.clear()
@@ -544,6 +574,190 @@ def invalidate_fileindexer_cache(cache_key: str | None = None) -> None:
         else:
             _FS_ROLLUP_CACHE.pop(cache_key, None)
             _FS_ROLLUP_ERRORS.pop(cache_key, None)
+    invalidate_fileindexer_read_caches(cache_key)
+
+
+def _fs_locations_watermark(con: Any) -> tuple[Any, ...] | None:
+    """Fast watermark over `fs.locations` + `fs.links(synced_to)` for out-of-band change detection."""
+    if _pg_cache_key(con) is None:
+        return None
+    row = _exec_one(
+        con,
+        """
+        SELECT
+            (SELECT max(updated) FROM ONLY fs.locations) AS loc_u,
+            (SELECT count(*)::int FROM ONLY fs.locations
+              WHERE status IS DISTINCT FROM 'rejected' AND (coalesce(flags, 0) & %s) = 0) AS loc_c,
+            (SELECT max(updated) FROM ONLY fs.links WHERE type = 'synced_to') AS sync_u
+        """,
+        (OUT_OF_SIGHT_MASK,),
+    )
+    if not row:
+        return None
+    return (row.get("loc_u"), row.get("loc_c"), row.get("sync_u"))
+
+
+def _fs_ignored_watermark(con: Any) -> tuple[Any, ...] | None:
+    """Sub-millisecond watermark over partial `manual_ignore` indexes on `fs.files` and `fs.locations`."""
+    if _pg_cache_key(con) is None:
+        return None
+    row = _exec_one(
+        con,
+        """
+        SELECT
+            (SELECT count(*)::int FROM ONLY fs.files
+              WHERE coalesce((data->>'manual_ignore')::boolean, false)
+                AND status IS DISTINCT FROM 'rejected'
+                AND (coalesce(flags, 0) & %s) = 0
+                AND meta->>'uri' IS NOT NULL) AS f_c,
+            (SELECT max(updated) FROM ONLY fs.files
+              WHERE coalesce((data->>'manual_ignore')::boolean, false)
+                AND status IS DISTINCT FROM 'rejected'
+                AND (coalesce(flags, 0) & %s) = 0
+                AND meta->>'uri' IS NOT NULL) AS f_u,
+            (SELECT count(*)::int FROM ONLY fs.locations
+              WHERE coalesce((data->>'manual_ignore')::boolean, false)
+                AND status IS DISTINCT FROM 'rejected'
+                AND (coalesce(flags, 0) & %s) = 0
+                AND meta->>'uri' IS NOT NULL) AS l_c,
+            (SELECT max(updated) FROM ONLY fs.locations
+              WHERE coalesce((data->>'manual_ignore')::boolean, false)
+                AND status IS DISTINCT FROM 'rejected'
+                AND (coalesce(flags, 0) & %s) = 0
+                AND meta->>'uri' IS NOT NULL) AS l_u
+        """,
+        (INACTIVE_MASK, INACTIVE_MASK, INACTIVE_MASK, INACTIVE_MASK),
+    )
+    if not row:
+        return None
+    return (row.get("f_c"), row.get("f_u"), row.get("l_c"), row.get("l_u"))
+
+
+def _fi_swr_get_or_compute(
+    db_key: str,
+    entry_key: Any,
+    *,
+    loader: Callable[[], tuple[tuple[Any, ...] | None, Any]],
+    watermark_loader: Callable[[], tuple[Any, ...] | None] | None = None,
+    soft_ttl_s: float = FS_READ_CACHE_SOFT_TTL_S,
+    hard_ttl_s: float = FS_READ_CACHE_HARD_TTL_S,
+    refresh: bool = False,
+) -> Any:
+    """Thread-safe watermarked SWR cache with single-flight coalescing and non-blocking background refresh."""
+    full_key = (db_key, entry_key)
+    now_m = time.monotonic()
+
+    bg_task: tuple[threading.Event, int] | None = None
+    cached_entry: dict[str, Any] | None = None
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
+    start_epoch = 0
+
+    with _FS_READ_CACHE_LOCK:
+        entry = _FS_READ_CACHE.get(full_key)
+        cur_epoch = _FS_READ_EPOCH.get(db_key, 0)
+        if entry is not None and not refresh:
+            age = now_m - float(entry["ts"])
+            if age < soft_ttl_s:
+                cached_entry = entry
+            elif age < hard_ttl_s:
+                cached_entry = entry
+                if full_key not in _FS_READ_INFLIGHT:
+                    ev = threading.Event()
+                    _FS_READ_INFLIGHT[full_key] = ev
+                    bg_task = (ev, cur_epoch)
+        if cached_entry is None:
+            if full_key in _FS_READ_INFLIGHT and not refresh:
+                wait_ev = _FS_READ_INFLIGHT[full_key]
+            else:
+                own_ev = threading.Event()
+                _FS_READ_INFLIGHT[full_key] = own_ev
+                start_epoch = cur_epoch
+
+    if bg_task is not None and cached_entry is not None:
+        bg_ev, bg_epoch = bg_task
+
+        def _bg_refresh() -> None:
+            try:
+                wm, data = loader()
+                done_m = time.monotonic()
+                with _FS_READ_CACHE_LOCK:
+                    if _FS_READ_EPOCH.get(db_key, 0) == bg_epoch:
+                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                        _FS_READ_WM_CHECKED[full_key] = done_m
+            except Exception as exc:  # noqa: BLE001 - background thread logs and retries on next read
+                _LOG.warning("FileIndexer SWR refresh failed for %r: %s", entry_key, exc)
+            finally:
+                with _FS_READ_CACHE_LOCK:
+                    if _FS_READ_INFLIGHT.get(full_key) is bg_ev:
+                        _FS_READ_INFLIGHT.pop(full_key, None)
+                bg_ev.set()
+
+        threading.Thread(target=_bg_refresh, daemon=True, name="gppu-fi-swr-bg").start()
+        return cached_entry["data"]
+
+    if cached_entry is not None:
+        age = now_m - float(cached_entry["ts"])
+        if watermark_loader is not None and FS_READ_WATERMARK_MIN_AGE_S <= age < soft_ttl_s:
+            should_probe = False
+            with _FS_READ_CACHE_LOCK:
+                last_chk = _FS_READ_WM_CHECKED.get(full_key, 0.0)
+                if (now_m - last_chk) >= FS_READ_WATERMARK_MIN_AGE_S and full_key not in _FS_READ_RENEWING:
+                    _FS_READ_WM_CHECKED[full_key] = now_m
+                    should_probe = True
+            if should_probe:
+                try:
+                    live_wm = watermark_loader()
+                except Exception as exc:  # noqa: BLE001 - best-effort watermark check
+                    _LOG.warning("FileIndexer watermark probe failed for %r: %s", entry_key, exc)
+                    live_wm = None
+                if live_wm is not None and live_wm != cached_entry.get("wm"):
+                    with _FS_READ_CACHE_LOCK:
+                        start_renew = full_key not in _FS_READ_RENEWING
+                        if start_renew:
+                            _FS_READ_RENEWING.add(full_key)
+                            renew_epoch = _FS_READ_EPOCH.get(db_key, 0)
+                    if start_renew:
+                        def _wm_renew() -> None:
+                            try:
+                                wm, data = loader()
+                                done_m = time.monotonic()
+                                with _FS_READ_CACHE_LOCK:
+                                    if _FS_READ_EPOCH.get(db_key, 0) == renew_epoch:
+                                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                                        _FS_READ_WM_CHECKED[full_key] = done_m
+                            except Exception as exc:  # noqa: BLE001
+                                _LOG.warning("FileIndexer watermark renew failed for %r: %s", entry_key, exc)
+                            finally:
+                                with _FS_READ_CACHE_LOCK:
+                                    _FS_READ_RENEWING.discard(full_key)
+
+                        threading.Thread(target=_wm_renew, daemon=True, name="gppu-fi-wm-renew").start()
+        return cached_entry["data"]
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=35.0)
+        with _FS_READ_CACHE_LOCK:
+            entry = _FS_READ_CACHE.get(full_key)
+            if entry is not None:
+                return entry["data"]
+        _, data = loader()
+        return data
+
+    assert own_ev is not None
+    try:
+        wm, data = loader()
+        done_m = time.monotonic()
+        with _FS_READ_CACHE_LOCK:
+            if _FS_READ_EPOCH.get(db_key, 0) == start_epoch:
+                _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                _FS_READ_WM_CHECKED[full_key] = done_m
+        return data
+    finally:
+        with _FS_READ_CACHE_LOCK:
+            if _FS_READ_INFLIGHT.get(full_key) is own_ev:
+                _FS_READ_INFLIGHT.pop(full_key, None)
+        own_ev.set()
 
 
 class _RollupResult(NamedTuple):
@@ -1329,33 +1543,51 @@ def fileindexer_stats(
 def _catalog_children_map(loc_by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
     """Map catalog Location IDs (e.g. `lrc://...`) to library Location IDs referencing them via `data.catalog_uri`."""
     by_uri = {
-        str(row.get("uri") or "").rstrip("/").casefold(): lid
+        str(uri).rstrip("/").casefold(): lid
         for lid, row in loc_by_id.items()
-        if row.get("uri")
+        if (uri := row.get("uri"))
     }
     linked: dict[str, list[str]] = defaultdict(list)
     for lid, row in loc_by_id.items():
-        data = row.get("data") if isinstance(row.get("data"), Mapping) else {}
-        cat_uri = str(data.get("catalog_uri") or "").rstrip("/").casefold()
-        cat_id = by_uri.get(cat_uri) if cat_uri else None
-        if cat_id and cat_id != lid and lid not in linked[cat_id]:
-            linked[cat_id].append(lid)
+        raw_d = row.get("data")
+        if type(raw_d) is dict or isinstance(raw_d, Mapping):
+            raw_cat = raw_d.get("catalog_uri")
+            if raw_cat:
+                cat_id = by_uri.get(str(raw_cat).rstrip("/").casefold())
+                if cat_id and cat_id != lid and lid not in linked[cat_id]:
+                    linked[cat_id].append(lid)
     return linked
 
 
-def _descendant_location_ids(loc_by_id: Mapping[str, Mapping[str, Any]], root_id: str) -> set[str]:
+def _build_location_children_map(
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    cat_children: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str | None, list[str]]:
+    """Build parent -> child Location IDs adjacency map once per call (including catalog links)."""
     children_map: dict[str | None, list[str]] = defaultdict(list)
     for lid, row in loc_by_id.items():
         children_map[row.get("parent_id")].append(lid)
-    for cat_id, lib_ids in _catalog_children_map(loc_by_id).items():
+    resolved_cat = _catalog_children_map(loc_by_id) if cat_children is None else cat_children
+    for cat_id, lib_ids in resolved_cat.items():
+        bucket = children_map[cat_id]
         for lib_id in lib_ids:
-            if lib_id not in children_map[cat_id]:
-                children_map[cat_id].append(lib_id)
+            if lib_id not in bucket:
+                bucket.append(lib_id)
+    return children_map
+
+
+def _descendant_location_ids(
+    loc_by_id: Mapping[str, Mapping[str, Any]],
+    root_id: str,
+    *,
+    children_map: Mapping[str | None, Sequence[str]] | None = None,
+) -> set[str]:
+    cmap = _build_location_children_map(loc_by_id) if children_map is None else children_map
     seen: set[str] = {root_id}
     stack = [root_id]
     while stack:
         cur = stack.pop()
-        for child in children_map.get(cur, ()):
+        for child in cmap.get(cur, ()):
             if child not in seen:
                 seen.add(child)
                 stack.append(child)
@@ -1430,10 +1662,21 @@ def _subtree_location_aggs_from_rollup(
     rollup: Mapping[str, Any],
     *,
     include_types: bool = False,
+    children_map: Mapping[str | None, Sequence[str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-location subtree totals (and optional `type_counts`) from the cached `fs.files` rollup."""
+    cmap = _build_location_children_map(loc_by_id) if children_map is None else children_map
+    desc_memo: dict[str, set[str]] = {}
+
+    def _desc(lid: str) -> set[str]:
+        hit = desc_memo.get(lid)
+        if hit is None:
+            hit = _descendant_location_ids(loc_by_id, lid, children_map=cmap)
+            desc_memo[lid] = hit
+        return hit
+
     desc_by_target: dict[str, set[str]] = {
-        tid: _descendant_location_ids(loc_by_id, tid)
+        tid: _desc(tid)
         for tid in target_loc_ids
         if tid in loc_by_id
     }
@@ -1509,7 +1752,7 @@ def _subtree_location_aggs_from_rollup(
             sinfo = synced_map.get(lid)
             sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
             if sid and sid in loc_by_id:
-                remote_desc = _descendant_location_ids(loc_by_id, sid)
+                remote_desc = _desc(sid)
                 r_files = sum(per_loc.get(rid, {}).get("files", 0) for rid in remote_desc)
                 r_bytes = sum(per_loc.get(rid, {}).get("bytes", 0) for rid in remote_desc)
                 r_folders = sum(per_loc.get(rid, {}).get("folders", 0) for rid in remote_desc)
@@ -1556,12 +1799,14 @@ def _subtree_location_aggs(
     *,
     include_types: bool = False,
     refresh_connect: Callable[[], AbstractContextManager[Any]] | None = None,
+    children_map: Mapping[str | None, Sequence[str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate folders, files, bytes, sessions, span, and direct-child presence across each location's full subtree,
     following `synced_to` links to canonical remote targets without double-counting."""
     if not target_loc_ids:
         return {}
     synced_map = synced_by_from or {}
+    cmap = _build_location_children_map(loc_by_id) if children_map is None else children_map
     if _pg_cache_key(con) is not None:
         rollup = _get_fs_files_rollup(con, refresh=False, refresh_connect=refresh_connect)
         if not rollup.get("enriched"):
@@ -1574,9 +1819,19 @@ def _subtree_location_aggs(
                 synced_map,
                 rollup,
                 include_types=include_types,
+                children_map=cmap,
             )
+    desc_memo: dict[str, set[str]] = {}
+
+    def _desc(lid: str) -> set[str]:
+        hit = desc_memo.get(lid)
+        if hit is None:
+            hit = _descendant_location_ids(loc_by_id, lid, children_map=cmap)
+            desc_memo[lid] = hit
+        return hit
+
     desc_by_target: dict[str, set[str]] = {
-        tid: _descendant_location_ids(loc_by_id, tid)
+        tid: _desc(tid)
         for tid in target_loc_ids
         if tid in loc_by_id
     }
@@ -1587,7 +1842,7 @@ def _subtree_location_aggs(
             sinfo = synced_map.get(lid)
             sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
             if sid and sid in loc_by_id:
-                query_ids.update(_descendant_location_ids(loc_by_id, sid))
+                query_ids.update(_desc(sid))
     all_loc_ids = sorted(query_ids)
     if not all_loc_ids:
         return {}
@@ -1667,7 +1922,7 @@ def _subtree_location_aggs(
             sinfo = synced_map.get(lid)
             sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
             if sid and sid in loc_by_id:
-                remote_desc = _descendant_location_ids(loc_by_id, sid)
+                remote_desc = _desc(sid)
                 r_files = sum(per_loc.get(rid, {}).get("files", 0) for rid in remote_desc)
                 r_bytes = sum(per_loc.get(rid, {}).get("bytes", 0) for rid in remote_desc)
                 r_folders = sum(per_loc.get(rid, {}).get("folders", 0) for rid in remote_desc)
@@ -2522,6 +2777,7 @@ def fileindexer_children(
         return entries
 
     cat_children = _catalog_children_map(loc_by_id)
+    desc_cmap = _build_location_children_map(loc_by_id, cat_children=cat_children)
 
     if location and location in CATALOG_GROUP_BY_ID:
         cat_key, _group_label = CATALOG_GROUP_BY_ID[location]
@@ -2533,6 +2789,7 @@ def fileindexer_children(
             [str(r["id"]) for r in members],
             synced_map,
             refresh_connect=refresh_connect,
+            children_map=desc_cmap,
         )
         return [
             _location_entry_dict(
@@ -2561,6 +2818,7 @@ def fileindexer_children(
             [str(r["id"]) for r in child_locs],
             synced_map,
             refresh_connect=refresh_connect,
+            children_map=desc_cmap,
         )
         entries = [
             _location_entry_dict(
@@ -2706,6 +2964,7 @@ def fileindexer_children(
             [str(r["id"]) for r in selected],
             synced_map,
             refresh_connect=refresh_connect,
+            children_map=desc_cmap,
         )
         return [
             _location_entry_dict(
@@ -2724,6 +2983,7 @@ def fileindexer_children(
         [str(r["id"]) for r in tops],
         synced_map,
         refresh_connect=refresh_connect,
+        children_map=desc_cmap,
     )
     grouped: dict[str, list[dict[str, Any]]] = {"workstation": [], "server": [], "cloud": []}
     for r in tops:
@@ -2736,7 +2996,7 @@ def fileindexer_children(
         for r in members:
             rid = str(r["id"])
             if rid not in cat_children:
-                sibling_non_cat_descs.update(_descendant_location_ids(loc_by_id, rid))
+                sibling_non_cat_descs.update(_descendant_location_ids(loc_by_id, rid, children_map=desc_cmap))
         m_aggs = [
             top_aggs[str(r["id"])]
             for r in members
@@ -2967,12 +3227,13 @@ def fileindexer_search(
     scope_uris: list[str] = []
     if location and str(location).strip():
         root_lid = _resolve_location_id(loc_by_id, str(location).strip())
-        scope_ids = set(_descendant_location_ids(loc_by_id, root_lid))
+        search_cmap = _build_location_children_map(loc_by_id)
+        scope_ids = set(_descendant_location_ids(loc_by_id, root_lid, children_map=search_cmap))
         for sid_src in list(scope_ids):
             sinfo = synced_map.get(sid_src)
             sid = str(sinfo["id"]) if sinfo and sinfo.get("id") else None
             if sid and sid in loc_by_id:
-                scope_ids.update(_descendant_location_ids(loc_by_id, sid))
+                scope_ids.update(_descendant_location_ids(loc_by_id, sid, children_map=search_cmap))
         scope_uris = sorted({
             str(loc_by_id[i].get("uri") or "").rstrip("/").casefold()
             for i in scope_ids
@@ -3175,6 +3436,7 @@ def set_folder_ignored(
                 "UPDATE ONLY fs.locations SET data = coalesce(data, '{}'::jsonb) - 'manual_ignore' - 'ignored', updated = now() WHERE id = %s::uuid",
                 (loc_match["id"],),
             )
+        invalidate_fileindexer_read_caches(_pg_cache_key(con))
         return {"ok": True, "id": str(loc_match["id"]), "uri": str(loc_match["uri"]), "ignored": bool(ignored), "target": "location"}
 
     file_match = _exec_one(
@@ -3201,6 +3463,7 @@ def set_folder_ignored(
                 "UPDATE ONLY fs.files SET data = coalesce(data, '{}'::jsonb) - 'manual_ignore' - 'ignored', updated = now() WHERE id = %s::uuid",
                 (file_match["id"],),
             )
+        invalidate_fileindexer_read_caches(_pg_cache_key(con))
         return {"ok": True, "id": str(file_match["id"]), "uri": str(file_match["uri"]), "ignored": bool(ignored), "target": "folder"}
 
     if not ignored:
@@ -3260,6 +3523,7 @@ def set_folder_ignored(
         """,
         (new_id, parent_id, json.dumps(data_payload), json.dumps(meta_payload)),
     )
+    invalidate_fileindexer_read_caches(_pg_cache_key(con))
     return {"ok": True, "id": new_id, "uri": canonical, "ignored": True, "target": "folder"}
 
 
@@ -3761,17 +4025,151 @@ def register_fileindexer_routes(
     from fastapi import Body, HTTPException, Query
 
     base = "/" + prefix.strip("/")
-
-    @app.get(f"{base}/locations")
-    def fi_locations() -> dict[str, Any]:
-        with connect() as con:
-            return list_fs_locations(con)
+    _pg_probe: dict[str, Any] = {"key": _UNSET}
 
     def _commit_if_writable(con: Any) -> None:
         if not getattr(con, "autocommit", False) and not _is_readonly_conn(con):
             commit_fn = getattr(con, "commit", None)
             if callable(commit_fn):
                 commit_fn()
+
+    def _resolve_app_db_key() -> str | None:
+        cur = _pg_probe["key"]
+        if cur is not _UNSET:
+            return cur
+        with connect() as probe_con:
+            key = _pg_cache_key(probe_con)
+        _pg_probe["key"] = key
+        return key
+
+    def _load_locations_cached(*, refresh: bool = False) -> dict[str, Any]:
+        db_key = _resolve_app_db_key()
+        if db_key is None:
+            with connect() as con:
+                return list_fs_locations(con)
+
+        def _loader() -> tuple[tuple[Any, ...] | None, dict[str, Any]]:
+            with connect() as con:
+                wm = _fs_locations_watermark(con)
+                payload = list_fs_locations(con)
+                return wm, payload
+
+        def _wm() -> tuple[Any, ...] | None:
+            with connect() as con:
+                return _fs_locations_watermark(con)
+
+        return _fi_swr_get_or_compute(
+            db_key,
+            "locations",
+            loader=_loader,
+            watermark_loader=_wm,
+            soft_ttl_s=FS_READ_CACHE_SOFT_TTL_S,
+            hard_ttl_s=FS_READ_CACHE_HARD_TTL_S,
+            refresh=refresh,
+        )
+
+    def _load_children_root_cached(
+        *,
+        view: str,
+        host: str | None,
+        limit: int,
+        refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        db_key = _resolve_app_db_key()
+        if db_key is None:
+            with connect() as con:
+                res = fileindexer_children(
+                    con,
+                    location="",
+                    folder="",
+                    view=view,
+                    host=host,
+                    limit=limit,
+                    refresh_connect=connect,
+                )
+                _commit_if_writable(con)
+                return res
+
+        norm_view = str(view or "host").strip().lower()
+        norm_host = _local_host(host) if norm_view == "host" else ""
+
+        def _loader() -> tuple[tuple[Any, ...] | None, list[dict[str, Any]]]:
+            with connect() as con:
+                wm = _fs_locations_watermark(con)
+                res = fileindexer_children(
+                    con,
+                    location="",
+                    folder="",
+                    view=view,
+                    host=host,
+                    limit=limit,
+                    refresh_connect=connect,
+                )
+                _commit_if_writable(con)
+                return wm, res
+
+        def _wm() -> tuple[Any, ...] | None:
+            with connect() as con:
+                return _fs_locations_watermark(con)
+
+        return _fi_swr_get_or_compute(
+            db_key,
+            ("children_root", norm_view, norm_host),
+            loader=_loader,
+            watermark_loader=_wm,
+            soft_ttl_s=FS_READ_CACHE_SOFT_TTL_S,
+            hard_ttl_s=FS_READ_CACHE_HARD_TTL_S,
+            refresh=refresh,
+        )
+
+    def _load_ignored_cached(*, refresh: bool = False) -> dict[str, Any]:
+        db_key = _resolve_app_db_key()
+        if db_key is None:
+            with connect() as con:
+                uris = list_ignored_uris(con)
+                return {
+                    "total": len(uris),
+                    "uris": uris,
+                    "items": [{"id": u, "uri": u, "title": u} for u in uris],
+                }
+
+        def _loader() -> tuple[tuple[Any, ...] | None, dict[str, Any]]:
+            with connect() as con:
+                wm = _fs_ignored_watermark(con)
+                uris = list_ignored_uris(con)
+                payload = {
+                    "total": len(uris),
+                    "uris": uris,
+                    "items": [{"id": u, "uri": u, "title": u} for u in uris],
+                }
+                return wm, payload
+
+        def _wm() -> tuple[Any, ...] | None:
+            with connect() as con:
+                return _fs_ignored_watermark(con)
+
+        return _fi_swr_get_or_compute(
+            db_key,
+            "ignored",
+            loader=_loader,
+            watermark_loader=_wm,
+            soft_ttl_s=FS_IGNORED_CACHE_SOFT_TTL_S,
+            hard_ttl_s=FS_IGNORED_CACHE_HARD_TTL_S,
+            refresh=refresh,
+        )
+
+    @app.get(f"{base}/locations")
+    def fi_locations(
+        limit: int | None = Query(None, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        full = _load_locations_cached(refresh=refresh)
+        if limit is None and offset == 0:
+            return full
+        all_items = full.get("items") or []
+        sliced = all_items[offset : offset + limit] if limit is not None else all_items[offset:]
+        return {"total": int(full.get("total", len(all_items))), "items": sliced}
 
     @app.get(f"{base}/stats")
     def fi_stats(refresh: bool = False) -> dict[str, Any]:
@@ -3797,9 +4195,23 @@ def register_fileindexer_routes(
             _get_fs_files_rollup(con, refresh=False, refresh_connect=connect)
             _commit_if_writable(con)
 
+    def _warm_fileindexer_catalog() -> None:
+        _load_locations_cached(refresh=False)
+        _load_children_root_cached(view="catalog", host=None, limit=500, refresh=False)
+        _load_ignored_cached(refresh=False)
+
+    def _invalidate_fileindexer_caches() -> None:
+        db_key = _pg_probe["key"]
+        if db_key is _UNSET or db_key is None:
+            invalidate_fileindexer_read_caches()
+        else:
+            invalidate_fileindexer_read_caches(db_key)
+
     state = getattr(app, "state", None)
     if state is not None:
         state.warm_fileindexer_progress = _warm_fileindexer_rollup
+        state.warm_fileindexer_catalog = _warm_fileindexer_catalog
+        state.invalidate_fileindexer_caches = _invalidate_fileindexer_caches
 
     @app.get(f"{base}/children")
     def fi_children(
@@ -3808,8 +4220,11 @@ def register_fileindexer_routes(
         view: str = "host",
         host: str | None = None,
         limit: int = Query(500, ge=1, le=2000),
+        refresh: bool = False,
     ) -> list[dict[str, Any]]:
         try:
+            if not location and not folder:
+                return _load_children_root_cached(view=view, host=host, limit=limit, refresh=refresh)
             with connect() as con:
                 res = fileindexer_children(
                     con,
@@ -3877,14 +4292,22 @@ def register_fileindexer_routes(
             raise HTTPException(404, str(exc)) from exc
 
     @app.get(f"{base}/ignored")
-    def fi_ignored() -> dict[str, Any]:
-        with connect() as con:
-            uris = list_ignored_uris(con)
-            return {
-                "total": len(uris),
-                "uris": uris,
-                "items": [{"id": u, "uri": u, "title": u} for u in uris],
-            }
+    def fi_ignored(
+        limit: int | None = Query(None, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        full = _load_ignored_cached(refresh=refresh)
+        if limit is None and offset == 0:
+            return full
+        uris = full.get("uris") or []
+        items = full.get("items") or []
+        end = offset + limit if limit is not None else None
+        return {
+            "total": int(full.get("total", len(uris))),
+            "uris": uris[offset:end],
+            "items": items[offset:end],
+        }
 
     @app.post(f"{base}/ignore")
     def fi_set_ignore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -3896,10 +4319,12 @@ def register_fileindexer_routes(
             with connect() as con:
                 if getattr(con, "autocommit", False):
                     with con.transaction():
-                        return set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
-                result = set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
-                con.commit()
-                return result
+                        res = set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
+                else:
+                    res = set_folder_ignored(con, uri=uri, ignored=ignored, location_id=loc_id, name=name)
+                    con.commit()
+            _invalidate_fileindexer_caches()
+            return res
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except LookupError as exc:
@@ -3915,7 +4340,7 @@ def build_fileindexer_app(dsn: str, *, prefix: str = DEFAULT_ROUTE_PREFIX) -> An
     app = FastAPI(title="FileIndexer API (d26)")
 
     def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(dsn, row_factory=dict_row)
+        return psycopg.connect(dsn, row_factory=dict_row, options="-c jit=off")
 
     register_fileindexer_routes(app, connect, prefix=prefix)
     return app
