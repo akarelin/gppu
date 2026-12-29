@@ -1865,9 +1865,6 @@ def register_session_copies_to_d26(
                                 _json_dumps({"display_name": f"{canon_uid} -> {arc_uri or ckey}", "managed_by": managed_by}),
                             ))
 
-                    if not is_new and not changed_files and data_obj == old_data:
-                        continue
-
                     meta_obj = dict(rec["meta"])
                     if is_retired_session_title(old_meta.get("display_name")) and not is_retired_session_title(meta_obj.get("display_name")):
                         meta_obj["display_name"] = old_meta["display_name"]
@@ -1897,6 +1894,26 @@ def register_session_copies_to_d26(
                         old_status=old_status,
                         old_flags=old_flags,
                     )
+
+                    if not is_new:
+                        old_span_str = _to_span_str(old_lo, old_hi)
+                        eff_kind_after = old_h or eff_harness
+                        eff_span_after = old_span_str or span_str
+                        eff_pid_after = old_pid or parent_id
+                        # Preserve old reconstructed_at if semantic payload is unchanged (files_map/managed_by didn't change).
+                        old_meta_cmp = {k: v for k, v in strip_nul(old_meta).items() if k != "reconstructed_at"}
+                        new_meta_cmp = {k: v for k, v in strip_nul(meta_obj).items() if k != "reconstructed_at"}
+                        if (
+                            not changed_files
+                            and eff_kind_after == old_h
+                            and eff_status == old_status
+                            and eff_flags == old_flags
+                            and eff_pid_after == old_pid
+                            and eff_span_after == old_span_str
+                            and strip_nul(data_obj) == strip_nul(old_data)
+                            and new_meta_cmp == old_meta_cmp
+                        ):
+                            continue
 
                     if is_new:
                         sessions_inserted += 1
@@ -1937,6 +1954,23 @@ def register_session_copies_to_d26(
                             WHERE (sessions.sessions.flags & {int(READ_ONLY)}) = 0
                               AND sessions.sessions.status <> 'rejected'
                               AND (sessions.sessions.flags & {int(Flags.DELETED)}) = 0
+                              AND (
+                                  sessions.sessions.kind,
+                                  sessions.sessions.status,
+                                  sessions.sessions.flags,
+                                  sessions.sessions.parent_id,
+                                  sessions.sessions.span,
+                                  sessions.sessions.data,
+                                  sessions.sessions.meta
+                              ) IS DISTINCT FROM (
+                                  coalesce(sessions.sessions.kind, EXCLUDED.kind),
+                                  CASE WHEN {RETIRED_OR_ARCHIVED_CONFLICT_SQL} THEN 'archived' ELSE sessions.sessions.status END,
+                                  {CONFLICT_FLAGS_SQL},
+                                  coalesce(sessions.sessions.parent_id, EXCLUDED.parent_id),
+                                  coalesce(sessions.sessions.span, EXCLUDED.span),
+                                  (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}),
+                                  {CONFLICT_META_SQL}
+                              )
                             """,
                             upsert_rows,
                             template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::tstzrange, %s::jsonb, %s::jsonb, now())",

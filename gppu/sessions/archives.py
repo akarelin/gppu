@@ -47,6 +47,7 @@ from .registry import (
     enforce_retired_session_fields,
     first_line,
     is_retired_session_title,
+    merge_file_entry_preserving_read_at,
     normalize_harness,
     normalize_session_uid,
     parse_session_file,
@@ -1534,7 +1535,7 @@ def backfill_archive_to_d26(
                         data_obj["state"] = "completed"
 
                     merged_files = dict((old_meta or {}).get("files") or {})
-                    merged_files[member_key] = {
+                    new_file_entry = {
                         "source": "archive_backfill",
                         "source_root": arc_label,
                         "archive_uri": eff_uri,
@@ -1547,6 +1548,8 @@ def backfill_archive_to_d26(
                         "relation": "archive",
                         "read_at": now_iso,
                     }
+                    prev_file_entry = merged_files.get(member_key) if isinstance(merged_files.get(member_key), dict) else None
+                    merged_files[member_key], _ = merge_file_entry_preserving_read_at(prev_file_entry, new_file_entry)
                     meta_obj = dict(reconstructed["meta"])
                     if is_retired_session_title((old_meta or {}).get("display_name")) and not is_retired_session_title(meta_obj.get("display_name")):
                         meta_obj["display_name"] = old_meta["display_name"]
@@ -1574,6 +1577,20 @@ def backfill_archive_to_d26(
                         old_flags=old_flags,
                     )
                     span_str = _to_span_str(reconstructed["span_start"], reconstructed["span_end"])
+                    old_span_str = _to_span_str(old_lo, old_hi)
+                    row_unchanged = bool(
+                        not is_new
+                        and h == old_h
+                        and eff_status == old_status
+                        and eff_flags == old_flags
+                        and parent_id == old_pid
+                        and span_str == old_span_str
+                        and strip_nul(data_obj) == strip_nul(old_data or {})
+                        and {k: v for k, v in strip_nul(meta_obj).items() if k != "reconstructed_at"}
+                        == {k: v for k, v in strip_nul(old_meta or {}).items() if k != "reconstructed_at"}
+                    )
+                    if row_unchanged and (old_meta or {}).get("reconstructed_at") is not None:
+                        meta_obj["reconstructed_at"] = (old_meta or {})["reconstructed_at"]
                     new_row = (
                         session_id,
                         h,
@@ -1588,24 +1605,27 @@ def backfill_archive_to_d26(
                     )
                     by_key[(h, u)] = new_row
                     by_uid[u.lower()] = new_row
+                    by_harness_ingested[h] += 1
                     if is_new:
                         summary["sessions_inserted"] += 1
-                    else:
+                        touched_session_ids.add(session_id)
+                    elif not row_unchanged:
                         summary["sessions_updated"] += 1
-                    by_harness_ingested[h] += 1
-                    touched_session_ids.add(session_id)
-                    session_upserts[(h, u)] = (
-                        session_id,
-                        "session",
-                        h,
-                        eff_status,
-                        eff_flags,
-                        parent_id,
-                        span_str,
-                        _json_dumps(data_obj),
-                        _json_dumps(meta_obj),
-                    )
+                        touched_session_ids.add(session_id)
+                    if is_new or not row_unchanged:
+                        session_upserts[(h, u)] = (
+                            session_id,
+                            "session",
+                            h,
+                            eff_status,
+                            eff_flags,
+                            parent_id,
+                            span_str,
+                            _json_dumps(data_obj),
+                            _json_dumps(meta_obj),
+                        )
                     for muid, line_no, mkind, mname, mts, mdata in msg_items:
+                        touched_session_ids.add(session_id)
                         pending_msgs[session_id].append((
                             muid,
                             mkind,
@@ -1774,12 +1794,11 @@ def backfill_archive_to_d26(
                             )
                             VALUES %s
                             ON CONFLICT (id) DO UPDATE SET
-                                kind = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN EXCLUDED.kind ELSE sessions.sessions.kind END,
-                                status = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_STATUS_SQL} ELSE sessions.sessions.status END,
-                                flags = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_FLAGS_SQL} ELSE sessions.sessions.flags END,
-                                parent_id = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id) ELSE sessions.sessions.parent_id END,
+                                kind = EXCLUDED.kind,
+                                status = {CONFLICT_STATUS_SQL},
+                                flags = {CONFLICT_FLAGS_SQL},
+                                parent_id = coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id),
                                 span = CASE
-                                    WHEN (sessions.sessions.flags & {int(READ_ONLY)}) <> 0 THEN sessions.sessions.span
                                     WHEN sessions.sessions.span IS NULL THEN EXCLUDED.span
                                     WHEN EXCLUDED.span IS NULL THEN sessions.sessions.span
                                     ELSE tstzrange(
@@ -1788,9 +1807,35 @@ def backfill_archive_to_d26(
                                         '[]'
                                     )
                                 END,
-                                data = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}) ELSE sessions.sessions.data END,
-                                meta = CASE WHEN (sessions.sessions.flags & {int(READ_ONLY)}) = 0 THEN {CONFLICT_META_SQL} ELSE sessions.sessions.meta END,
+                                data = (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}),
+                                meta = {CONFLICT_META_SQL},
                                 updated = now()
+                            WHERE (sessions.sessions.flags & {int(READ_ONLY)}) = 0
+                              AND (
+                                  sessions.sessions.kind,
+                                  sessions.sessions.status,
+                                  sessions.sessions.flags,
+                                  sessions.sessions.parent_id,
+                                  sessions.sessions.span,
+                                  sessions.sessions.data,
+                                  sessions.sessions.meta
+                              ) IS DISTINCT FROM (
+                                  EXCLUDED.kind,
+                                  {CONFLICT_STATUS_SQL},
+                                  {CONFLICT_FLAGS_SQL},
+                                  coalesce(EXCLUDED.parent_id, sessions.sessions.parent_id),
+                                  CASE
+                                      WHEN sessions.sessions.span IS NULL THEN EXCLUDED.span
+                                      WHEN EXCLUDED.span IS NULL THEN sessions.sessions.span
+                                      ELSE tstzrange(
+                                          least(lower(sessions.sessions.span), lower(EXCLUDED.span)),
+                                          greatest(upper(sessions.sessions.span), upper(EXCLUDED.span)),
+                                          '[]'
+                                      )
+                                  END,
+                                  (EXCLUDED.data || {CONFLICT_DATA_ARCHIVE_SUFFIX_SQL}),
+                                  {CONFLICT_META_SQL}
+                              )
                             """,
                             list(session_upserts.values()),
                             template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::tstzrange, %s::jsonb, %s::jsonb, now())",
@@ -1890,7 +1935,16 @@ def backfill_archive_to_d26(
                         ),
                         updated = now()
                     FROM mc
-                    WHERE s.id = mc.parent_id AND (s.flags & %s) = 0
+                    WHERE s.id = mc.parent_id
+                      AND (s.flags & %s) = 0
+                      AND s.data IS DISTINCT FROM (
+                          s.data || jsonb_build_object(
+                              'stored_messages', coalesce(mc.cnt, 0),
+                              'messages', greatest(coalesce((s.data->>'messages')::int, 0), mc.cnt),
+                              'turns', greatest(coalesce((s.data->>'turns')::int, 0), mc.turns_m),
+                              'human', greatest(coalesce((s.data->>'human')::int, 0), mc.human_m)
+                          )
+                      )
                     """,
                     (sorted(touched_session_ids), int(READ_ONLY)),
                 )

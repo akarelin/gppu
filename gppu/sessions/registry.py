@@ -19,6 +19,9 @@ from typing import Any
 SESSION_TIME_FLOOR = datetime(2023, 1, 1, tzinfo=UTC)
 SESSION_TIME_FUTURE_TOLERANCE = timedelta(days=1)
 NAME_LIMIT = 200
+LEGACY_TRUNCATION_LENGTHS: frozenset[int] = frozenset({90, 120, 180, 200, 254})
+_TRAILING_DANGLING_PUNCT = " \t,;:–—-([{"
+_TERMINAL_END_CHARS = ".!?:…)]}\"'”»`"
 REPRO_RECORD_TYPE = "session-repro"
 
 _FLAG_DELETED = 4
@@ -341,14 +344,148 @@ def strip_nul(obj: Any) -> Any:
     return obj
 
 
+def clip_word_boundary(
+    text: str | None,
+    max_len: int,
+    *,
+    ellipsis: str = "…",
+) -> str:
+    """Clip `text` cleanly to at most `max_len` characters on a word boundary with `ellipsis`.
+
+    Never cuts inside a word unless a single whitespace-free token exceeds `max_len`
+    (in which case it prefers breaking on a path/identifier delimiter when available).
+    """
+    if not text or max_len <= 0:
+        return ""
+    s = str(text).replace("\x00", "").strip()
+    if not s or len(s) <= max_len:
+        return s
+    if max_len <= len(ellipsis):
+        return s[:max_len]
+    budget = max_len - len(ellipsis)
+    if s[budget].isspace():
+        cut = s[:budget].rstrip(_TRAILING_DANGLING_PUNCT)
+        if cut:
+            return cut + ellipsis
+    prefix = s[:budget]
+    last_ws = -1
+    for m in re.finditer(r"\s+", prefix):
+        last_ws = m.start()
+    if last_ws > 0:
+        cut = prefix[:last_ws].rstrip(_TRAILING_DANGLING_PUNCT)
+        if cut:
+            return cut + ellipsis
+    # Single giant token (URL, path, identifier): prefer a natural delimiter in the second half.
+    min_sep = max(1, budget // 2)
+    for sep in ("/", "\\", "-", "_", "."):
+        sep_idx = prefix.rfind(sep, min_sep)
+        if sep_idx >= min_sep:
+            cut = prefix[:sep_idx].rstrip(_TRAILING_DANGLING_PUNCT)
+            if cut:
+                return cut + ellipsis
+    return prefix.rstrip() + ellipsis
+
+
+def repair_truncated_title(
+    raw: str | None,
+    *,
+    longer_source: str | None = None,
+    legacy_lengths: frozenset[int] = LEGACY_TRUNCATION_LENGTHS,
+    ellipsis: str = "…",
+) -> str:
+    """Repair a legacy blindly-sliced session title/topic (e.g. `[:90]` / `[:120]` / `[:200]`) at word boundary.
+
+    - Leaves complete titles, human-edited titles, and strings already ending with `…`/`...` untouched.
+    - When `longer_source` strictly extends `raw`, detects exact mid-word cuts (and near-limit word cuts)
+      and repairs back to a clean word boundary with `…`.
+    - When no longer source is available, repairs strings sitting at exact legacy blind-slice lengths
+      (`90`, `120`, `180`, `200`, `254`) that end mid-word without terminal punctuation.
+    """
+    if not raw:
+        return ""
+    raw_str = str(raw).replace("\x00", "")
+    s = raw_str.strip()
+    if not s or s.endswith(ellipsis) or s.endswith("..."):
+        return s
+
+    ref = str(longer_source or "").replace("\x00", "").strip()
+    if ref and len(ref) > len(s) and ref.startswith(s):
+        next_ch = ref[len(s)]
+        if s[-1] in ".!?" and next_ch.isspace():
+            return s
+        near_legacy = (
+            len(s) >= 60
+            or len(s) in legacy_lengths
+            or len(raw_str) in legacy_lengths
+            or (len(s) + 1) in legacy_lengths
+        )
+        if near_legacy:
+            if next_ch.isalnum():
+                last_ws = -1
+                for m in re.finditer(r"\s+", s):
+                    last_ws = m.start()
+                if last_ws > 0:
+                    cut = s[:last_ws].rstrip(_TRAILING_DANGLING_PUNCT)
+                    if cut:
+                        return cut + ellipsis
+            cut = s.rstrip(_TRAILING_DANGLING_PUNCT)
+            if cut:
+                return cut + ellipsis
+
+    if len(raw_str) in legacy_lengths and raw_str[-1].isspace():
+        if s[-1] not in ".!?":
+            cut = s.rstrip(_TRAILING_DANGLING_PUNCT)
+            if cut:
+                return cut + ellipsis
+        return s
+
+    if len(s) in legacy_lengths and s[-1] not in _TERMINAL_END_CHARS:
+        if s[-1].isalnum() or s[-1] in "-'":
+            last_ws = -1
+            for m in re.finditer(r"\s+", s):
+                last_ws = m.start()
+            if last_ws > 0:
+                cut = s[:last_ws].rstrip(_TRAILING_DANGLING_PUNCT)
+                if cut:
+                    return cut + ellipsis
+        cut = s.rstrip(_TRAILING_DANGLING_PUNCT)
+        if cut:
+            return cut + ellipsis
+
+    return s
+
+
+def merge_file_entry_preserving_read_at(
+    prev_entry: Mapping[str, Any] | None,
+    new_entry: Mapping[str, Any],
+    *,
+    clear_gone_at: bool = True,
+) -> tuple[dict[str, Any], bool]:
+    """Merge a `meta.files[key]` copy descriptor without churning `read_at` when semantic fields are unchanged."""
+    clean_new = {k: v for k, v in new_entry.items() if v is not None}
+    if prev_entry is None:
+        merged = dict(clean_new)
+        if clear_gone_at:
+            merged.pop("gone_at", None)
+        return merged, True
+    merged = {**prev_entry, **clean_new}
+    if clear_gone_at:
+        merged.pop("gone_at", None)
+    prev_cmp = {k: v for k, v in prev_entry.items() if k != "read_at"}
+    merged_cmp = {k: v for k, v in merged.items() if k != "read_at"}
+    if merged_cmp == prev_cmp:
+        return dict(prev_entry), False
+    return merged, True
+
+
 def first_line(text: str | None, limit: int = NAME_LIMIT) -> str:
-    """First non-empty line of text, NUL-free and clipped to `limit`."""
+    """First non-empty line of text, NUL-free and clipped cleanly on a word boundary to `limit`."""
     if not text:
         return ""
     for line in str(text).replace("\x00", "").splitlines():
         stripped = line.strip()
         if stripped:
-            return stripped[:limit]
+            return clip_word_boundary(stripped, limit)
     return ""
 
 
@@ -1114,7 +1251,7 @@ def reconstruct_session(
     is_human_name = bool(
         existing
         and had_name
-        and had_name not in (uid, old_named, old_data.get("topic"), first_line(old_data.get("title")))
+        and had_name not in (uid, old_named, old_data.get("topic"), old_data.get("title"), first_line(old_data.get("title")))
     )
     derived_name = first_line(title) or first_line(topic) or uid
     if is_retired_session_title(had_name) and not is_retired_session_title(derived_name):
@@ -1156,7 +1293,6 @@ def reconstruct_session(
         "uid": uid,
         "display_name": display_name,
         "stores": stores,
-        "reconstructed_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat(),
     }
     if harness:
         meta["harness"] = harness
@@ -1171,6 +1307,41 @@ def reconstruct_session(
     if not is_human_name:
         meta["named"] = display_name
 
+    clean_data = strip_nul(data)
+    clean_meta = strip_nul(meta)
+    old_recon = old_meta.get("reconstructed_at")
+
+    # Preserve existing `reconstructed_at` (do not churn volatile timestamps) when nothing semantically changed.
+    semantic_unchanged = False
+    if existing:
+        old_harness_norm = normalize_harness(old_meta.get("harness") or existing.get("kind"))
+        old_puid_norm, _, _, _ = normalize_session_uid(old_meta.get("parent_uid"))
+        if old_puid_norm == uid:
+            old_puid_norm = None
+        old_span_start = valid_session_time(existing.get("span_start"), now=now)
+        old_span_end = valid_session_time(existing.get("span_end"), now=now)
+        clean_old_data = strip_nul(old_data)
+        clean_old_meta = strip_nul(old_meta)
+        old_meta_cmp = {k: v for k, v in clean_old_meta.items() if k != "reconstructed_at"}
+        new_meta_cmp = {k: v for k, v in clean_meta.items() if k != "reconstructed_at"}
+        semantic_unchanged = (
+            clean_data == clean_old_data
+            and new_meta_cmp == old_meta_cmp
+            and span_start == old_span_start
+            and span_end == old_span_end
+            and harness == old_harness_norm
+            and parent_uid == old_puid_norm
+            and subagent == bool(clean_old_data.get("subagent"))
+        )
+
+    if semantic_unchanged:
+        if old_recon is not None:
+            clean_meta["reconstructed_at"] = strip_nul(old_recon)
+        else:
+            clean_meta.pop("reconstructed_at", None)
+    else:
+        clean_meta["reconstructed_at"] = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+
     return {
         "uid": uid,
         "harness": harness,
@@ -1178,8 +1349,8 @@ def reconstruct_session(
         "subagent": subagent,
         "span_start": span_start,
         "span_end": span_end,
-        "data": strip_nul(data),
-        "meta": strip_nul(meta),
+        "data": clean_data,
+        "meta": clean_meta,
     }
 
 
@@ -1388,9 +1559,9 @@ def parse_session_file(
         )
         raw_uid = parsed.get("uid")
         raw_parent = parsed.get("parent_uid") or handler_parent
-        title = strip_nul(parsed.get("title")) if parsed.get("title") else None
-        topic = strip_nul(parsed.get("topic")) if parsed.get("topic") else None
-        parsed_name = strip_nul(parsed.get("name")) if parsed.get("name") else None
+        title = repair_truncated_title(strip_nul(parsed.get("title"))) if parsed.get("title") else None
+        topic = repair_truncated_title(strip_nul(parsed.get("topic"))) if parsed.get("topic") else None
+        parsed_name = repair_truncated_title(strip_nul(parsed.get("name")), longer_source=topic) if parsed.get("name") else None
         cwd = strip_nul(parsed.get("cwd")) if parsed.get("cwd") else cwd_from_path(str(fp))
         models = tuple(sorted(str(m) for m in (parsed.get("models") or ()) if m))
         raw_times = parsed.get("times") or ()
