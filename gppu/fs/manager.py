@@ -28,6 +28,12 @@ from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from ..core import INACTIVE, OUT_OF_SIGHT, Shard, ShardUUID
+from ..display_hints import (
+    apply_display_hints,
+    resolve_catalog_group_display,
+    resolve_file_display,
+    resolve_location_display,
+)
 from .handlers import is_ignored_folder
 
 _LOG = logging.getLogger(__name__)
@@ -421,7 +427,7 @@ def build_catalog_group_entries(
         total_folders = int(st.get("folders") or 0)
         total_bytes = int(st.get("bytes") or 0)
         span_val = st.get("span")
-        entries.append({
+        entry: dict[str, Any] = {
             "id": group_id,
             "uid": group_id,
             "type": "group",
@@ -441,7 +447,14 @@ def build_catalog_group_entries(
                 "is_indexed": bool(total_files > 0 or total_folders > 0),
                 "is_processing": False,
             },
-        })
+        }
+        apply_display_hints(
+            entry,
+            resolve_catalog_group_display(cat_key, name=group_title, member_count=member_count),
+            overwrite_display_name=True,
+            overwrite_subtitle=True,
+        )
+        entries.append(entry)
     return entries
 
 
@@ -457,6 +470,7 @@ def list_fs_locations(con: Any) -> dict[str, Any]:
             meta["uri"] = r["uri"]
         if r.get("title") and not meta.get("display_name"):
             meta["display_name"] = r["title"]
+        uri_val = str(meta.get("uri") or r.get("uri") or "").strip() or None
         sync_info = synced_map.get(lid)
         item: dict[str, Any] = {
             "id": lid,
@@ -466,6 +480,7 @@ def list_fs_locations(con: Any) -> dict[str, Any]:
             "status": str(r.get("status") or "active"),
             "flags": int(r.get("flags") or 0),
             "title": str(r.get("title") or lid),
+            "uri": uri_val,
             "location_category": location_category(r),
             "data": dict(r.get("data") or {}),
             "meta": meta,
@@ -476,6 +491,12 @@ def list_fs_locations(con: Any) -> dict[str, Any]:
             item["synced_to_id"] = sync_info["id"]
             item["synced_to_uri"] = sync_info["uri"]
             item["sync_provider"] = sync_info["provider"]
+        apply_display_hints(
+            item,
+            resolve_location_display({**item, "special_kind": _special_kind_for(r, sync_info)}),
+            overwrite_display_name=True,
+            overwrite_subtitle=True,
+        )
         items.append(item)
     return {"total": len(items), "items": items}
 
@@ -2120,7 +2141,7 @@ def _location_entry_dict(
         if has_direct
         else None
     )
-    return {
+    entry: dict[str, Any] = {
         "id": lid,
         "uid": lid,
         "type": "location",
@@ -2134,6 +2155,7 @@ def _location_entry_dict(
         "synced_to_id": sync_payload["id"] if sync_payload else None,
         "synced_to_uri": sync_payload["uri"] if sync_payload else None,
         "name": str(row.get("title") or lid),
+        "uri": canonical,
         "canonical": canonical,
         "parent": str(row["parent_id"]) if row.get("parent_id") else None,
         "parent_location_id": str(row["parent_id"]) if row.get("parent_id") else None,
@@ -2154,6 +2176,19 @@ def _location_entry_dict(
         },
         "root_folder": root_folder,
     }
+    loc_hints = resolve_location_display(
+        {
+            **row,
+            **entry,
+            "type": str(row.get("type") or entry["type"]),
+            "title": str(row.get("title") or entry["name"]),
+            "uri": canonical,
+        }
+    )
+    apply_display_hints(entry, loc_hints, overwrite_display_name=True, overwrite_subtitle=True)
+    if root_folder is not None:
+        apply_display_hints(root_folder, loc_hints, overwrite_display_name=True, overwrite_subtitle=True)
+    return entry
 
 
 def _file_row_to_entry(
@@ -2239,7 +2274,7 @@ def _file_row_to_entry(
             gppu_meta["type"] = "ignored"
             if manual_ignored:
                 gppu_meta["manual_ignore"] = True
-            return {
+            entry: dict[str, Any] = {
                 "id": fid,
                 "uid": fid,
                 "type": "folder",
@@ -2257,6 +2292,23 @@ def _file_row_to_entry(
                 "processing": False,
                 "metadata": gppu_meta,
             }
+            apply_display_hints(
+                entry,
+                resolve_file_display(
+                    {
+                        **entry,
+                        "type": rtype if rtype in FOLDER_TYPES else "folder",
+                        "kind": rkind,
+                        "status": row.get("status") or "ignored",
+                        "is_folder": True,
+                        "data": data,
+                        "meta": meta,
+                    }
+                ),
+                overwrite_display_name=False,
+                overwrite_subtitle=True,
+            )
+            return entry
         has_counts = child_agg is not None
         file_count = int(child_agg["files"]) if has_counts else 0
         folder_count = int(child_agg["folders"]) if has_counts else 0
@@ -2265,7 +2317,7 @@ def _file_row_to_entry(
         total_size: int | None = (
             None if (file_count > 0 and bytes_val == 0 and sized_files == 0) else bytes_val
         )
-        return {
+        entry = {
             "id": fid,
             "uid": fid,
             "type": "folder",
@@ -2283,12 +2335,29 @@ def _file_row_to_entry(
             "processing": False,
             "metadata": gppu_meta,
         }
+        apply_display_hints(
+            entry,
+            resolve_file_display(
+                {
+                    **entry,
+                    "type": rtype if rtype in FOLDER_TYPES else "folder",
+                    "kind": rkind,
+                    "status": row.get("status") or "active",
+                    "is_folder": True,
+                    "data": data,
+                    "meta": meta,
+                }
+            ),
+            overwrite_display_name=False,
+            overwrite_subtitle=True,
+        )
+        return entry
 
     ext = PurePosixPath(name).suffix.lstrip(".")
     stem = PurePosixPath(name).stem if ext else name
     raw_size = data.get("size")
     size_int = int(raw_size) if isinstance(raw_size, int) or (isinstance(raw_size, str) and raw_size.isdigit()) else 0
-    return {
+    entry = {
         "id": fid,
         "uid": fid,
         "type": "file",
@@ -2303,6 +2372,24 @@ def _file_row_to_entry(
         "span": row_span,
         "metadata": gppu_meta,
     }
+    apply_display_hints(
+        entry,
+        resolve_file_display(
+            {
+                **entry,
+                "type": display_type,
+                "kind": rkind,
+                "status": row.get("status") or "active",
+                "is_folder": False,
+                "is_archive": bool(data.get("is_archive") or rtype == "archive"),
+                "data": data,
+                "meta": meta,
+            }
+        ),
+        overwrite_display_name=False,
+        overwrite_subtitle=True,
+    )
+    return entry
 
 
 def _resolve_folder_row(con: Any, folder_id: str) -> dict[str, Any]:
@@ -2364,7 +2451,7 @@ def _virtual_folder_entry(
     meta: dict[str, Any] = {"type": "folder"}
     if span_pair:
         meta["span"] = span_pair
-    return {
+    entry: dict[str, Any] = {
         "id": uri,
         "uid": uri,
         "type": "folder",
@@ -2382,6 +2469,13 @@ def _virtual_folder_entry(
         "processing": False,
         "metadata": meta,
     }
+    apply_display_hints(
+        entry,
+        resolve_file_display({**entry, "is_folder": True}),
+        overwrite_display_name=False,
+        overwrite_subtitle=True,
+    )
+    return entry
 
 
 def _merge_flat_agg_into_folder(entry: dict[str, Any], flat_agg: Mapping[str, Any]) -> None:
@@ -3140,6 +3234,11 @@ def fileindexer_location(
     )
     entry["details"] = {
         "location_name": entry["name"],
+        "display_name": entry["display_name"],
+        "icon": entry["icon"],
+        "icon_url": entry["icon_url"],
+        "subtitle": entry.get("subtitle"),
+        "display_hints": entry["display_hints"],
         "span": _serialize_span(agg_summary["span_start"], agg_summary["span_end"], is_photo=True),
         "folder_count": agg_summary["folders"],
         "file_count": agg_summary["files"],
@@ -3185,13 +3284,27 @@ def fileindexer_folder(
             ).get(lid) or {
                 "folders": 0, "files": 0, "bytes": 0, "span_start": None, "span_end": None,
             }
-            return _virtual_folder_entry(
+            entry = _virtual_folder_entry(
                 uri=str(matched_loc.get("uri") or norm_id).rstrip("/"),
                 name=str(matched_loc.get("title") or PurePosixPath(unquote(urlsplit(norm_id).path)).name or lid),
                 inside="",
                 location_id=lid,
                 agg=agg,
             )
+            apply_display_hints(
+                entry,
+                resolve_location_display(
+                    {
+                        **matched_loc,
+                        "uri": entry["uri"],
+                        "special_kind": _special_kind_for(matched_loc, synced_map.get(lid)),
+                        "synced_to": synced_map.get(lid),
+                    }
+                ),
+                overwrite_display_name=True,
+                overwrite_subtitle=True,
+            )
+            return entry
         owner_match = _find_owner_location_for_uri(locs, synced_map, norm_id)
         if owner_match is None:
             raise
@@ -4152,6 +4265,32 @@ def register_fileindexer_routes(
             refresh=refresh,
         )
 
+    def _ignored_uri_item(uri: str) -> dict[str, Any]:
+        tail = PurePosixPath(unquote(urlsplit(uri).path)).name or uri
+        item: dict[str, Any] = {
+            "id": uri,
+            "uri": uri,
+            "title": uri,
+            "type": "folder",
+            "status": "ignored",
+        }
+        apply_display_hints(
+            item,
+            resolve_file_display(
+                {
+                    "id": uri,
+                    "type": "folder",
+                    "status": "ignored",
+                    "title": tail,
+                    "uri": uri,
+                    "is_folder": True,
+                }
+            ),
+            overwrite_display_name=True,
+            overwrite_subtitle=True,
+        )
+        return item
+
     def _load_ignored_cached(*, refresh: bool = False) -> dict[str, Any]:
         db_key = _resolve_app_db_key()
         if db_key is None:
@@ -4160,7 +4299,7 @@ def register_fileindexer_routes(
                 return {
                     "total": len(uris),
                     "uris": uris,
-                    "items": [{"id": u, "uri": u, "title": u} for u in uris],
+                    "items": [_ignored_uri_item(u) for u in uris],
                 }
 
         def _loader() -> tuple[tuple[Any, ...] | None, dict[str, Any]]:
@@ -4170,7 +4309,7 @@ def register_fileindexer_routes(
                 payload = {
                     "total": len(uris),
                     "uris": uris,
-                    "items": [{"id": u, "uri": u, "title": u} for u in uris],
+                    "items": [_ignored_uri_item(u) for u in uris],
                 }
                 return wm, payload
 
