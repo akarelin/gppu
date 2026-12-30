@@ -80,13 +80,73 @@ def test_schema_validation_rejects_non_takeout_jsons() -> None:
     assert is_takeout_media_sidecar_payload({"Extensions": [], "App Settings": {}}) is False  # Chrome
     assert is_takeout_media_sidecar_payload({"title": "2017 Big Sur", "access": "protected"}) is False  # Album metadata
 
-    # Album & collection JSONs
+    # Album & collection JSONs (including empty `{}` and blank `{"title": ""}` inside Takeout context)
     assert is_takeout_album_sidecar_payload({"title": "Assets", "access": "protected", "date": {"timestamp": "1675297647"}}, "metadata.json") is True
     assert is_takeout_album_sidecar_payload({"title": "2017 Big Sur"}, "metadata.json", in_takeout_context=True) is True
     assert is_takeout_album_sidecar_payload({"title": "2017 Big Sur"}, "metadata.json", in_takeout_context=False) is False
+    assert is_takeout_album_sidecar_payload({"title": ""}, "metadata.json", in_takeout_context=True) is True
+    assert is_takeout_album_sidecar_payload({"title": ""}, "metadata.json", in_takeout_context=False) is False
+    assert is_takeout_album_sidecar_payload({}, "metadata.json", in_takeout_context=True) is True
+    assert is_takeout_album_sidecar_payload({}, "metadata.json", in_takeout_context=False) is False
+    assert is_takeout_album_sidecar_payload({"title": [1, 2]}, "metadata.json", in_takeout_context=True) is False
     assert is_takeout_album_sidecar_payload({"name": "pkg", "version": "1.0"}, "metadata.json", in_takeout_context=True) is False
     assert is_takeout_collection_sidecar_payload({"sharedAlbumComments": []}, "shared_album_comments.json") is True
+    assert is_takeout_collection_sidecar_payload({}, "shared_album_comments.json", in_takeout_context=True) is True
+    assert is_takeout_collection_sidecar_payload({}, "shared_album_comments.json", in_takeout_context=False) is False
     assert is_takeout_collection_sidecar_payload({"title": ["Kyoto 2024"]}, "user-generated-memory-titles.json") is True
+    assert is_takeout_collection_sidecar_payload({}, "user-generated-memory-titles.json", in_takeout_context=True) is True
+    assert is_takeout_collection_sidecar_payload({}, "user-generated-memory-titles.json", in_takeout_context=False) is False
+    assert is_takeout_collection_sidecar_payload({}, "print-subscriptions.json", in_takeout_context=True) is True
+    assert is_takeout_collection_sidecar_payload({}, "print-subscriptions.json", in_takeout_context=False) is False
+
+
+def test_empty_album_and_collection_sidecars_in_takeout_context(tmp_path: Path) -> None:
+    """Empty `{}` and blank `{"title": ""}` Takeout album/collection JSONs absorb cleanly into folder metadata."""
+    # 1. Untitled(1)/metadata.json with `{}`
+    res_untitled = process_takeout_directory_sidecars(
+        ["metadata.json"],
+        dir_rel_path="Photos.takeouts/Takeout/Google Photos/Untitled(1)",
+        read_json=lambda fn: {} if fn == "metadata.json" else None,
+    )
+    assert "metadata.json" in res_untitled.matched_sidecar_names
+    assert res_untitled.non_takeout_jsons == set()
+    assert res_untitled.folder_album_metadata is not None
+    assert res_untitled.folder_album_metadata["title"] == "Untitled(1)"
+    assert res_untitled.folder_album_metadata["raw_title_empty"] is True
+    assert res_untitled.folder_album_metadata["raw_payload_empty"] is True
+
+    # 2. `, Chad/metadata.json` with `{"title": ""}`
+    res_blank = process_takeout_directory_sidecars(
+        ["metadata.json"],
+        dir_rel_path="Photos.takeouts/Takeout/Google Photos/, Chad",
+        read_json=lambda fn: {"title": ""} if fn == "metadata.json" else None,
+    )
+    assert "metadata.json" in res_blank.matched_sidecar_names
+    assert res_blank.folder_album_metadata is not None
+    assert res_blank.folder_album_metadata["title"] == ", Chad"
+    assert res_blank.folder_album_metadata["raw_title_empty"] is True
+    assert "raw_payload_empty" not in res_blank.folder_album_metadata
+
+    # 3. `Google-Alex-20221113T094443Z/user-generated-memory-titles.json` with `{}`
+    res_coll = process_takeout_directory_sidecars(
+        ["user-generated-memory-titles.json"],
+        dir_rel_path="Photos.takeouts/Google-Alex-20221113T094443Z",
+        read_json=lambda fn: {} if fn == "user-generated-memory-titles.json" else None,
+    )
+    assert "user-generated-memory-titles.json" in res_coll.matched_sidecar_names
+    assert res_coll.non_takeout_jsons == set()
+    assert res_coll.folder_collection_metadata["user_generated_memory_titles"]["count"] == 0
+    assert res_coll.folder_collection_metadata["user_generated_memory_titles"]["titles"] == []
+
+    # 4. Outside Takeout context (even with media present), `{}` metadata.json MUST NOT be absorbed
+    res_other = process_takeout_directory_sidecars(
+        ["logo.png", "metadata.json"],
+        dir_rel_path="Projects/some_app",
+        read_json=lambda fn: {} if fn == "metadata.json" else None,
+    )
+    assert res_other.matched_sidecar_names == set()
+    assert res_other.folder_album_metadata is None
+    assert res_other.has_any_takeout is False
 
 
 def test_prefilter_zero_reads_on_normal_directories() -> None:

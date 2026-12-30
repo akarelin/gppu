@@ -419,22 +419,26 @@ def is_takeout_album_sidecar_payload(
     """Strictly validate a Google Photos Takeout album folder `metadata.json` payload."""
     if str(filename or "").casefold() != TAKEOUT_ALBUM_META_NAME:
         return False
-    if not isinstance(obj, Mapping) or not obj:
+    if not isinstance(obj, Mapping):
         return False
-    title = obj.get("title")
-    if not isinstance(title, str) or not title.strip():
-        return False
+    # Untitled Takeout albums (e.g. `Untitled(1)/metadata.json`) commonly serialize as `{}`
+    if not obj:
+        return bool(in_takeout_context)
     keys = set(obj.keys())
     if not keys.issubset(_KNOWN_ALBUM_KEYS):
         return False
+    # Enforce scalar string types on standard text fields when present (allow empty `""` titles such as `, Chad`)
+    for text_key in ("title", "description", "access", "location"):
+        if text_key in obj and obj[text_key] is not None and not isinstance(obj[text_key], str):
+            return False
     # Strong album markers: `access` / `enrichments` / `date.timestamp`
     if "access" in obj or "enrichments" in obj:
         return True
     date_obj = obj.get("date")
     if isinstance(date_obj, Mapping) and "timestamp" in date_obj:
         return True
-    # Minimal `{"title": "2017 Big Sur"}` is valid only inside Takeout/Photos context
-    return in_takeout_context
+    # Minimal `{"title": "2017 Big Sur"}` or `{"title": ""}` is valid only inside Takeout/Photos context
+    return bool(in_takeout_context)
 
 
 def is_takeout_collection_sidecar_payload(
@@ -449,12 +453,16 @@ def is_takeout_collection_sidecar_payload(
         return False
     if not isinstance(obj, Mapping):
         return False
+    # Empty `{}` collection JSONs (`user-generated-memory-titles.json`, `print-subscriptions.json`,
+    # `shared_album_comments.json`) are valid Takeout root sidecars inside Takeout context.
+    if not obj:
+        return bool(in_takeout_context)
     if low == "shared_album_comments.json":
         return isinstance(obj.get("sharedAlbumComments"), list)
     if low == "user-generated-memory-titles.json":
         return isinstance(obj.get("title"), list)
     if low == "print-subscriptions.json":
-        return (not obj and in_takeout_context) or isinstance(obj.get("printSubscriptions"), list)
+        return isinstance(obj.get("printSubscriptions"), list)
     return False
 
 
@@ -609,15 +617,22 @@ def parse_takeout_album_sidecar(
     *,
     sidecar_name: str = TAKEOUT_ALBUM_META_NAME,
     sidecar_rel_path: str | None = None,
+    album_folder_name: str | None = None,
 ) -> dict[str, Any]:
     """Parse album-level `metadata.json` for attachment onto the parent album folder record."""
     date_ts, date_iso = _parse_takeout_ts_obj(raw.get("date"))
     geo_data, geo_valid = _parse_geo_obj(raw.get("geoData"))
+    raw_title = _clean_str(raw.get("title"))
+    fallback_title = _clean_album_name(album_folder_name) if album_folder_name else None
     out: dict[str, Any] = {
         "schema": "google_takeout_album_v1",
-        "title": _clean_str(raw.get("title")),
+        "title": raw_title if raw_title is not None else (fallback_title or ""),
         "sidecar_name": sidecar_name,
     }
+    if raw_title is None:
+        out["raw_title_empty"] = True
+    if not raw:
+        out["raw_payload_empty"] = True
     if sidecar_rel_path:
         out["sidecar_rel_path"] = sidecar_rel_path
     if _clean_str(raw.get("description")):
@@ -954,9 +969,12 @@ def process_takeout_directory_sidecars(
         rel_jpath = f"{clean_dir_rel}/{jname}" if clean_dir_rel else jname
 
         # 1. Album folder `metadata.json`
-        if is_takeout_album_sidecar_payload(raw_obj, jname, in_takeout_context=in_ctx or has_media):
+        if is_takeout_album_sidecar_payload(raw_obj, jname, in_takeout_context=in_ctx):
             result.folder_album_metadata = parse_takeout_album_sidecar(
-                raw_obj, sidecar_name=jname, sidecar_rel_path=rel_jpath
+                raw_obj,
+                sidecar_name=jname,
+                sidecar_rel_path=rel_jpath,
+                album_folder_name=album_folder_name,
             )
             result.matched_sidecar_names.add(jname)
             continue
