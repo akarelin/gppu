@@ -39,10 +39,10 @@ DEFAULT_DAGSTER_URL = "https://dagster.karel.in"
 FS_ROLLUP_SOFT_TTL_S: float = 300.0
 FS_ROLLUP_HARD_TTL_S: float = 1800.0
 FS_ROLLUP_RETRY_S: float = 180.0
-FS_READ_CACHE_SOFT_TTL_S: float = 60.0
-FS_READ_CACHE_HARD_TTL_S: float = 600.0
-FS_IGNORED_CACHE_SOFT_TTL_S: float = 30.0
-FS_IGNORED_CACHE_HARD_TTL_S: float = 300.0
+FS_READ_CACHE_SOFT_TTL_S: float = 360.0
+FS_READ_CACHE_HARD_TTL_S: float = 86400.0
+FS_IGNORED_CACHE_SOFT_TTL_S: float = 360.0
+FS_IGNORED_CACHE_HARD_TTL_S: float = 86400.0
 FS_READ_WATERMARK_MIN_AGE_S: float = 15.0
 FS_ROLLUP_CACHE_TABLE_KEY: str = "fs_indexer:rollup"
 FS_INDEXER_ROLLUP_MV: str = "cache.mv_fs_indexer_rollup"
@@ -565,6 +565,36 @@ def invalidate_fileindexer_read_caches(cache_key: str | None = None) -> None:
                 _FS_READ_WM_CHECKED.pop(full_k, None)
 
 
+def mark_fileindexer_read_caches_stale(cache_key: str | None = None) -> None:
+    """Soft-mark FileIndexer SWR read caches stale so callers keep warm bytes while refreshing async."""
+    with _FS_READ_CACHE_LOCK:
+        for full_k, entry in _FS_READ_CACHE.items():
+            if cache_key is None or full_k[0] == cache_key:
+                entry["stale"] = True
+        if cache_key is None:
+            _FS_READ_WM_CHECKED.clear()
+        else:
+            for full_k in [k for k in _FS_READ_WM_CHECKED if k[0] == cache_key]:
+                _FS_READ_WM_CHECKED.pop(full_k, None)
+
+
+def touch_fileindexer_read_caches(cache_key: str | None = None, *, hard_ttl_s: float = FS_READ_CACHE_HARD_TTL_S) -> int:
+    """Renew monotonic `ts` on non-stale cached FileIndexer entries so keep-warm ticks prevent idle decay."""
+    now_m = time.monotonic()
+    touched = 0
+    with _FS_READ_CACHE_LOCK:
+        for full_k, entry in _FS_READ_CACHE.items():
+            if cache_key is not None and full_k[0] != cache_key:
+                continue
+            if entry.get("stale"):
+                continue
+            if (now_m - float(entry["ts"])) >= hard_ttl_s:
+                continue
+            entry["ts"] = now_m
+            touched += 1
+    return touched
+
+
 def invalidate_fileindexer_cache(cache_key: str | None = None) -> None:
     """Clear in-memory estate-wide `fs.files` rollup snapshots, read caches, and error state (one DB key or all)."""
     with _FS_ROLLUP_LOCK:
@@ -658,7 +688,7 @@ def _fi_swr_get_or_compute(
         cur_epoch = _FS_READ_EPOCH.get(db_key, 0)
         if entry is not None and not refresh:
             age = now_m - float(entry["ts"])
-            if age < soft_ttl_s:
+            if not entry.get("stale") and age < soft_ttl_s:
                 cached_entry = entry
             elif age < hard_ttl_s:
                 cached_entry = entry
@@ -683,7 +713,7 @@ def _fi_swr_get_or_compute(
                 done_m = time.monotonic()
                 with _FS_READ_CACHE_LOCK:
                     if _FS_READ_EPOCH.get(db_key, 0) == bg_epoch:
-                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "stale": False, "data": data}
                         _FS_READ_WM_CHECKED[full_key] = done_m
             except Exception as exc:  # noqa: BLE001 - background thread logs and retries on next read
                 _LOG.warning("FileIndexer SWR refresh failed for %r: %s", entry_key, exc)
@@ -724,7 +754,7 @@ def _fi_swr_get_or_compute(
                                 done_m = time.monotonic()
                                 with _FS_READ_CACHE_LOCK:
                                     if _FS_READ_EPOCH.get(db_key, 0) == renew_epoch:
-                                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                                        _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "stale": False, "data": data}
                                         _FS_READ_WM_CHECKED[full_key] = done_m
                             except Exception as exc:  # noqa: BLE001
                                 _LOG.warning("FileIndexer watermark renew failed for %r: %s", entry_key, exc)
@@ -750,7 +780,7 @@ def _fi_swr_get_or_compute(
         done_m = time.monotonic()
         with _FS_READ_CACHE_LOCK:
             if _FS_READ_EPOCH.get(db_key, 0) == start_epoch:
-                _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "data": data}
+                _FS_READ_CACHE[full_key] = {"ts": done_m, "wm": wm, "stale": False, "data": data}
                 _FS_READ_WM_CHECKED[full_key] = done_m
         return data
     finally:
@@ -4199,6 +4229,8 @@ def register_fileindexer_routes(
         _load_locations_cached(refresh=False)
         _load_children_root_cached(view="catalog", host=None, limit=500, refresh=False)
         _load_ignored_cached(refresh=False)
+        db_key = _pg_probe["key"]
+        touch_fileindexer_read_caches(None if db_key is _UNSET else db_key)
 
     def _invalidate_fileindexer_caches() -> None:
         db_key = _pg_probe["key"]
@@ -4207,11 +4239,19 @@ def register_fileindexer_routes(
         else:
             invalidate_fileindexer_read_caches(db_key)
 
+    def _mark_fileindexer_caches_stale() -> None:
+        db_key = _pg_probe["key"]
+        if db_key is _UNSET or db_key is None:
+            mark_fileindexer_read_caches_stale()
+        else:
+            mark_fileindexer_read_caches_stale(db_key)
+
     state = getattr(app, "state", None)
     if state is not None:
         state.warm_fileindexer_progress = _warm_fileindexer_rollup
         state.warm_fileindexer_catalog = _warm_fileindexer_catalog
         state.invalidate_fileindexer_caches = _invalidate_fileindexer_caches
+        state.mark_fileindexer_caches_stale = _mark_fileindexer_caches_stale
 
     @app.get(f"{base}/children")
     def fi_children(
