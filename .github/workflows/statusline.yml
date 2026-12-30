@@ -100,6 +100,7 @@ jobs:
           SMOKE_DIR=$(mktemp -d)
           echo '{"session_id":"ci-smoke","cwd":"."}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_TASK_STATE_DIR="$SMOKE_DIR/ld" OPENVIKING_HOME="$SMOKE_DIR/ov" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} --agy
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" ./dist/${{ matrix.artifact }} --codex-mcp
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} mcp
           rm -rf "$SMOKE_DIR"
 
       - name: Build binary (macOS)
@@ -114,6 +115,7 @@ jobs:
           SMOKE_DIR=$(mktemp -d)
           echo '{"session_id":"ci-smoke","cwd":"."}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_TASK_STATE_DIR="$SMOKE_DIR/ld" OPENVIKING_HOME="$SMOKE_DIR/ov" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} --agy
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" ./dist/${{ matrix.artifact }} --codex-mcp
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | XDG_CACHE_HOME="$SMOKE_DIR/xdg" STATUSLINE_CACHE_DIR="$SMOKE_DIR/cache" LD_API="http://127.0.0.1:1" ./dist/${{ matrix.artifact }} mcp
           ./dist/${{ matrix.artifact }} hook --help >/dev/null
           ./dist/${{ matrix.artifact }} task --help >/dev/null
           ./dist/${{ matrix.artifact }} clean --help >/dev/null
@@ -133,6 +135,8 @@ jobs:
           '{"session_id":"ci-smoke","cwd":"."}' | .\dist\${{ matrix.artifact }} --agy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .\dist\${{ matrix.artifact }} --codex-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .\dist\${{ matrix.artifact }} mcp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\${{ matrix.artifact }} hook --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

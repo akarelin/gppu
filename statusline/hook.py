@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import UUID, uuid5
 
 from statusline.ld_task import (
@@ -36,7 +36,7 @@ from statusline.ld_task import (
 from statusline.quota_push import extract_codex_rate_limits, push_due, refresh_due
 from statusline.task import (
     _strings, agents, api_call, canonical_session, find_agent, ingest_stub, load_json, normalize_session_ref, session_entry,
-    session_state, update_session, work_summary, write_json,
+    session_state, update_session, work_display_id, work_summary, write_json,
 )
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreInvocation", "PostInvocation", "PreCompact", "PostToolUse", "Stop",
@@ -691,8 +691,9 @@ def assigned_tasks(api: str, slug: str) -> list[dict[str, Any]]:
         if not it.get("id") or str(it.get("type") or "task").lower() in ("epic", "project") or not approved_active(it) or state in CLOSED_STATES:
             continue
         title = it.get("display_name") or it.get("title") or str(it["id"])
+        code = str(it.get("code") or it.get("work_code") or "").strip().upper()
         rows.append({
-            "id": str(it["id"]), "title": title, "path": it.get("path") or title, "work_state": state,
+            "id": str(it["id"]), **({"code": code} if code else {}), "title": title, "path": it.get("path") or title, "work_state": state,
             "kind": it.get("kind") or "", "link_status": "active", "work_updated": it.get("updated") or it.get("work_updated"),
             "assignee": it.get("assignee") or slug, "assignee_type": it.get("assignee_type") or "agent",
             "waiting_on": it.get("waiting_on") or "", "blocker_reason": it.get("blocker_reason") or "",
@@ -769,11 +770,12 @@ def catalog(api: str) -> dict[str, Any]:
     """Active Epics/Projects and open tasks offered to an unbound session, cached for CATALOG_TTL seconds."""
     path = _state_file().parent / "catalog_cache.json"
     cached = load_json(path)
-    if cached and time.time() - float(cached.get("fetched_at") or 0) < CATALOG_TTL:
+    if cached and cached.get("v") == 2 and time.time() - float(cached.get("fetched_at") or 0) < CATALOG_TTL:
         return cached
     items = api_call(api, "GET", "/pm/work?status=active&type=epic,project&limit=500", timeout=CONTEXT_TIMEOUT).get("items") or []
     containers = sorted(
-        ({"id": it["id"], "type": it["type"], "path": it.get("path") or it.get("display_name") or it["id"]}
+        ({"id": it["id"], **({"code": str(it["code"]).strip().upper()} if it.get("code") else {}),
+          "type": it["type"], "path": it.get("path") or it.get("display_name") or it["id"]}
          for it in items if it.get("id") and it.get("type") in ("epic", "project") and approved_active(it)),
         key=lambda r: str(r["path"]).lower())
     tasks = [it for it in items if it.get("type") not in ("epic", "project")]
@@ -788,6 +790,7 @@ def catalog(api: str) -> dict[str, Any]:
     open_tasks = [
         {
             "id": it["id"],
+            **({"code": str(it["code"]).strip().upper()} if it.get("code") else {}),
             "path": it.get("path") or it.get("display_name") or it["id"],
             "work_state": it.get("work_state") or it.get("status") or "active",
             "assignee": it.get("assignee") or "unassigned",
@@ -795,7 +798,7 @@ def catalog(api: str) -> dict[str, Any]:
         }
         for it in eligible_tasks
     ]
-    fresh = {"fetched_at": time.time(), "containers": containers, "open_tasks": open_tasks[:25]}
+    fresh = {"v": 2, "fetched_at": time.time(), "containers": containers, "open_tasks": open_tasks[:25]}
     write_json(path, fresh)
     return fresh
 
@@ -938,12 +941,33 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
     cli = task_cli()
     sid = session_id or session_uid
     tag = f'<ld-task-context session_uid="{session_uid}" session_id="{sid}" harness="{harness}"'
-    footer = "Keep raw task/session UUIDs inside CLI/API calls only; refer to tasks by plain title in visible chat."
-    containers = [f"  - [{c.get('type', 'project')}] {c['id']}  {c['path']}" for c in cat.get("containers") or []]
+    footer = "Refer to tasks by sequential code (e.g. AGENT-649) and plain title in visible chat; keep raw UUIDs inside CLI/API calls only."
+    ld_hint = (
+        "Linked Data first: query the `linked-data` MCP tools (`ld_fs_search`, `ld_text_search`, `ld_sessions_list`, "
+        "`ld_photos_lookup`, `ld_api_discover`, `ld_api_get`) or `https://api.karel.in/ld/v1/*` before brute-force "
+        "`.md`/session disk globs or ad-hoc SQL."
+    )
+    containers = [f"  - [{c.get('type', 'project')}] {work_display_id(c)}  {c['path']}" for c in cat.get("containers") or []]
     rm_xml = roadmap_block(roadmap)
 
+    def _task_ref(t: dict[str, Any]) -> str:
+        code = str(t.get("code") or t.get("work_code") or "").strip().upper()
+        label = t.get("path") or t.get("title") or t.get("id")
+        if code:
+            return f"{code} — {label}"
+        return f"{label} (id={t.get('id')})"
+
     def listed(rows: list[dict[str, Any]]) -> list[str]:
-        return [f"- {t.get('path') or t.get('title')} (id={t['id']}, work_state={t.get('work_state') or 'active'})" for t in rows]
+        out_rows: list[str] = []
+        for t in rows:
+            code = str(t.get("code") or t.get("work_code") or "").strip().upper()
+            label = t.get("path") or t.get("title") or t.get("id")
+            wstate = t.get("work_state") or "active"
+            if code:
+                out_rows.append(f"- {code}: {label} (work_state={wstate})")
+            else:
+                out_rows.append(f"- {label} (id={t['id']}, work_state={wstate})")
+        return out_rows
 
     if agent:
         slug = agent["slug"]
@@ -956,7 +980,7 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
             if rm_xml:
                 parts.append(rm_xml)
             if current:
-                parts.append(f"Current task: {current.get('path') or current.get('title')} (id={current.get('id')})")
+                parts.append(f"Current task: {_task_ref(current)}")
             parts.append(
                 f"Tasks: query `GET /ld/v1/pm/work?assignee={slug}&status=active` or `{cli}` (`roadmap` updates priorities). "
                 f"Keep raw UUIDs out of visible chat."
@@ -967,7 +991,7 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
         if rm_xml:
             parts.append(rm_xml)
         if current:
-            parts.append(f"Current session task: {current.get('path') or current.get('title')} (id={current.get('id')})")
+            parts.append(f"Current session task: {_task_ref(current)}")
         else:
             parts.append(f"Current session task: none — run `{cli} register|switch --session {session_uid} --work <task-id>` "
                          f"when starting a task so the status line shows it.")
@@ -979,7 +1003,7 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
         else:
             parts.append(f"No open active tasks currently assigned to `{slug}` in d26; query `GET /ld/v1/pm/work?assignee={slug}&status=active` to verify live.")
         parts += [
-            f"Manage tasks via `{cli}` (`create`, `update`, `register`, `file`; use `handoff` ONLY for genuine human decisions on Alex-requested tasks — NEVER assign internal work, self-inflicted fixes, deploy coordination, or gratuitous validation to Alex) or `/ld/v1/pm/work`. {footer}",
+            f"Manage tasks via `{cli}` (`search`, `get`, `create`, `update`, `register`, `file`; use `handoff` ONLY for genuine human decisions on Alex-requested tasks — NEVER assign internal work, self-inflicted fixes, deploy coordination, or gratuitous validation to Alex) or `linked-data` MCP `pm_*` / `/ld/v1/pm/work`. {footer}",
             "</ld-task-context>",
         ]
         return "\n".join(parts)
@@ -991,37 +1015,41 @@ def context_text(*, session_uid: str, session_id: str | None, harness: str, task
         parts = [f'{tag} state="bound">', "Active Linked Data task(s):", *listed(open_linked[:5])]
         if topic_switch:
             parts.append(
-                f"POSSIBLE TOPIC SWITCH: The user's latest prompt does not match the active task(s) above. Before starting work, "
-                f"register a new task (`{cli} register --session {session_uid} --title \"<2-4 word goal>\" --parent <project-id> "
+                f"POSSIBLE TOPIC SWITCH: The user's latest prompt does not match the active task(s) above. "
+                f"Search existing tasks FIRST (`{cli} search \"<keywords>\" --include-proposed` or `linked-data` MCP `pm_task_search`), "
+                f"then link/register (`{cli} register --session {session_uid} --work <CODE>` or `--title \"<2-4 word goal>\" --parent <PROJECT-CODE> "
                 f"--kind feature|problem|chore|experiment`) if existing work stays open/handed off, or switch "
                 f"(`{cli} switch --session {session_uid} ...`) if moving on.")
             if containers:
                 parts += ["Active Projects/Epics:", *containers]
         else:
             parts.append(
-                f"If this request starts a different deliverable, switch/register FIRST (2-4 word goal-first title): "
-                f"`{cli} register|switch --session {session_uid} ...` (or MCP United `pm_*`). When pausing/completing: "
-                f"`{cli} update <id> --state suspended|completed --outcome paused|closed --outcome-summary \"...\"` and "
-                f"`{cli} file --work <id> --session {session_uid} --path <file> --changed`.")
+                f"If this request starts a different deliverable, search FIRST (`{cli} search \"<keywords>\" --include-proposed` or `linked-data` MCP `pm_task_search`), "
+                f"then switch/register (2-4 word goal-first title): `{cli} register|switch --session {session_uid} ...` (or `linked-data` MCP `pm_session_link`/`pm_task_create`). "
+                f"When pausing/completing: `{cli} update <CODE> --state suspended|completed --outcome paused|closed --outcome-summary \"...\"` and "
+                f"`{cli} file --work <CODE> --session {session_uid} --path <file> --changed` (or `pm_task_update`/`pm_file_link`).")
+        parts.append(ld_hint)
         return "\n".join([*parts, footer, "</ld-task-context>"])
 
     closed = [t for t in tasks if not _is_open_task(t)]
     parts = [f'{tag} state="unbound">',
              "This live session is registered in Linked Data (`d26`), with no open task linked yet."]
     if closed:
-        parts.append("Completed earlier in this session: " + ", ".join(f"{t.get('title') or t['id']} ({t.get('work_state')})" for t in closed[:3]))
+        parts.append("Completed earlier in this session: " + ", ".join(f"{work_display_id(t)} {t.get('title') or ''} ({t.get('work_state')})".strip() for t in closed[:3]))
     parts += [
         "Action:",
+        f"- ALWAYS search existing tasks first (`{cli} search \"<keywords>\" --include-proposed` or `linked-data` MCP `pm_task_search`) before creating a new task so you never create duplicates.",
         f"- If the request clearly belongs to an open task or active Project below, link/create now via `{cli} register --session "
-        f"{session_uid} --work <task-id>` or `--title \"...\" --parent <project-id> --kind "
-        f"feature|problem|breakfix|chore|experiment|plan|idea|question|ongoing` (or MCP United `pm_task_create`/`pm_session_link`), "
+        f"{session_uid} --work <CODE>` or `--title \"<2-4 word goal>\" --parent <PROJECT-CODE> --kind "
+        f"feature|problem|breakfix|chore|experiment|plan|idea|question|ongoing` (or `linked-data` MCP `pm_session_link`/`pm_task_create`), "
         f"and state `Task: Epic › Project › Task` once.",
         "- If the task or project is ambiguous or brand-new, ask Alex what task/project this session is about before or alongside starting.",
         f"- For a quick one-off Q&A with no tracked deliverable, silence reminders with `{cli} ignore --session {session_uid}`.",
+        f"- {ld_hint}",
     ]
     if containers:
         parts += ["Active Projects/Epics:", *containers]
-    task_lines = [f"  - {t['id']} [{t.get('work_state', 'active')} | {t.get('assignee', 'unassigned')}]  {t['path']}" for t in (cat.get("open_tasks") or [])[:12]]
+    task_lines = [f"  - {work_display_id(t)} [{t.get('work_state', 'active')} | {t.get('assignee', 'unassigned')}]  {t['path']}" for t in (cat.get("open_tasks") or [])[:15]]
     if task_lines:
         parts += ["Open Active Tasks:", *task_lines]
     return "\n".join([*parts, footer, "</ld-task-context>"])
