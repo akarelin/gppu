@@ -707,6 +707,47 @@ def resolve_file_display(
         or rtype in ("folder", "repo", "project_folder", "projects", "work", "sessionfolder")
     )
 
+    is_takeout_meta_only = fkind == "takeout_metadata_only" or data.get("missing_media") is True
+    if is_takeout_meta_only:
+        gt = data.get("google_takeout") if isinstance(data.get("google_takeout"), Mapping) else {}
+        target_name = _clean_str(data.get("target_filename"))
+        display_name = (
+            _clean_str(item.get("display_name") or item.get("title") or item.get("name"))
+            or target_name
+            or _clean_str(meta.get("display_name"))
+            or title
+            or "(untitled)"
+        )
+        ext_source = target_name or display_name
+        meta_ext = PurePosixPath(ext_source).suffix.lstrip(".").lower() if ext_source else ""
+        icon = "/video.svg" if (rtype == "video" or meta_ext in _VIDEO_EXTS) else "/photo.svg"
+        if icon not in VALID_ICON_PATHS:
+            icon = "/file.svg"
+        capture_raw = _clean_str(data.get("capture_time") or gt.get("photo_taken_time") or gt.get("creation_time"))
+        capture_date = capture_raw[:10] if len(capture_raw) >= 10 else capture_raw
+        album = _clean_str(gt.get("album_name"))
+        if not album and isinstance(meta.get("collections"), list) and meta["collections"]:
+            album = _clean_str(meta["collections"][0])
+        sub_parts = ["Missing media", "Google Takeout metadata"]
+        if capture_date:
+            sub_parts.append(f"Taken {capture_date}")
+        if album:
+            sub_parts.append(f"Album: {album}")
+        permalink = f"#fs-files?record={rec_id}" if rec_id else None
+        return _make_hints(
+            icon=icon,
+            display_name=display_name,
+            subtitle=" · ".join(sub_parts),
+            kind_label="Takeout Metadata (Missing Media)",
+            brand="Google Takeout",
+            color="#d97706",
+            shape="diamond",
+            badge="Metadata Only",
+            badge_tone="amber",
+            permalink=permalink,
+            existing_hints=existing_hints,
+        )
+
     brand: str | None = None
     if rtype == "repo" or data.get("is_repo"):
         is_gh = "github" in uri.lower()
@@ -1149,6 +1190,16 @@ def enrich_hierarchy_node(
             badge_tone=existing.get("badge_tone") or _tone_for_status(status),
             existing_hints=existing,
         )
+
+    if nsub == "takeout_metadata_only" or (isinstance(node.get("data"), Mapping) and node["data"].get("missing_media") is True):
+        hints = resolve_file_display(node, existing_hints=existing)
+        apply_display_hints(node, hints, overwrite_display_name=False, overwrite_subtitle=True)
+        node["brand"] = hints["brand"]
+        node["color"] = hints["color"]
+        node["kind_label"] = hints["kind_label"]
+        node["badge"] = hints["badge"]
+        node["badge_tone"] = hints["badge_tone"]
+        return node
 
     # Preserve existing non-empty MV badge / color / shape / columns / subtitle where richer
     if existing.get("columns") is not None:

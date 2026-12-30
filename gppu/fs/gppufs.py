@@ -34,6 +34,17 @@ from ..core import ShardUUID
 from ..gppu import TimeSpan, full_path, Warn
 from . import archives, handlers, CACHE, UNSAFE, _display_order, _metadata_text, _modified, _probe_name, _scratch
 from .archive_recognition import recognize_archive_listing
+from .takeout_sidecars import (
+  TAKEOUT_MAX_JSON_BYTES,
+  TAKEOUT_METADATA_ONLY_KIND,
+  TakeoutDirResult,
+  build_unmatched_takeout_file_fields,
+  classify_takeout_media_type,
+  dir_has_takeout_sidecar_candidates,
+  merge_takeout_metadata_into_file_data,
+  process_takeout_directory_sidecars,
+  read_json_file_bounded,
+)
 
 
 def uuid_create(shard: int) -> ShardUUID:
@@ -1012,6 +1023,209 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         archive_metadata['gppu']['archive_content'] = recognition.to_dict()
       self._parse_listed(key, fs, native, source, in_archive=fs is not self.fs, archive_metadata=archive_metadata)
 
+  @staticmethod
+  def _parse_takeout_dt(value: Any) -> datetime | None:
+    """Parse an ISO timestamp from Google Takeout metadata into this host's local timezone."""
+    if not value:
+      return None
+    try:
+      dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+      return None
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone()
+
+  @staticmethod
+  def _read_takeout_json_from_fs(fs: AbstractFileSystem, path: str) -> dict[str, Any] | None:
+    """Read a bounded UTF-8 JSON object from any fsspec filesystem without loading oversized blobs."""
+    if isinstance(fs, LocalFileSystem):
+      return read_json_file_bounded(path)
+    with fs.open(path, 'rb') as fh:
+      raw = fh.read(TAKEOUT_MAX_JSON_BYTES + 1)
+    if not raw or len(raw) > TAKEOUT_MAX_JSON_BYTES:
+      return None
+    obj = json.loads(raw.decode('utf-8', errors='replace'))
+    return obj if isinstance(obj, dict) else None
+
+  def _scan_takeout_dir(
+    self,
+    dir_rel_path: str,
+    member_names: Sequence[str],
+    read_json: Callable[[str], Mapping[str, Any] | None],
+    size_lookup: Callable[[str], int | None] | None = None,
+  ) -> TakeoutDirResult | None:
+    """Zero-I/O prefiltered Google Photos Takeout sidecar scan for one directory."""
+    if not dir_has_takeout_sidecar_candidates(member_names, dir_rel_path=dir_rel_path):
+      return None
+    sizes: dict[str, int] | None = None
+    if size_lookup is not None:
+      sizes = {}
+      for nm in member_names:
+        if nm.casefold().endswith('.json'):
+          try:
+            sz = size_lookup(nm)
+          except OSError:
+            sz = None
+          if sz is not None:
+            sizes[nm] = int(sz)
+    res = process_takeout_directory_sidecars(
+      member_names,
+      dir_rel_path=dir_rel_path,
+      read_json=read_json,
+      sidecar_sizes=sizes,
+    )
+    return res if res.has_any_takeout else None
+
+  @classmethod
+  def _apply_takeout_to_media_record(
+    cls,
+    record: handlers.Record,
+    fname: str,
+    takeout_entries: Sequence[Mapping[str, Any]],
+  ) -> None:
+    """Attach parsed Takeout sidecar metadata onto a target photo/video Record."""
+    new_data, new_meta, best_ts = merge_takeout_metadata_into_file_data(record.data, record.meta, takeout_entries)
+    record.data = new_data
+    record.meta = new_meta
+    if record.type in (None, '', 'file'):
+      media_type = classify_takeout_media_type(fname)
+      if media_type:
+        record.type = media_type
+    if record.span is None and best_ts:
+      dt = cls._parse_takeout_dt(best_ts)
+      if dt is not None:
+        record.span = TimeSpan(dt, dt)
+
+  @classmethod
+  def _apply_takeout_to_unmatched_record(
+    cls,
+    record: handlers.Record,
+    sidecar_name: str,
+    sidecar_rel_path: str,
+    takeout_meta: Mapping[str, Any],
+    *,
+    sidecar_size: int | None = None,
+    modified_at: str | None = None,
+    created_at: str | None = None,
+  ) -> None:
+    """Preserve an unmatched Takeout media sidecar as a `takeout_metadata_only` Record (never dropped)."""
+    fields = build_unmatched_takeout_file_fields(
+      takeout_meta,
+      sidecar_name=sidecar_name,
+      sidecar_rel_path=sidecar_rel_path,
+      sidecar_size=sidecar_size,
+      modified_at=modified_at,
+      created_at=created_at,
+    )
+    record.type = fields['file_type']
+    record.kind = fields['file_kind']
+    record.data = {**record.data, **fields['data']}
+    record.meta = {**record.meta, **fields['meta_extra']}
+    if record.span is None and fields.get('span_iso'):
+      dt = cls._parse_takeout_dt(fields['span_iso'])
+      if dt is not None:
+        record.span = TimeSpan(dt, dt)
+
+  @staticmethod
+  def _apply_takeout_to_folder_record(record: handlers.Record, takeout: TakeoutDirResult) -> None:
+    """Attach folder-level Takeout album/collection metadata onto a folder Record."""
+    if takeout.folder_album_metadata:
+      record.data['google_takeout_album'] = takeout.folder_album_metadata
+    if takeout.folder_collection_metadata:
+      record.data['google_takeout_collection'] = dict(takeout.folder_collection_metadata)
+
+  @staticmethod
+  def _attach_takeout_to_folder_row(row: dict, takeout: TakeoutDirResult) -> tuple[dict, bool]:
+    """Attach folder-level Takeout album/collection metadata onto a stored folder row; return `(row, changed)`."""
+    updated = json.loads(json.dumps(row, default=_metadata_text))
+    rec_data = updated['gppu'].setdefault('record', {}).setdefault('data', {})
+    changed = False
+    if takeout.folder_album_metadata and rec_data.get('google_takeout_album') != takeout.folder_album_metadata:
+      rec_data['google_takeout_album'] = takeout.folder_album_metadata
+      changed = True
+    if takeout.folder_collection_metadata and rec_data.get('google_takeout_collection') != takeout.folder_collection_metadata:
+      rec_data['google_takeout_collection'] = dict(takeout.folder_collection_metadata)
+      changed = True
+    return updated, changed
+
+  @staticmethod
+  def _row_needs_takeout_update(
+    row: dict,
+    *,
+    fname: str,
+    takeout_entries: Sequence[Mapping[str, Any]] | None = None,
+    unmatched_meta: Mapping[str, Any] | None = None,
+  ) -> bool:
+    """Whether an already-stored row lacks or differs from the current Takeout sidecar metadata."""
+    rec = row.get('gppu', {}).get('record') or {}
+    rec_data = rec.get('data') or {}
+    rec_meta = rec.get('meta') or {}
+    if takeout_entries:
+      if rec_data.get('google_takeout') != takeout_entries[0]:
+        return True
+      if len(takeout_entries) > 1 and rec_data.get('google_takeout_extra') != list(takeout_entries[1:]):
+        return True
+      if rec.get('type') in (None, '', 'file') and classify_takeout_media_type(fname):
+        return True
+      if takeout_entries[0].get('people') and not rec_meta.get('google_people'):
+        return True
+      if takeout_entries[0].get('album_name') and not rec_meta.get('collections'):
+        return True
+      return False
+    if unmatched_meta is not None:
+      if rec.get('kind') != TAKEOUT_METADATA_ONLY_KIND:
+        return True
+      if rec_data.get('missing_media') is not True:
+        return True
+      if rec_data.get('google_takeout') != unmatched_meta:
+        return True
+      return False
+    return False
+
+  @classmethod
+  def _update_stored_media_row_with_takeout(
+    cls,
+    row: dict,
+    fname: str,
+    takeout_entries: Sequence[Mapping[str, Any]],
+  ) -> dict:
+    """Update a copy of an existing stored media row in place with fresh Takeout metadata, keeping `probed`/`id`."""
+    updated = json.loads(json.dumps(row, default=_metadata_text))
+    gppu = updated['gppu']
+    rec = gppu.setdefault('record', {})
+    base_data = dict(rec.get('data') or {})
+    base_meta = dict(rec.get('meta') or {})
+    # Clear previous Takeout-sourced copies so edited sidecars refresh cleanly while preserving EXIF fields.
+    base_data.pop('google_takeout', None)
+    base_data.pop('google_takeout_extra', None)
+    if base_data.get('capture_time_source') == 'google_takeout':
+      base_data.pop('capture_time', None)
+      base_data.pop('capture_time_source', None)
+    if base_data.get('gps_source') == 'google_takeout':
+      for gkey in ('gps_lat', 'gps_lon', 'gps_alt', 'has_gps', 'gps_source'):
+        base_data.pop(gkey, None)
+    new_data, new_meta, best_ts = merge_takeout_metadata_into_file_data(base_data, base_meta, takeout_entries)
+    rec['data'] = new_data
+    rec['meta'] = new_meta
+    if rec.get('type') in (None, '', 'file'):
+      media_type = classify_takeout_media_type(fname)
+      if media_type:
+        rec['type'] = media_type
+        handlers_list = list(gppu.get('handlers') or [])
+        if 'file' in handlers_list:
+          handlers_list = [media_type if h == 'file' else h for h in handlers_list]
+        elif media_type not in handlers_list:
+          handlers_list.insert(0, media_type)
+        gppu['handlers'] = handlers_list
+    if best_ts and (not rec.get('span') or new_data.get('capture_time_source') == 'google_takeout'):
+      dt = cls._parse_takeout_dt(best_ts)
+      if dt is not None:
+        span_text = [str(dt), str(dt)]
+        rec['span'] = span_text
+        gppu['span'] = span_text
+    return updated
+
   def _parse_listed(self, key: str, fs: AbstractFileSystem, native: dict[str, dict], source: str, *,
                     in_archive: bool = False, archive_metadata: dict | None = None) -> None:
     """Parse a store's entries from its inventory: each identified by probe of its name, a file a handler reads
@@ -1024,12 +1238,18 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       if name != source:
         below.setdefault(str(PurePosixPath(name).parent) if str(PurePosixPath(name).parent) != '.' else '', []).append(name)
 
-    def read(name: str) -> tuple[str, dict] | None:
+    def read(
+      name: str,
+      *,
+      takeout_entries: Sequence[Mapping[str, Any]] | None = None,
+      unmatched_meta: Mapping[str, Any] | None = None,
+    ) -> tuple[str, dict] | None:
       item = native[name]
       relative = '.' if name == source else PurePosixPath(name).relative_to(base).as_posix()
       address = self._member_address(key, relative)
       directory = item['type'] == 'directory'
-      record = _probe_name(PurePosixPath(name).name or 'location', directory, item.get('size'))
+      entry_name = PurePosixPath(name).name or 'location'
+      record = _probe_name(entry_name, directory, item.get('size'))
       if self._unindexed(record, directory):
         return None
       handler, unread = handlers.HANDLERS.get(record.type), None
@@ -1043,12 +1263,51 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
           except Exception as error:   # .. the parse records what it could not read and goes on
             unread = f'{handler.__name__}: {type(error).__name__}: {error}'
             Warn(f'{address}: {unread}')
-      children = [found for child in sorted(below.get(name, ()), key=lambda child: (
-        native[child]['type'] != 'directory', child.casefold())) if (found := read(child)) is not None] if directory else []
-      row = self._row(address, item, record, Path(PurePosixPath(name).name or 'location'), probed_at=now, unread=unread,
+      if not directory:
+        if takeout_entries:
+          self._apply_takeout_to_media_record(record, entry_name, takeout_entries)
+        elif unmatched_meta is not None:
+          mod_dt = _modified(item)
+          self._apply_takeout_to_unmatched_record(
+            record,
+            entry_name,
+            relative,
+            unmatched_meta,
+            sidecar_size=item.get('size'),
+            modified_at=mod_dt.isoformat() if mod_dt is not None else None,
+          )
+      dir_takeout: TakeoutDirResult | None = None
+      children: list[tuple[str, dict]] = []
+      if directory:
+        child_paths = list(below.get(name, ()))
+        file_child_by_name = {
+          PurePosixPath(c).name: c for c in child_paths if native[c]['type'] != 'directory'
+        }
+        dir_takeout = self._scan_takeout_dir(
+          address,
+          list(file_child_by_name),
+          lambda jn, _m=file_child_by_name: self._read_takeout_json_from_fs(fs, _m[jn]),
+          lambda jn, _m=file_child_by_name: native[_m[jn]].get('size'),
+        )
+        if dir_takeout is not None:
+          self._apply_takeout_to_folder_record(record, dir_takeout)
+          child_paths = [
+            c for c in child_paths
+            if native[c]['type'] == 'directory' or PurePosixPath(c).name not in dir_takeout.matched_sidecar_names
+          ]
+        for child in sorted(child_paths, key=lambda child: (native[child]['type'] != 'directory', child.casefold())):
+          cname = PurePosixPath(child).name
+          is_cdir = native[child]['type'] == 'directory'
+          c_entries = dir_takeout.media_metadata_by_name.get(cname) if (dir_takeout is not None and not is_cdir) else None
+          c_unmatched = dir_takeout.unmatched_sidecars.get(cname) if (dir_takeout is not None and not is_cdir) else None
+          if (found := read(child, takeout_entries=c_entries, unmatched_meta=c_unmatched)) is not None:
+            children.append(found)
+      row = self._row(address, item, record, Path(entry_name), probed_at=now, unread=unread,
                       children=[child for _, child in children] if directory else None)
       if name == source and archive_metadata is not None:
         row = archive_metadata
+        if dir_takeout is not None and (dir_takeout.folder_album_metadata or dir_takeout.folder_collection_metadata):
+          row, _ = self._attach_takeout_to_folder_row(row, dir_takeout)
       rows[address] = row, [child_address for child_address, _ in children] if directory else None
       return address, row
 
@@ -1272,10 +1531,24 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
       batch.clear()
       gone.clear()
 
-    def read(path: Path, address: str, item: dict, stored: tuple[dict, list[dict] | None] | None) -> dict | None:
+    def read(
+      path: Path,
+      address: str,
+      item: dict,
+      stored: tuple[dict, list[dict] | None] | None,
+      *,
+      takeout_entries: Sequence[Mapping[str, Any]] | None = None,
+      unmatched_meta: Mapping[str, Any] | None = None,
+    ) -> dict | None:
       if item['type'] != 'directory' and stored is not None:
         row = stored[0]
-        if row['gppu']['probed'] and (row.get('mtime'), row.get('size')) == (item.get('mtime'), item.get('size')):
+        if (
+          row['gppu']['probed']
+          and (row.get('mtime'), row.get('size')) == (item.get('mtime'), item.get('size'))
+          and not self._row_needs_takeout_update(
+            row, fname=path.name, takeout_entries=takeout_entries, unmatched_meta=unmatched_meta
+          )
+        ):
           return row   # .. a file its handler read as it is now is not read again
       record, unread = handlers.probe(path), None
       if self._unindexed(record, item['type'] == 'directory'):
@@ -1287,6 +1560,22 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         except Exception as error:   # .. the walk records what it could not read and goes on
           unread = f'{handler.__name__}: {type(error).__name__}: {error}'
           Warn(f'{path}: {unread}')
+      if item['type'] != 'directory':
+        if takeout_entries:
+          self._apply_takeout_to_media_record(record, path.name, takeout_entries)
+        elif unmatched_meta is not None:
+          owner_for_rel = self._owner(address, anchor)
+          sidecar_rel = self._relative(address, owner_for_rel) if owner_for_rel else path.name
+          mod_dt = _modified(item)
+          self._apply_takeout_to_unmatched_record(
+            record,
+            path.name,
+            sidecar_rel,
+            unmatched_meta,
+            sidecar_size=item.get('size'),
+            modified_at=mod_dt.isoformat() if mod_dt is not None else None,
+            created_at=record.created.isoformat() if record.created is not None else None,
+          )
       children, listing = [], None
       if self._folder(record):
         try:
@@ -1295,11 +1584,28 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         except OSError as error:
           unread, members = f'listing: {type(error).__name__}: {error}', []
           Warn(f'{path}: {unread}')
+        file_members = {m.name: m for m in members if not (m.is_dir() and not m.is_symlink())}
+        takeout = self._scan_takeout_dir(
+          address,
+          list(file_members),
+          lambda jn, _fm=file_members: read_json_file_bounded(_fm[jn]),
+          lambda jn, _fm=file_members: _fm[jn].stat().st_size,
+        )
+        if takeout is not None:
+          self._apply_takeout_to_folder_record(record, takeout)
+          members = [
+            m for m in members
+            if (m.is_dir() and not m.is_symlink()) or m.name not in takeout.matched_sidecar_names
+          ]
         held = self._stored_many([self._member_address(address, member.name) for member in members])
         listing = []
         for member in members:
           child = self._member_address(address, member.name)
-          if (row := read(member, child, self.fs.info(child), held.get(child))) is not None:
+          is_dir_member = member.is_dir() and not member.is_symlink()
+          t_entries = takeout.media_metadata_by_name.get(member.name) if (takeout is not None and not is_dir_member) else None
+          u_meta = takeout.unmatched_sidecars.get(member.name) if (takeout is not None and not is_dir_member) else None
+          if (row := read(member, child, self.fs.info(child), held.get(child),
+                          takeout_entries=t_entries, unmatched_meta=u_meta)) is not None:
             children.append(row)
             listing.append({'path': child, 'type': row['type'], 'ino': row.get('ino')})
         listed = {entry['path'] for entry in listing}
@@ -1311,8 +1617,30 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         write()
       return row
 
+    top_takeout_entries: Sequence[Mapping[str, Any]] | None = None
+    top_unmatched_meta: Mapping[str, Any] | None = None
+    if top['type'] != 'directory' and local.parent.is_dir():
+      try:
+        sib_files = {
+          m.name: m for m in local.parent.iterdir()
+          if not self._index_name.fullmatch(m.name) and not (m.is_dir() and not m.is_symlink())
+        }
+      except OSError:
+        sib_files = {}
+      parent_key = self._parent_key(key) or self._key(local.parent)
+      parent_takeout = self._scan_takeout_dir(
+        parent_key,
+        list(sib_files),
+        lambda jn, _sf=sib_files: read_json_file_bounded(_sf[jn]),
+        lambda jn, _sf=sib_files: _sf[jn].stat().st_size,
+      )
+      if parent_takeout is not None:
+        top_takeout_entries = parent_takeout.media_metadata_by_name.get(local.name)
+        top_unmatched_meta = parent_takeout.unmatched_sidecars.get(local.name)
+
     with self.run():   # .. the indexes reach their folders whole when the refresh ends, however it ends
-      read(local, key, top, self._stored(key))
+      read(local, key, top, self._stored(key),
+           takeout_entries=top_takeout_entries, unmatched_meta=top_unmatched_meta)
       write()
       self._total_above(key)
 
@@ -1458,7 +1786,11 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     """Add identified rows the index does not hold yet and record the folder's live child listing."""
     grouped: dict[str, list[tuple]] = {}
     anchor = self._anchor(key, rows[key][0]['type'] == 'directory' if key in rows else listing is not None)
-    shared_owner = self._owner(key, anchor) if update_root else None
+    shared_owner = (
+      self._owner(key, anchor)
+      if (update_root and key in rows and 'archive' in rows[key][0]['gppu']['handlers'])
+      else None
+    )
     for child_key, (metadata, members) in rows.items():
       owner = shared_owner if shared_owner is not None else self._owner(child_key, anchor)
       rel = self._relative(child_key, owner)
@@ -1545,22 +1877,60 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     listing: list[dict] = []
     local = isinstance(self.fs, LocalFileSystem)
     held = self._stored_many(list(known))
-    for entry in self.fs.ls(self._path(key), detail=True):
+    raw_entries = [
+      entry for entry in self.fs.ls(self._path(key), detail=True)
+      if not self._index_name.fullmatch(PurePosixPath(entry['name'].rstrip('/')).name)
+    ]
+    file_entries_by_name: dict[str, dict] = {}
+    for entry in raw_entries:
+      if entry.get('type') != 'directory':
+        ename = PurePosixPath(entry['name'].rstrip('/')).name
+        file_entries_by_name[ename] = entry
+    takeout = self._scan_takeout_dir(
+      key,
+      list(file_entries_by_name),
+      lambda jn, _fe=file_entries_by_name: self._read_takeout_json_from_fs(self.fs, _fe[jn]['name'].rstrip('/')),
+      lambda jn, _fe=file_entries_by_name: _fe[jn].get('size'),
+    )
+    folder_row: dict | None = None
+    folder_changed = False
+    if takeout is not None and (takeout.folder_album_metadata or takeout.folder_collection_metadata):
+      folder_stored = self._stored(key)
+      if folder_stored is not None:
+        folder_row, folder_changed = self._attach_takeout_to_folder_row(folder_stored[0], takeout)
+    owner_for_rel = self._owner(key) or self._anchor(key, True)
+    for entry in raw_entries:
       name = entry['name'].rstrip('/')
-      if self._index_name.fullmatch(PurePosixPath(name).name):
-        continue
+      ename = PurePosixPath(name).name
       child_key = self._key(name)
       stored = held.get(child_key)
+      is_dir_entry = entry.get('type') == 'directory'
+      if not is_dir_entry and takeout is not None and ename in takeout.matched_sidecar_names:
+        if stored is not None or child_key in known:
+          self._forget(child_key)   # .. matched Takeout sidecar absorbed into target media/folder
+        continue
       if stored is not None and stored[0]['type'] != 'directory' and (
-        'ignored' in stored[0]['gppu']['handlers'] or handlers.is_ignored_file(PurePosixPath(name).name)
+        'ignored' in stored[0]['gppu']['handlers'] or handlers.is_ignored_file(ename)
       ):
         self._forget(child_key)   # .. an ignored file an earlier listing indexed
         continue
+      t_entries = takeout.media_metadata_by_name.get(ename) if (takeout is not None and not is_dir_entry) else None
+      u_meta = takeout.unmatched_sidecars.get(ename) if (takeout is not None and not is_dir_entry) else None
       if child_key in known and self._misread(child_key, entry, stored):
         self._forget(child_key)   # .. the stored row predates the folder's handler; an insert alone would keep it
       elif child_key in known:
-        listing.append(known[child_key])
-        continue
+        if stored is not None and self._row_needs_takeout_update(
+          stored[0], fname=ename, takeout_entries=t_entries, unmatched_meta=u_meta
+        ):
+          self._forget(child_key)
+          if t_entries and not is_dir_entry:
+            updated_row = self._update_stored_media_row_with_takeout(stored[0], ename, t_entries)
+            rows[child_key] = updated_row, None
+            listing.append(known[child_key])
+            continue
+        else:
+          listing.append(known[child_key])
+          continue
       if local:
         item = self.fs.info(name)  # .. A directory scan reports no inode on Windows; rename recovery needs it.
         record = handlers.probe(Path(self._path(child_key)))
@@ -1569,12 +1939,29 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
         record = self._listed(child_key, item)
       if self._unindexed(record, item['type'] == 'directory'):
         continue
+      if not is_dir_entry:
+        if t_entries:
+          self._apply_takeout_to_media_record(record, ename, t_entries)
+        elif u_meta is not None:
+          sidecar_rel = self._relative(child_key, owner_for_rel) if owner_for_rel else ename
+          mod_dt = _modified(item)
+          self._apply_takeout_to_unmatched_record(
+            record,
+            ename,
+            sidecar_rel,
+            u_meta,
+            sidecar_size=item.get('size'),
+            modified_at=mod_dt.isoformat() if mod_dt is not None else None,
+            created_at=record.created.isoformat() if record.created is not None else None,
+          )
       rows[child_key] = self._row(child_key, item, record, Path(self._path(child_key)),
                                   id=stored and stored[0]['gppu'].get('id')), None
       listing.append({'path': child_key, 'type': item['type'], 'ino': item.get('ino')})
     listing.sort(key=lambda entry: (entry['type'] != 'directory', entry['path'].casefold()))
-    if rows or listing != children:
-      self._store(key, rows, listing)
+    if rows or listing != children or folder_changed:
+      if folder_changed and folder_row is not None:
+        rows[key] = folder_row, None
+      self._store(key, rows, listing, update_root=folder_changed)
     self._drop_gone(key, listing)
     return listing
 
@@ -1928,36 +2315,96 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
             (here, here, len(here) + 1, here + '/')).fetchall()
         return {self._absolute(path, owner): (metadata, children) for path, metadata, children in found}
       stored = held()
-    values, children, gone = [], [], []
+    values, children, gone, folder_updates = [], [], [], []
+    seen_folder_rows: dict[str, dict] = {}
 
     def read(folder: str) -> list[tuple[str, dict]] | None:
       """A folder's entries as the index holds them, sorted; None when it holds an index of its own."""
       nonlocal stored
       rows = []
+      dir_entries: list[os.DirEntry] = []
       with os.scandir(self._path(folder)) as entries:
         for entry in entries:
           if self._index_name.fullmatch(entry.name):
             if folder != owner and not self._kept_in_cache(owner):
               return None   # .. a folder holding an index of its own; one opened without a cache keeps one index
             continue
-          child = posixpath.join(folder, entry.name)
-          stat = entry.stat(follow_symlinks=False)
+          dir_entries.append(entry)
+      file_entries_by_name = {e.name: e for e in dir_entries if not e.is_dir(follow_symlinks=False)}
+      takeout = self._scan_takeout_dir(
+        folder,
+        list(file_entries_by_name),
+        lambda jn, _fe=file_entries_by_name: read_json_file_bounded(_fe[jn].path),
+        lambda jn, _fe=file_entries_by_name: _fe[jn].stat(follow_symlinks=False).st_size,
+      )
+      if takeout is not None and (takeout.folder_album_metadata or takeout.folder_collection_metadata):
+        folder_entry = stored.get(folder)
+        base_folder_row = json.loads(folder_entry[0]) if folder_entry is not None else seen_folder_rows.get(folder)
+        if base_folder_row is not None:
+          f_row, f_changed = self._attach_takeout_to_folder_row(base_folder_row, takeout)
+          if f_changed:
+            rel_folder = relative(folder)
+            f_row['name'] = rel_folder
+            f_row['gppu']['path'] = rel_folder
+            f_row['gppu'].pop('name', None)
+            f_row['gppu'].pop('parent', None)
+            f_json = json.dumps(f_row, default=_metadata_text)
+            folder_updates.append((f_json, rel_folder))
+            if folder_entry is not None:
+              stored[folder] = (f_json, folder_entry[1])
+            seen_folder_rows[folder] = f_row
+      for entry in dir_entries:
+        is_dir_entry = entry.is_dir(follow_symlinks=False)
+        child = posixpath.join(folder, entry.name)
+        if not is_dir_entry and takeout is not None and entry.name in takeout.matched_sidecar_names:
           if child in stored:
-            row = json.loads(stored[child][0])
-          elif entry.is_dir(follow_symlinks=False) and (own := self._stored(child)) is not None:
-            row = own[0]   # .. a folder whose row is in the index it holds of its own
-          else:
-            row = None
-          if row is None or (row['type'] != 'directory' and (row.get('mtime'), row.get('size')) != (stat.st_mtime, stat.st_size)):
-            path = self._path(child)
-            item = self.fs.info(path)
-            record = handlers.probe(Path(path))
-            if self._unindexed(record, item['type'] == 'directory'):
-              continue
-            row = json.loads(json.dumps(self._row(child, item, record, Path(path), id=row and row['gppu'].get('id')),
-                                        default=_metadata_text))
-            values.append((relative(child), json.dumps({**row, 'name': relative(child), 'gppu': {**row['gppu'], 'path': relative(child)}})))
-          rows.append((child, row))
+            gone.append(child)
+          continue
+        stat = entry.stat(follow_symlinks=False)
+        if child in stored:
+          row = json.loads(stored[child][0])
+        elif is_dir_entry and (own := self._stored(child)) is not None:
+          row = own[0]   # .. a folder whose row is in the index it holds of its own
+        else:
+          row = None
+        t_entries = takeout.media_metadata_by_name.get(entry.name) if (takeout is not None and not is_dir_entry) else None
+        u_meta = takeout.unmatched_sidecars.get(entry.name) if (takeout is not None and not is_dir_entry) else None
+        stat_changed = row is None or (row['type'] != 'directory' and (row.get('mtime'), row.get('size')) != (stat.st_mtime, stat.st_size))
+        takeout_changed = (
+          not stat_changed
+          and not is_dir_entry
+          and row is not None
+          and self._row_needs_takeout_update(row, fname=entry.name, takeout_entries=t_entries, unmatched_meta=u_meta)
+        )
+        if takeout_changed and t_entries:
+          row = self._update_stored_media_row_with_takeout(row, entry.name, t_entries)
+          values.append((relative(child), json.dumps({**row, 'name': relative(child), 'gppu': {**row['gppu'], 'path': relative(child)}})))
+        elif stat_changed or takeout_changed:
+          path = self._path(child)
+          item = self.fs.info(path)
+          record = handlers.probe(Path(path))
+          if self._unindexed(record, item['type'] == 'directory'):
+            continue
+          if not is_dir_entry:
+            if t_entries:
+              self._apply_takeout_to_media_record(record, entry.name, t_entries)
+            elif u_meta is not None:
+              mod_dt = _modified(item)
+              self._apply_takeout_to_unmatched_record(
+                record,
+                entry.name,
+                relative(child),
+                u_meta,
+                sidecar_size=item.get('size'),
+                modified_at=mod_dt.isoformat() if mod_dt is not None else None,
+                created_at=record.created.isoformat() if record.created is not None else None,
+              )
+          row = json.loads(json.dumps(self._row(child, item, record, Path(path), id=row and row['gppu'].get('id')),
+                                      default=_metadata_text))
+          values.append((relative(child), json.dumps({**row, 'name': relative(child), 'gppu': {**row['gppu'], 'path': relative(child)}})))
+        if is_dir_entry:
+          seen_folder_rows[child] = row
+        rows.append((child, row))
       rows.sort(key=lambda pair: (pair[1]['type'] != 'directory', pair[0].casefold()))
       listing = [{'path': child, 'type': row['type'], 'ino': row.get('ino')} for child, row in rows]
       before = stored.get(folder, (None, None))[1]
@@ -2001,13 +2448,18 @@ class GppuFileSystem(AsyncFileSystem, ChainedFileSystem):
     try:
       yield from below_rows(key, readable(key))
     finally:
-      if values or children or gone:
+      if values or children or gone or folder_updates:
         with self._lock, self.run():
           with self._database(owner, write=True) as database:
-            database.executemany(self._upsert, [(path, metadata, None) for path, metadata in values])
-            database.executemany('UPDATE gppufs_entries SET children=? WHERE path=?', children)
-            database.executemany('DELETE FROM gppufs_entries WHERE path=? OR substr(path, 1, ?)=?',
-                                 [(relative(child), len(relative(child)) + 1, relative(child) + '/') for child in gone])
+            if values:
+              database.executemany(self._upsert, [(path, metadata, None) for path, metadata in values])
+            if folder_updates:
+              database.executemany('UPDATE gppufs_entries SET metadata=? WHERE path=?', folder_updates)
+            if children:
+              database.executemany('UPDATE gppufs_entries SET children=? WHERE path=?', children)
+            if gone:
+              database.executemany('DELETE FROM gppufs_entries WHERE path=? OR substr(path, 1, ?)=?',
+                                   [(relative(child), len(relative(child)) + 1, relative(child) + '/') for child in gone])
           self._bound(owner)
 
   def cp_file(self, path1: str | Path, path2: str | Path, **kwargs: Any) -> None:

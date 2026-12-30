@@ -53,6 +53,18 @@ from . import handlers
 from . import external_data
 from . import archive_recognition
 from .archive_recognition import ArchiveRecognition, RecognizedDataset, recognize_archive_listing
+from . import takeout_sidecars
+from .takeout_sidecars import (
+  TAKEOUT_METADATA_ONLY_KIND,
+  TakeoutDirResult,
+  build_unmatched_takeout_file_fields,
+  classify_takeout_media_type,
+  dir_has_takeout_sidecar_candidates,
+  infer_takeout_media_kind,
+  merge_takeout_metadata_into_file_data,
+  process_takeout_directory_sidecars,
+  read_json_file_bounded,
+)
 
 
 # region - providers
