@@ -29,7 +29,7 @@ from collections import defaultdict, UserDict, UserList
 from collections.abc import Mapping
 
 from functools import cache, partial, wraps
-from datetime import date, datetime as dt, timedelta
+from datetime import UTC, date, datetime as dt, timedelta
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -195,9 +195,16 @@ class TimeSpan(Span):
     elif date is not None: start, length, bounds = date, timedelta(days=1), '[)'
     self.start = _safe_datetime(start)
     if self.start is None: raise ValueError('TimeSpan requires a valid start')
-    self.end = self.start + length if length is not None else None if end is None else _safe_datetime(end)
+    if length is not None:
+      # .. Add elapsed duration in UTC so PEP 495 DST fall-back (`fold=1`) never shifts `end` backwards an hour.
+      if ts is not None or duration is not None:
+        self.end = (self.start.astimezone(UTC) + length).astimezone(self.start.tzinfo)
+      else:
+        self.end = self.start + length
+    else:
+      self.end = None if end is None else _safe_datetime(end)
     if end is not None and self.end is None: raise ValueError('TimeSpan requires a valid end or none')
-    if self.end is not None and self.end < self.start: raise ValueError('TimeSpan end precedes start')
+    if self.end is not None and self.end.astimezone(UTC) < self.start.astimezone(UTC): raise ValueError('TimeSpan end precedes start')
     if bounds not in ('[]', '[)'): raise ValueError(f"TimeSpan bounds are '[]' or '[)', not {bounds!r}")
     self.bounds = bounds
 
